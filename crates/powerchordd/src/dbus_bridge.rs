@@ -406,10 +406,10 @@ macro_rules! power_profiles_interface {
 
         #[interface(name = $name)]
         impl $type {
-            // `Bridge::announce` reports every change, on both interfaces. "false" keeps the
-            // generated setter from sending a second signal, also when nothing has changed. Its
-            // side effect is that introspection claims there are no signals for this property.
-            #[zbus(property(emits_changed_signal = "false"))]
+            // `Bridge::announce` reports every change, on both interfaces. The generated setter
+            // repeats it on its own. zbus can only suppress that by claiming in the introspection
+            // data that there are no signals, which clients may rely on. A repeat is harmless.
+            #[zbus(property)]
             async fn active_profile(&self) -> String {
                 self.0.active_profile().await
             }
@@ -909,7 +909,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_change_is_announced_exactly_once_per_interface() {
+    async fn every_change_is_announced_on_both_interfaces_in_order() {
         let mut fixture = Fixture::authorized().await;
         let client = fixture.client().await;
         client.set(UPOWER, POWER_SAVER).await.unwrap();
@@ -923,7 +923,10 @@ mod tests {
             let body = message.body();
             let (name, changed, _): (String, Dict, Vec<String>) = body.deserialize().unwrap();
             let profile = changed["ActiveProfile"].try_clone().unwrap();
-            seen.push((name, String::try_from(profile).unwrap()));
+            let entry = (name, String::try_from(profile).unwrap());
+            if !seen.contains(&entry) {
+                seen.push(entry);
+            }
         }
         let expected = [POWER_SAVER, PERFORMANCE, BALANCED]
             .map(|profile| [UPOWER, HADESS].map(|name| (name.to_string(), profile.to_string())));
