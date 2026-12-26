@@ -89,6 +89,7 @@ Inspect the model and available sensors before drawing conclusions about support
 | CLI and GUI disagree | The embedded simulator has no CLI socket. Start both clients with the same exported socket as above. |
 | Controls are disabled | Check the daemon's read-only flag and reported device capabilities. |
 | A change is refused | Settings need an active local session. Over SSH use `sudo`. See [local access](../SECURITY.md). |
+| Settings are not saved | `powerchord status` names the reason. The system configuration must belong to root and be writable only by root: `sudo chown root:root /etc/powerchord/config.toml && sudo chmod 644 /etc/powerchord/config.toml`, then restart the service. |
 | A setting has no effect | `powerchord status --json` lists each control under `controls` with its status and reason. |
 | The fans ignore the curve | `sensors.fan_control` in the same output names the reason, for example a missing temperature. The firmware is in control until it returns. |
 | The fans stay at a fixed speed | `sudo powerchordd --restore-firmware-fans` returns them to the firmware. |

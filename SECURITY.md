@@ -13,9 +13,10 @@ The system daemon runs as root. Any local user can connect to its socket, and ev
 | Everybody else: SSH, background, switched away | None | Sensor values without process names, reasons or warnings |
 
 - The answer comes from logind or elogind. If it fails or takes too long, the request is refused.
-- Without logind, members of a `powerchord` group may change settings. PowerChord never creates that group.
-- The same rules apply to both D-Bus names. Profile holds end when their owner disconnects or is no longer entitled.
-- The system configuration must be a regular file owned by root that nobody else can write. Otherwise the daemon starts with defaults, says so and leaves the file alone.
+- Where neither logind nor elogind is installed, members of a `powerchord` group may change settings. PowerChord never creates that group, and it has no effect elsewhere.
+- The same rules apply to both D-Bus names. Profile holds end when their owner disconnects, and about 10 s after the owner loses the active session.
+- The system configuration must be a regular file of at most 1 MiB, owned by root and writable by nobody else. A link to such a file is fine. Otherwise the daemon starts with defaults, says so, saves nothing and needs a restart once the file is repaired.
+- A process is stopped only if it is the one the client was shown. This needs pidfd support, Linux 5.3 or later.
 - Clients refuse a daemon that runs neither as root nor as themselves.
 
 The [service unit](packaging/systemd/powerchordd.service) lists its sandbox settings and why some are absent. The process still runs as root with access to `/sys`, so treat a flaw in it as a flaw in a root service.

@@ -14,7 +14,8 @@ Phases 6 to 9 of the [handoff](HANDOFF.md). See [what has been tested on hardwar
 ## Changed behavior
 
 **Fans**
-- Fan settings made by other tools are replaced within a second. The turbo key is the exception.
+- Fan settings made by other tools are replaced within a second. Full speed from the turbo key is kept until you press it again or choose a profile, fan mode or curve.
+- systemd restarts the daemon if its control loop stops for 30 s. The fans return to the firmware first.
 - Curves command at least 30% at 75 °C, rising to 90% at 95 °C.
 - The Acer driver reports no maximum speed, so the fan percentage is unknown and older displays show 0.
 - Fans that no driver documents as CPU or GPU fans are listed as unassigned.
@@ -31,7 +32,8 @@ Phases 6 to 9 of the [handoff](HANDOFF.md). See [what has been tested on hardwar
 **Access**
 - Settings need an active local session. SSH needs `sudo`.
 - `sudo powerchord` refuses a daemon run by a regular user.
-- A system configuration that is not owned by root, for example a link into a home directory, is ignored with a warning.
+- A system configuration that is not owned by root or that others can write, for example a link into a home directory, is ignored with a warning.
+- DAMX stays off until both PowerChord and the Acer driver are removed.
 - The service conflicts with tuned-ppd, TLP and tlp-pd in addition to power-profiles-daemon and DAMX. The installer gives them back on removal.
 
 ## Known limits
