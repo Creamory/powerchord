@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    is_safe_connector_name, ApplyOutcome, DisplayBackendKind, DisplayOutput, VariableRefresh,
+    is_internal_panel_name, is_safe_connector_name, matches_nominal, ApplyOutcome,
+    DisplayBackendKind, DisplayOutput, VariableRefresh, LISTED_RATE_ROUNDING_MHZ,
 };
 use crate::backend::CoreError;
 
@@ -92,7 +93,7 @@ impl DisplayTelemetry {
 }
 
 impl DisplayReport {
-    /// Builds a report that always passes [`Self::validate`].
+    /// Builds a report with a reason that passes [`Self::validate`].
     pub(crate) fn new(
         backend: DisplayBackendKind,
         requested_hz: u16,
@@ -169,10 +170,45 @@ impl DisplayReport {
         {
             return invalid("refresh_mhz");
         }
-        match &self.observed {
-            Some(observed) => observed.validate().or_else(invalid),
-            None => Ok(()),
+        if let Some(Err(what)) = self.observed.as_ref().map(ObservedMode::validate) {
+            return invalid(what);
         }
+        if !self.has_evidence() {
+            return invalid("status");
+        }
+        Ok(())
+    }
+
+    /// Does the rest of the report support its status?
+    fn has_evidence(&self) -> bool {
+        use DisplaySyncStatus::*;
+        let observed = self.observed.as_ref().map(|mode| mode.refresh_mhz);
+        let unknown_backend = self.backend == DisplayBackendKind::Unknown;
+        match self.status {
+            Unsupported => unknown_backend && observed.is_none(),
+            _ if unknown_backend => false,
+            Applied => observed
+                .zip(self.selected_mhz)
+                .is_some_and(|(runs, chosen)| runs.abs_diff(chosen) <= LISTED_RATE_ROUNDING_MHZ),
+            AlreadyActive => observed.is_some_and(|mhz| matches_nominal(mhz, self.requested_hz)),
+            UserOverride | Reverted => observed.is_some(),
+            Kept | ObservedOnly | Failed => true,
+        }
+    }
+
+    /// Withdraws a claim that the latest observation does not support, e.g. an earlier
+    /// `Applied` after the compositor picked another mode.
+    pub(crate) fn reconciled(mut self) -> Self {
+        if !self.has_evidence() {
+            self.status = if self.observed.is_some() {
+                DisplaySyncStatus::ObservedOnly
+            } else {
+                self.reason
+                    .get_or_insert_with(|| "etkin mod geri okunamadı".to_string());
+                DisplaySyncStatus::Failed
+            };
+        }
+        self
     }
 }
 
@@ -182,7 +218,7 @@ fn is_plausible_rate(mhz: u32) -> bool {
 
 impl ObservedMode {
     fn validate(&self) -> Result<(), &'static str> {
-        if !is_safe_connector_name(&self.connector) {
+        if !is_safe_connector_name(&self.connector) || !is_internal_panel_name(&self.connector) {
             Err("connector")
         } else if self.mode_id.is_empty()
             || self.mode_id.len() > MAX_MODE_ID_BYTES

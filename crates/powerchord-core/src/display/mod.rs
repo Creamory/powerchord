@@ -76,6 +76,9 @@ impl fmt::Display for VariableRefresh {
     }
 }
 
+/// hyprctl lists modes with two decimals but reports the running rate in full.
+pub(crate) const LISTED_RATE_ROUNDING_MHZ: u32 = 10;
+
 /// One mode advertised by an output. `id` is the compositor's own identifier, used verbatim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayMode {
@@ -88,11 +91,11 @@ pub struct DisplayMode {
 }
 
 impl DisplayMode {
-    /// Same timing. hyprctl prints mode lists with two decimals, hence the 10 mHz slack.
+    /// Same timing, allowing for [`LISTED_RATE_ROUNDING_MHZ`].
     pub fn same_timing(&self, other: &DisplayMode) -> bool {
         self.width == other.width
             && self.height == other.height
-            && self.refresh_mhz.abs_diff(other.refresh_mhz) <= 10
+            && self.refresh_mhz.abs_diff(other.refresh_mhz) <= LISTED_RATE_ROUNDING_MHZ
     }
 }
 

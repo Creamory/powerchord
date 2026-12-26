@@ -50,6 +50,39 @@ fn reports_are_validated_and_bounded() {
 }
 
 #[test]
+fn a_status_needs_matching_evidence() {
+    use DisplaySyncStatus::*;
+    let check = |change: &dyn Fn(&mut DisplayReport)| {
+        let mut report = report(59_940);
+        change(&mut report);
+        report.validate().is_ok()
+    };
+    // Observations are about the internal panel only.
+    assert!(!check(&|r| r.observed.as_mut().unwrap().connector = "HDMI-A-1".into()));
+    for status in [Applied, AlreadyActive, UserOverride, Reverted] {
+        assert!(check(&|r| r.status = status), "{status:?}");
+        assert!(!check(&|r| (r.status, r.observed) = (status, None)), "{status:?}");
+    }
+    for status in [Kept, Failed] {
+        assert!(check(&|r| (r.status, r.observed, r.selected_mhz) = (status, None, None)));
+    }
+    assert!(!check(&|r| r.selected_mhz = None));
+    assert!(!check(&|r| r.selected_mhz = Some(165_000)));
+    assert!(!check(&|r| (r.status, r.requested_hz) = (AlreadyActive, 165)));
+
+    assert!(!check(&|r| r.status = Unsupported));
+    assert!(!check(&|r| (r.status, r.observed) = (Unsupported, None)));
+    assert!(!check(&|r| r.backend = DisplayBackendKind::Unknown));
+    assert!(check(&|r| {
+        *r = DisplayReport { reason: None, ..r.clone() };
+        (r.backend, r.status) = (DisplayBackendKind::Unknown, Unsupported);
+        (r.observed, r.selected_mhz) = (None, None);
+        r.variable_refresh = None;
+        r.available_mhz.clear();
+    }));
+}
+
+#[test]
 fn reports_expire() {
     let start = Instant::now();
     let mut slot = DisplayReportSlot::default();

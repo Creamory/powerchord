@@ -83,7 +83,10 @@ impl Rig {
     }
 
     fn poll(&mut self) -> Option<DisplayReport> {
-        self.sync.poll(self.now, &self.request)
+        let report = self.sync.poll(self.now, &self.request)?;
+        // The daemon must accept whatever this session says.
+        assert!(report.validate().is_ok(), "{report:?}");
+        Some(report)
     }
 
     /// Polls every 1.5 s like the real loop and returns the last report.
@@ -220,6 +223,25 @@ fn an_unreadable_desktop_is_retried_with_backoff() {
     rig.desktop.edit(|s| s.broken = false);
     assert_eq!(rig.run(400).unwrap().status, DisplaySyncStatus::AlreadyActive);
     assert_eq!(rig.desktop.mhz("eDP-1"), 60_000);
+}
+
+#[test]
+fn an_outdated_success_is_not_reported_again() {
+    let mut outputs = panel();
+    outputs.push(output("HDMI-A-1", &[(2560, 1440, 143_856)], 0));
+    outputs[1].x = 1920;
+    outputs[1].enabled = false;
+    let mut rig = Rig::new(outputs);
+    assert_eq!(rig.poll().unwrap().status, DisplaySyncStatus::Applied);
+    // The compositor lays the outputs out again and picks another panel mode on the way.
+    rig.desktop.edit(|s| {
+        s.outputs[1].enabled = true;
+        s.outputs[0].current = 0;
+    });
+    rig.now += Duration::from_secs(31);
+    let report = rig.poll().unwrap();
+    assert_eq!(report.status, DisplaySyncStatus::ObservedOnly);
+    assert_eq!(report.observed.unwrap().refresh_mhz, 165_000);
 }
 
 #[test]

@@ -403,7 +403,7 @@ impl SessionSync {
             });
         }
         self.last = Some(outcome);
-        Ok(report)
+        Ok(report.reconciled())
     }
 
     fn observe(
@@ -462,7 +462,7 @@ impl SessionSync {
         } else {
             new(DisplaySyncStatus::ObservedOnly, None)
         };
-        Ok(report.with_panel(panel))
+        Ok(report.with_panel(panel).reconciled())
     }
 
     fn unsupported_report(&self, request: &SyncRequest) -> DisplayReport {
