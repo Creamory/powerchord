@@ -4,4 +4,5 @@ mod apply;
 mod fake;
 mod parse;
 mod policy;
+mod report;
 mod session;

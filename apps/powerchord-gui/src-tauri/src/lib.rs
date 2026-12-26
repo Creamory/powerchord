@@ -66,7 +66,7 @@ impl AppState {
         if snapshot.is_mock {
             return;
         }
-        let target_hz = snapshot.telemetry.active_refresh_hz;
+        let target_hz = snapshot.config.active_profile().display_refresh_hz;
         let prev = self.last_applied_hz.swap(target_hz, Ordering::Relaxed);
         if prev != target_hz && target_hz > 0 {
             thread::spawn(move || {
@@ -106,6 +106,7 @@ impl AppState {
             IpcRequest::SetSimDiscordHog { enabled } => backend.set_sim_discord_hog(enabled),
             IpcRequest::SetSimAcPower { on_ac } => backend.set_sim_ac_power(on_ac),
             IpcRequest::SetSimWorkload { workload } => backend.set_sim_workload(workload),
+            IpcRequest::ReportDisplay { report } => backend.report_display(report),
         };
 
         result.map_err(|e| e.to_string())?;

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use powerchord_core::{
-    AutomationConfig, ChordId, ChordProfile, FanCurve, FanMode, KeyboardConfig, MockWorkload,
+    AutomationConfig, ChordId, ChordProfile, DisplayReport, FanCurve, FanMode, KeyboardConfig, MockWorkload,
     SystemSnapshot, ThemeId, UsbOffCharging,
 };
 use serde::{Deserialize, Serialize};
@@ -82,6 +82,10 @@ pub enum IpcRequest {
     },
     SetSimWorkload {
         workload: MockWorkload,
+    },
+    /// Display mode observed by the user session. Daemons before phase 7 reject it.
+    ReportDisplay {
+        report: DisplayReport,
     },
 }
 

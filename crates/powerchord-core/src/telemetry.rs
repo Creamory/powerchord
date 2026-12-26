@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::chord::ChordId;
 use crate::config::PowerChordConfig;
 use crate::device::{DeviceCapabilities, DeviceInfo};
+use crate::display::DisplayTelemetry;
 
 /// Reported runtime power state for the discrete GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,7 +111,12 @@ pub struct TelemetrySnapshot {
     pub battery_power_w: f32,
     pub estimated_hours_remaining: Option<f32>,
     pub on_ac_power: bool,
+    /// Observed internal panel rate in whole Hz, 0 while no user session reports one.
+    /// The requested rate is `display.requested_hz` (or the active profile).
     pub active_refresh_hz: u16,
+    /// Requested and observed display state. Absent in snapshots of older daemons.
+    #[serde(default)]
+    pub display: Option<DisplayTelemetry>,
     pub warnings: Vec<String>,
 }
 

@@ -3,13 +3,14 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use crate::acer::{AcerNitroExtension, GenericLaptopExtension, VendorExtension};
 use crate::backend::{CoreError, HardwareBackend};
 use crate::chord::{ChordId, ChordProfile, CpuEpp, DgpuPolicy, FanMode, PlatformProfile};
 use crate::config::{AutomationConfig, KeyboardConfig, PowerChordConfig, ThemeId, UsbOffCharging};
 use crate::device::{DeviceCapabilities, DeviceInfo};
-use crate::display::is_internal_panel_name;
+use crate::display::{is_internal_panel_name, DisplayReport, DisplayReportSlot};
 use crate::fan::{FanCurve, FanCurveState};
 use crate::mock::{MAX_USER_TGP_W, MIN_USER_TGP_W};
 use crate::nvml::{NvmlClient, NvmlTelemetry};
@@ -118,6 +119,7 @@ pub struct LinuxStandardBackend {
     idle_workload_ticks: u32,
     manual_override: bool,
     last_note: Option<String>,
+    display_report: DisplayReportSlot,
     tick_count: u64,
 }
 
@@ -179,7 +181,8 @@ impl LinuxStandardBackend {
             battery_power_w: 0.0,
             estimated_hours_remaining: None,
             on_ac_power: true,
-            active_refresh_hz: config.active_profile().display_refresh_hz,
+            active_refresh_hz: 0,
+            display: None,
             warnings: Vec::new(),
         };
 
@@ -210,6 +213,7 @@ impl LinuxStandardBackend {
             idle_workload_ticks: 0,
             manual_override: false,
             last_note: None,
+            display_report: DisplayReportSlot::default(),
             tick_count: 0,
         };
 
@@ -868,7 +872,9 @@ impl LinuxStandardBackend {
                 .estimated_hours_remaining
                 .map(|h| (h * 10.0).round() / 10.0),
             on_ac_power: battery.on_ac_power,
-            active_refresh_hz: self.config.active_profile().display_refresh_hz,
+            // Filled in by `snapshot` from the user session's report.
+            active_refresh_hz: 0,
+            display: None,
             warnings,
         };
     }
@@ -1295,12 +1301,20 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn snapshot(&self) -> SystemSnapshot {
+        let (display, active_refresh_hz) = self.display_report.telemetry(
+            self.config.active_profile().display_refresh_hz,
+            Instant::now(),
+        );
         SystemSnapshot {
             device: self.device.clone(),
             capabilities: self.capabilities.clone(),
             config: self.config.clone(),
             active_chord: self.config.active_chord,
-            telemetry: self.telemetry.clone(),
+            telemetry: TelemetrySnapshot {
+                active_refresh_hz,
+                display: Some(display),
+                ..self.telemetry.clone()
+            },
             sim: SimScenarioState {
                 hdmi_connected: !self.connected_dgpu_outputs().is_empty(),
                 discord_gpu_hog: false,
@@ -1493,6 +1507,10 @@ impl HardwareBackend for LinuxStandardBackend {
         }
         self.refresh_telemetry();
         Ok(())
+    }
+
+    fn report_display(&mut self, report: DisplayReport) -> Result<(), CoreError> {
+        self.display_report.store(report, Instant::now())
     }
 
     fn set_sim_hdmi(&mut self, _connected: bool) -> Result<(), CoreError> {

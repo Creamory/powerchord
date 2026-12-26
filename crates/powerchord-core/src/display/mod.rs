@@ -26,7 +26,9 @@ use serde::{Deserialize, Serialize};
 
 pub use apply::{apply_refresh, plan_switch, query_outputs, ApplyOutcome};
 pub use policy::{decide, internal_panel, matches_nominal, Decision, DisplayConfig, KeepReason};
-pub use report::DisplaySyncStatus;
+pub use report::{
+    DisplayReport, DisplayReportSlot, DisplaySyncStatus, DisplayTelemetry, ObservedMode,
+};
 pub use runner::{CommandOutput, CommandRunner, CommandSpec, SystemRunner};
 
 /// Tool used to talk to the running desktop session.

@@ -1,9 +1,11 @@
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crate::backend::{CoreError, HardwareBackend};
 use crate::chord::{ChordId, ChordProfile, DgpuPolicy, FanMode};
 use crate::config::{AutomationConfig, KeyboardConfig, PowerChordConfig, ThemeId, UsbOffCharging};
 use crate::device::{DeviceCapabilities, DeviceInfo};
+use crate::display::{DisplayReport, DisplayReportSlot, DisplayTelemetry};
 use crate::fan::{FanCurve, FanCurveState};
 use crate::telemetry::{
     DgpuPowerState, DgpuProcess, MockWorkload, SimScenarioState, SystemSnapshot, TelemetrySnapshot,
@@ -39,6 +41,7 @@ pub struct MockNitro16Backend {
     battery_power_w: f32,
     estimated_hours_remaining: Option<f32>,
     warnings: Vec<String>,
+    display_report: DisplayReportSlot,
     tick_count: u64,
 }
 
@@ -74,6 +77,7 @@ impl MockNitro16Backend {
             battery_power_w: 0.0,
             estimated_hours_remaining: None,
             warnings: Vec::new(),
+            display_report: DisplayReportSlot::default(),
             tick_count: 0,
         };
         backend.recompute_derived_instant();
@@ -83,6 +87,17 @@ impl MockNitro16Backend {
     /// Creates a simulator using an in-memory config with no disk writes.
     pub fn in_memory() -> Self {
         Self::new(None)
+    }
+
+    /// The simulated panel follows the profile unless a client reported something else.
+    fn simulated_display(&self) -> (DisplayTelemetry, u16) {
+        let requested_hz = self.config.active_profile().display_refresh_hz;
+        let (display, reported_hz) = self.display_report.telemetry(requested_hz, Instant::now());
+        let active_hz = match &display.report {
+            Some(_) => reported_hz,
+            None => requested_hz,
+        };
+        (display, active_hz)
     }
 
     fn persist_config(&self) {
@@ -405,6 +420,7 @@ impl HardwareBackend for MockNitro16Backend {
     }
 
     fn snapshot(&self) -> SystemSnapshot {
+        let (display, active_refresh_hz) = self.simulated_display();
         SystemSnapshot {
             device: self.device.clone(),
             capabilities: self.capabilities.clone(),
@@ -429,7 +445,8 @@ impl HardwareBackend for MockNitro16Backend {
                     .estimated_hours_remaining
                     .map(|h| (h * 10.0).round() / 10.0),
                 on_ac_power: self.sim.on_ac_power,
-                active_refresh_hz: self.config.active_profile().display_refresh_hz,
+                active_refresh_hz,
+                display: Some(display),
                 warnings: self.warnings.clone(),
             },
             sim: self.sim.clone(),
@@ -618,6 +635,10 @@ impl HardwareBackend for MockNitro16Backend {
             return Ok(());
         }
         Err(CoreError::ProcessNotFound(pid))
+    }
+
+    fn report_display(&mut self, report: DisplayReport) -> Result<(), CoreError> {
+        self.display_report.store(report, Instant::now())
     }
 
     fn set_sim_hdmi(&mut self, connected: bool) -> Result<(), CoreError> {

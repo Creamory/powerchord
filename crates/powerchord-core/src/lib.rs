@@ -18,7 +18,10 @@ pub use config::{
     AutomationConfig, KeyboardConfig, PowerChordConfig, RgbEffect, ThemeId, UsbOffCharging,
 };
 pub use device::{DeviceCapabilities, DeviceInfo};
-pub use display::is_internal_panel_name;
+pub use display::{
+    is_internal_panel_name, DisplayReport, DisplayReportSlot, DisplaySyncStatus, DisplayTelemetry,
+    ObservedMode,
+};
 pub use display_legacy::DisplayManager;
 pub use fan::{FanCurve, FanCurveState, FanPoint};
 pub use linux::LinuxStandardBackend;

@@ -316,7 +316,7 @@ fn main() -> ExitCode {
                     send_request(&socket, &IpcRequest::GetSnapshot)
                 {
                     if !snapshot.is_mock {
-                        let target_hz = snapshot.telemetry.active_refresh_hz;
+                        let target_hz = snapshot.config.active_profile().display_refresh_hz;
                         if last_hz != Some(target_hz) {
                             match DisplayManager::apply_refresh_rate(target_hz, false) {
                                 Ok(Some(plan)) => {
