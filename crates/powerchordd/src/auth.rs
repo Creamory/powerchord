@@ -24,8 +24,8 @@ use tokio::time::timeout;
 use tracing::{info, warn};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-/// Exists while systemd-logind or elogind runs. The same test is used by `sd_booted`-style
-/// helpers in libsystemd, so a crashed bus is not mistaken for a system without logind.
+/// Created by systemd-logind and elogind. Testing the directory instead of the bus name keeps a
+/// crashed logind or bus from being mistaken for a system without logind.
 const LOGIND_MARKER: &str = "/run/systemd/seats";
 const LOGIND: &str = "org.freedesktop.login1";
 const OPT_IN_GROUP: &str = "powerchord";
