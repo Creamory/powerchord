@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+# Installer scenarios against a temporary root with fake systemctl and busctl commands.
+# Runs unprivileged and touches nothing outside its temporary directory.
+set -euo pipefail
+
+if [[ $EUID == 0 ]]; then
+  echo "Run this test as a regular user." >&2
+  exit 1
+fi
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "${tmp:?}"' EXIT
+mkdir -p "$tmp/path" "$tmp/bin"
+
+# Unit state lives in $FAKE/<unit>/{installed,enabled,active,masked}.
+# FAIL_ON and KILL_ON are patterns for the argument list. KILL_ON simulates a power loss,
+# or an interruption when SIGNAL is TERM.
+cat >"$tmp/path/systemctl" <<'FAKE'
+#!/usr/bin/env bash
+set -u
+echo "systemctl $*" >>"$FAKE/log"
+# shellcheck disable=SC2053
+[[ -n ${KILL_ON:-} && "$*" == $KILL_ON ]] && { kill -"${SIGNAL:-KILL}" "$PPID"; exit 1; }
+# shellcheck disable=SC2053
+[[ -n ${FAIL_ON:-} && "$*" == $FAIL_ON ]] && exit 1
+command=$1 now=0 unit=${!#}
+[[ " $* " == *" --now "* ]] && now=1
+dir=$FAKE/$unit
+installed() {
+  if [[ $unit == powerchordd.service ]]; then
+    [[ -e $POWERCHORD_TEST_ROOT/usr/lib/systemd/system/$unit ]]
+  else
+    [[ -e $dir/installed ]]
+  fi
+}
+case $command in
+  daemon-reload) ;;
+  show)
+    if [[ -e $dir/masked ]]; then echo masked
+    elif installed; then echo loaded
+    else echo not-found; fi
+    ;;
+  is-enabled)
+    if [[ -e $dir/masked ]]; then echo masked; exit 1; fi
+    installed || { echo not-found; exit 4; }
+    [[ -e $dir/enabled ]] && { echo enabled; exit 0; }
+    echo disabled; exit 1
+    ;;
+  is-active)
+    [[ -e $dir/active ]] && { echo active; exit 0; }
+    echo inactive; exit 3
+    ;;
+  stop) rm -f "$dir/active" ;;
+  start | restart)
+    [[ -e $dir/masked ]] && exit 1
+    installed || exit 5
+    mkdir -p "$dir"
+    [[ -n ${CRASHING:-} && $unit == "$CRASHING" ]] || touch "$dir/active"
+    ;;
+  mask) mkdir -p "$dir"; touch "$dir/masked" ;;
+  unmask) rm -f "$dir/masked" ;;
+  enable) mkdir -p "$dir"; touch "$dir/enabled" ;;
+  disable) rm -f "$dir/enabled"; ((now)) && rm -f "$dir/active" ;;
+  *) echo "unexpected: systemctl $*" >&2; exit 99 ;;
+esac
+exit 0
+FAKE
+cat >"$tmp/path/busctl" <<'FAKE'
+#!/usr/bin/env bash
+echo "busctl $*" >>"$FAKE/log"
+FAKE
+chmod +x "$tmp/path/systemctl" "$tmp/path/busctl"
+export PATH="$tmp/path:$PATH" POWERCHORD_SETTLE_SECONDS=0 POWERCHORD_BIN_SOURCE="$tmp/bin"
+
+PPD=power-profiles-daemon.service
+TLP=tlp.service
+
+fail() {
+  echo "FAILED: $scenario: $*" >&2
+  [[ -f $tmp/output ]] && cat "$tmp/output" >&2
+  exit 1
+}
+version() {
+  local binary
+  for binary in powerchordd powerchord powerchord-gui; do
+    echo "$1" >"$tmp/bin/$binary"
+  done
+}
+unit() {
+  local name=$1 flag
+  shift
+  mkdir -p "$FAKE/$name"
+  for flag; do touch "$FAKE/$name/$flag"; done
+}
+# Prints the state flags of a unit in a fixed order.
+flags() {
+  local flag result=''
+  for flag in installed enabled active masked; do
+    [[ -e $FAKE/$1/$flag ]] && result+="$flag "
+  done
+  echo "${result% }"
+}
+expect() {
+  [[ $(flags "$1") == "$2" ]] || fail "$1 is '$(flags "$1")', expected '$2'"
+}
+run_install() { "$repo/scripts/install.sh" --prebuilt "$@" >"$tmp/output" 2>&1; }
+run_uninstall() { "$repo/scripts/uninstall.sh" "$@" >"$tmp/output" 2>&1; }
+installed_version() { cat "$POWERCHORD_TEST_ROOT/usr/bin/powerchordd" 2>/dev/null || echo none; }
+expect_clean() {
+  [[ $(installed_version) == none ]] || fail "files are left behind"
+  [[ ! -e $POWERCHORD_TEST_ROOT/var/lib/powerchord ]] || fail "state is left behind"
+  expect powerchordd.service ""
+}
+begin() {
+  scenario=$1
+  export POWERCHORD_TEST_ROOT="$tmp/$1/root" FAKE="$tmp/$1/units"
+  mkdir -p "$POWERCHORD_TEST_ROOT" "$FAKE"
+  version 1
+  unit "$PPD" installed enabled active
+}
+
+begin install-and-uninstall
+unit "$TLP" installed
+run_install || fail "install"
+expect "$PPD" "installed enabled masked"
+expect "$TLP" "installed masked"
+expect tuned-ppd.service ""
+expect powerchordd.service "enabled active"
+[[ ! -e $POWERCHORD_TEST_ROOT/var/lib/powerchord/previous ]] || fail "snapshot kept"
+mkdir -p "$POWERCHORD_TEST_ROOT/etc/powerchord"
+echo user >"$POWERCHORD_TEST_ROOT/etc/powerchord/config.toml"
+run_uninstall || fail "uninstall"
+expect "$PPD" "installed enabled active"
+expect "$TLP" "installed"
+expect_clean
+[[ -f $POWERCHORD_TEST_ROOT/etc/powerchord/config.toml ]] || fail "config deleted"
+grep -q "Kept the system configuration" "$tmp/output" || fail "does not mention the config"
+run_uninstall --purge || fail "second uninstall"
+[[ ! -e $POWERCHORD_TEST_ROOT/etc/powerchord ]] || fail "purge kept the config"
+
+begin reinstall-keeps-original-state
+run_install || fail "install"
+version 2
+run_install || fail "reinstall"
+[[ $(installed_version) == 2 ]] || fail "not upgraded"
+unit "$TLP" installed enabled active # installed by the user after PowerChord
+run_install || fail "third install"
+expect "$TLP" "installed enabled masked"
+run_uninstall || fail "uninstall"
+expect "$PPD" "installed enabled active"
+expect "$TLP" "installed enabled active"
+expect_clean
+
+begin existing-masks-are-kept
+unit "$TLP" installed enabled masked
+run_install || fail "install"
+run_uninstall || fail "uninstall"
+expect "$TLP" "installed enabled masked"
+expect "$PPD" "installed enabled active"
+
+begin failed-first-install-is-undone
+unit "$TLP" installed enabled active
+for point in "daemon-reload" "stop $TLP" "enable powerchordd.service" "restart powerchordd.service"; do
+  FAIL_ON=$point run_install && fail "succeeded despite failing: $point"
+  expect "$PPD" "installed enabled active"
+  expect "$TLP" "installed enabled active"
+  # A permanently failing daemon-reload also fails the rollback, which must stay retryable.
+  if [[ $point == daemon-reload ]]; then
+    [[ -d $POWERCHORD_TEST_ROOT/var/lib/powerchord/previous ]] || fail "state was dropped"
+    run_uninstall || fail "uninstall after failed rollback"
+  fi
+  expect_clean
+done
+CRASHING=powerchordd.service run_install && fail "accepted a crashing daemon"
+expect "$PPD" "installed enabled active"
+expect_clean
+
+begin failed-upgrade-returns-to-the-old-version
+run_install || fail "install"
+version 2
+unit "$TLP" installed active
+FAIL_ON="restart powerchordd.service" run_install && fail "upgrade succeeded"
+[[ $(installed_version) == 1 ]] || fail "old version not restored"
+expect powerchordd.service "enabled active"
+expect "$PPD" "installed enabled masked"
+expect "$TLP" "installed active"
+run_uninstall || fail "uninstall"
+expect "$PPD" "installed enabled active"
+expect_clean
+
+begin interrupted-by-signal
+SIGNAL=TERM KILL_ON="mask $PPD" run_install && fail "ignored the signal"
+expect "$PPD" "installed enabled active"
+expect_clean
+
+begin power-loss-then-retry
+for point in "stop $PPD" "mask $PPD" "enable powerchordd.service"; do
+  { KILL_ON=$point run_install; } 2>/dev/null && fail "survived: $point"
+done
+run_install || fail "retry"
+expect powerchordd.service "enabled active"
+run_uninstall || fail "uninstall"
+expect "$PPD" "installed enabled active"
+expect_clean
+
+begin power-loss-then-failure-or-uninstall
+{ KILL_ON="enable powerchordd.service" run_install; } 2>/dev/null && fail "survived"
+expect "$PPD" "installed enabled masked"
+FAIL_ON="restart powerchordd.service" run_install && fail "succeeded"
+expect "$PPD" "installed enabled active"
+expect_clean
+{ KILL_ON="enable powerchordd.service" run_install; } 2>/dev/null && fail "survived"
+run_uninstall || fail "uninstall"
+expect "$PPD" "installed enabled active"
+expect_clean
+
+begin upgrade-from-marker-files
+unit "$PPD" masked
+rm -f "$FAKE/$PPD/active"
+mkdir -p "$POWERCHORD_TEST_ROOT/var/lib/powerchord"
+touch "$POWERCHORD_TEST_ROOT/var/lib/powerchord/$PPD.masked"
+run_install || fail "install"
+run_uninstall || fail "uninstall"
+expect "$PPD" "installed enabled active"
+expect_clean
+
+begin uninstall-can-be-retried
+run_install || fail "install"
+FAIL_ON="start $PPD" run_uninstall && fail "ignored a restore failure"
+run_uninstall || fail "retry"
+expect "$PPD" "installed enabled active"
+expect_clean
+
+begin replaced-service-was-removed
+run_install || fail "install"
+rm -f "$FAKE/$PPD/installed" "$FAKE/$PPD/enabled"
+run_uninstall || fail "uninstall"
+expect "$PPD" ""
+
+begin staging
+stage="$tmp/staging/pkg"
+run_install --destdir "$stage" || fail "stage"
+[[ -x $stage/usr/bin/powerchordd ]] || fail "binary missing"
+[[ -f $stage/usr/lib/systemd/system/powerchordd.service ]] || fail "unit missing"
+run_install --destdir "$stage-openrc" --no-init || fail "stage without init"
+[[ ! -e $stage-openrc/usr/lib/systemd ]] || fail "unit staged without systemd"
+POWERCHORD_UNIT_DIR=/lib/systemd/system run_install --destdir "$stage-deb" || fail "override"
+[[ -f $stage-deb/lib/systemd/system/powerchordd.service ]] || fail "unit dir ignored"
+run_install --destdir / && fail "accepted / as staging directory"
+[[ ! -e $FAKE/log ]] || fail "staging called systemctl"
+expect "$PPD" "installed enabled active"
+
+begin no-init
+run_install --no-init || fail "install"
+[[ $(installed_version) == 1 ]] || fail "files missing"
+run_uninstall --no-init || fail "uninstall"
+expect_clean
+[[ ! -e $FAKE/log ]] || fail "systemctl was called"
+
+echo "Installer scenarios passed."
