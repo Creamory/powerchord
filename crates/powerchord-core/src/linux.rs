@@ -671,6 +671,10 @@ impl LinuxStandardBackend {
     }
 
     fn run_automation(&mut self) {
+        // AC and workload changes are picked up from the same baseline once the hold ends.
+        if self.config.is_held() {
+            return;
+        }
         let auto = self.config.automation.clone();
         let on_ac = self.telemetry.on_ac_power;
 
@@ -1333,8 +1337,20 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_chord(&mut self, chord: ChordId) -> Result<(), CoreError> {
+        self.config.cancel_hold();
         self.switch_chord_internal(chord, true);
         Ok(())
+    }
+
+    fn set_chord_hold(&mut self, chord: Option<ChordId>) -> Result<(), CoreError> {
+        if let Some(target) = self.config.apply_hold(chord) {
+            self.switch_chord_internal(target, false);
+        }
+        Ok(())
+    }
+
+    fn chord_hold_active(&self) -> bool {
+        self.config.is_held()
     }
 
     fn set_fan_mode(&mut self, mode: FanMode) -> Result<(), CoreError> {
@@ -1776,6 +1792,35 @@ mod tests {
         backend.apply_backlight_pct(50);
         assert_eq!(read_trimmed(&bl.join("brightness")).as_deref(), Some("32768"));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn automation_waits_for_a_chord_hold_to_end() {
+        let (base, sysfs, proc) = make_temp_roots("hold-automation");
+        let ac = sysfs.join("class/power_supply/ACAD");
+        write_file(&ac.join("type"), "Mains\n");
+        write_file(&ac.join("online"), "1\n");
+        let mut backend = LinuxStandardBackend::with_roots(sysfs, proc, None, false, false);
+        backend.set_chord(ChordId::Max).unwrap();
+        backend.set_chord_hold(Some(ChordId::Low)).unwrap();
+        backend.tick();
+
+        write_file(&ac.join("online"), "0\n");
+        backend.tick();
+        write_file(&ac.join("online"), "1\n");
+        backend.tick();
+        backend.set_chord_hold(None).unwrap();
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Max);
+
+        backend.set_chord_hold(Some(ChordId::Max)).unwrap();
+        write_file(&ac.join("online"), "0\n");
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Max, "the hold wins on battery");
+        backend.set_chord_hold(None).unwrap();
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Low, "then automation catches up");
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -9,6 +9,7 @@ pub mod fan;
 pub mod linux;
 pub mod mock;
 pub mod nvml;
+pub mod process;
 pub mod telemetry;
 
 pub use acer::{normalize_hex6, AcerNitroExtension, GenericLaptopExtension, VendorExtension};

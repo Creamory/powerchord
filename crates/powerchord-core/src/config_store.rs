@@ -203,6 +203,27 @@ impl PowerChordConfig {
         Ok(backup)
     }
 
+    /// Starts, changes or (with `None`) ends a temporary override of the active chord.
+    /// Returns the chord to activate, or `None` when there is nothing to do.
+    pub fn apply_hold(&mut self, chord: Option<ChordId>) -> Option<ChordId> {
+        match chord {
+            Some(chord) => {
+                self.runtime.held_over.get_or_insert(self.active_chord);
+                Some(chord)
+            }
+            None => self.runtime.held_over.take(),
+        }
+    }
+
+    /// Forgets the override because the user chose a chord.
+    pub fn cancel_hold(&mut self) {
+        self.runtime.held_over = None;
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.runtime.held_over.is_some()
+    }
+
     /// Problems the user should see. Included in every snapshot's telemetry warnings.
     pub fn storage_warnings(&self) -> Vec<String> {
         let runtime = &self.runtime;
@@ -448,6 +469,32 @@ mod tests {
         let reloaded = PowerChordConfig::load_from_path(&path).unwrap();
         assert_eq!(reloaded.active_chord, ChordId::Medium);
         assert!(reloaded.storage_warnings().is_empty());
+    }
+
+    #[test]
+    fn a_hold_is_never_saved_as_the_users_choice() {
+        let dir = TempDir::new("hold");
+        let path = dir.0.join("config.toml");
+        let saved = || PowerChordConfig::load_from_path(&path).unwrap().active_chord;
+        let mut backend = MockNitro16Backend::new(Some(path.clone()));
+        backend.set_chord(ChordId::MaxLlm).unwrap();
+
+        backend.set_chord_hold(Some(ChordId::Low)).unwrap();
+        backend.set_boot_sound(true).unwrap();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Low);
+        assert_eq!(saved(), ChordId::MaxLlm);
+
+        backend.set_chord_hold(Some(ChordId::Max)).unwrap();
+        backend.set_chord_hold(None).unwrap();
+        assert!(!backend.chord_hold_active());
+        assert_eq!(backend.snapshot().active_chord, ChordId::MaxLlm);
+
+        backend.set_chord_hold(Some(ChordId::Low)).unwrap();
+        backend.set_chord(ChordId::Max).unwrap();
+        assert!(!backend.chord_hold_active());
+        backend.set_chord_hold(None).unwrap();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Max);
+        assert_eq!(saved(), ChordId::Max);
     }
 
     #[test]

@@ -1,9 +1,12 @@
+use std::path::Path;
+
 use thiserror::Error;
 
 use crate::chord::{ChordId, ChordProfile, FanMode};
 use crate::config::{AutomationConfig, KeyboardConfig, ThemeId, UsbOffCharging};
 use crate::device::{DeviceCapabilities, DeviceInfo};
 use crate::fan::FanCurve;
+use crate::process::runs_entirely_as;
 use crate::telemetry::{MockWorkload, SystemSnapshot};
 
 /// Domain errors returned by hardware backends and configuration persistence.
@@ -31,6 +34,14 @@ pub trait HardwareBackend: Send {
     fn tick(&mut self);
 
     fn set_chord(&mut self, chord: ChordId) -> Result<(), CoreError>;
+
+    /// Temporarily overrides the active chord, or ends the override with `None`.
+    ///
+    /// The user's own choice stays the saved one and returns when the override ends.
+    /// Automation pauses meanwhile and [`Self::set_chord`] cancels the override.
+    fn set_chord_hold(&mut self, chord: Option<ChordId>) -> Result<(), CoreError>;
+    fn chord_hold_active(&self) -> bool;
+
     fn set_fan_mode(&mut self, mode: FanMode) -> Result<(), CoreError>;
     fn set_dgpu_tgp_limit(&mut self, watts: u16) -> Result<(), CoreError>;
     fn update_chord_profile(&mut self, profile: ChordProfile) -> Result<(), CoreError>;
@@ -50,6 +61,16 @@ pub trait HardwareBackend: Send {
     fn set_theme(&mut self, theme: ThemeId) -> Result<(), CoreError>;
 
     fn release_dgpu_process(&mut self, pid: u32) -> Result<(), CoreError>;
+
+    /// Releases a process on behalf of an unprivileged client, which may only stop its own.
+    fn release_dgpu_process_for(&mut self, pid: u32, caller_uid: u32) -> Result<(), CoreError> {
+        if !runs_entirely_as(Path::new("/proc"), pid, caller_uid) {
+            return Err(CoreError::InvalidParameter(format!(
+                "PID {pid} size ait değil; yalnızca kendi süreçlerinizi sonlandırabilirsiniz"
+            )));
+        }
+        self.release_dgpu_process(pid)
+    }
 
     // Simulation controls (no-op or unsupported on real hardware backends in future phases).
     fn set_sim_hdmi(&mut self, connected: bool) -> Result<(), CoreError>;
