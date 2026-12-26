@@ -328,8 +328,8 @@ impl LinuxStandardBackend {
         backend.refresh_telemetry();
         backend.prev_on_ac = backend.power.external_power();
         backend.init_power();
-        // A fan failure is surfaced in the snapshot and retried by the next tick.
-        let _ = backend.apply_active_profile();
+        backend.apply_profile_settings();
+        backend.start_cooling();
         backend
     }
 
@@ -470,9 +470,15 @@ impl LinuxStandardBackend {
         by_pid.into_values().collect()
     }
 
-    /// Applies everything it can. An error means that the fan interface is broken; it is also
-    /// surfaced in the snapshot and retried by the next tick.
+    /// Applies everything it can and samples again. An error means that the fan interface is
+    /// broken; it is also surfaced in the snapshot and retried by the next tick.
     fn apply_active_profile(&mut self) -> Result<(), CoreError> {
+        self.apply_profile_settings();
+        self.apply_fan_mode()
+    }
+
+    /// Everything in the active profile except the fans.
+    fn apply_profile_settings(&mut self) {
         let profile = self.config.active_profile().clone();
         self.config.lcd_overdrive = profile.lcd_overdrive;
         self.apply_power_controls(&profile);
@@ -482,9 +488,8 @@ impl LinuxStandardBackend {
                 "Salt-okunur mod aktif: profil bellekte güncellendi, /sys yazımı yapılmadı"
                     .to_string(),
             );
-            return Ok(());
+            return;
         }
-        let fans = self.apply_fan_mode(profile.fan_mode);
         if let Some(ref mut ext) = self.vendor {
             if self.capabilities.has_lcd_overdrive {
                 let result = ext.set_lcd_overdrive(profile.lcd_overdrive, self.read_only);
@@ -495,7 +500,6 @@ impl LinuxStandardBackend {
                 );
             }
         }
-        fans
     }
 
     /// Looks for a fan driver that was loaded after startup and takes it over.
@@ -528,20 +532,29 @@ impl LinuxStandardBackend {
         self.clock.boottime().saturating_sub(self.sampled_at)
     }
 
-    fn apply_fan_mode(&mut self, mode: FanMode) -> Result<(), CoreError> {
-        let result = match self.vendor.as_deref_mut() {
-            Some(ext) => self.cooling.request_mode(mode, ext, self.read_only),
-            None => return Ok(()),
-        };
-        self.refresh_fan_capabilities();
-        result
+    /// Puts the fan mode of the active profile in force, based on samples taken now.
+    fn apply_fan_mode(&mut self) -> Result<(), CoreError> {
+        self.refresh_telemetry();
+        self.run_cooling(true)
     }
 
-    /// Runs the fan policy on fresh samples. If the system slept or stalled since they were taken,
-    /// they are taken again, and if that does not help the firmware gets the fans.
-    fn step_cooling(&mut self) {
+    /// The firmware has the fans at this point. Curves start with the first tick, full speed at
+    /// once. A failure is surfaced in the snapshot and retried by the next tick.
+    fn start_cooling(&mut self) {
+        if self.config.active_profile().fan_mode == FanMode::Custom {
+            self.cooling.power_event();
+        } else {
+            let _ = self.run_cooling(true);
+        }
+        self.refresh_fan_capabilities();
+    }
+
+    /// Runs the fan policy on fresh samples, for a tick or for a newly requested profile. If the
+    /// system slept or stalled since they were taken, they are taken again, and if that does not
+    /// help the firmware gets the fans.
+    fn run_cooling(&mut self, requested: bool) -> Result<(), CoreError> {
         if self.vendor.is_none() {
-            return;
+            return Ok(());
         }
         if self.sample_age() > MAX_COMMAND_AGE {
             self.cooling.power_event();
@@ -550,7 +563,7 @@ impl LinuxStandardBackend {
         let too_old = self.sample_age() > MAX_COMMAND_AGE;
         let (Some(ext), Some(samples)) = (self.vendor.as_deref_mut(), &self.telemetry.sensors)
         else {
-            return;
+            return Ok(());
         };
         let mut cpu_temp = samples.cpu_temp.clone();
         if too_old && cpu_temp.status == SampleStatus::Valid {
@@ -562,8 +575,14 @@ impl LinuxStandardBackend {
             gpu_power: self.gpu_power,
         };
         let profile = self.config.active_profile();
-        self.cooling.step(profile, inputs, ext, self.read_only);
+        let result = if requested {
+            self.cooling.request(profile, inputs, ext, self.read_only)
+        } else {
+            self.cooling.step(profile, inputs, ext, self.read_only);
+            Ok(())
+        };
         self.refresh_fan_capabilities();
+        result
     }
 
     /// Offers fan control only while the interface answers and accepts what it is told. The driver
@@ -611,9 +630,7 @@ impl LinuxStandardBackend {
             self.manual_override = true;
         }
         self.persist_config();
-        let applied = self.apply_active_profile();
-        self.refresh_telemetry();
-        applied
+        self.apply_active_profile()
     }
 
     /// Stops a process from the last snapshot. With an `owner`, only if it belongs to that user.
@@ -1100,7 +1117,7 @@ impl HardwareBackend for LinuxStandardBackend {
         self.run_automation();
         self.revalidate_controls(resumed);
         // Last, so that the fan setting survives platform profile and driver side effects.
-        self.step_cooling();
+        let _ = self.run_cooling(false);
     }
 
     fn shutdown(&mut self) -> Result<(), CoreError> {
@@ -1131,7 +1148,7 @@ impl HardwareBackend for LinuxStandardBackend {
     fn set_fan_mode(&mut self, mode: FanMode) -> Result<(), CoreError> {
         self.config.active_profile_mut().fan_mode = mode;
         self.persist_config();
-        self.apply_fan_mode(mode)
+        self.apply_fan_mode()
     }
 
     fn set_dgpu_tgp_limit(&mut self, watts: u16) -> Result<(), CoreError> {
@@ -1145,13 +1162,11 @@ impl HardwareBackend for LinuxStandardBackend {
         let id = profile.id;
         self.config.profiles.insert(id, profile);
         self.persist_config();
-        let applied = if id == self.config.active_chord {
-            self.apply_active_profile()
-        } else {
-            Ok(())
-        };
+        if id == self.config.active_chord {
+            return self.apply_active_profile();
+        }
         self.refresh_telemetry();
-        applied
+        Ok(())
     }
 
     fn set_fan_curves(

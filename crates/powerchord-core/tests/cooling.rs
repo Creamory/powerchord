@@ -774,3 +774,28 @@ fn an_interface_that_cannot_be_read_is_not_offered_as_a_capability() {
     assert!(!offered(&backend));
 }
 
+
+#[test]
+fn a_profile_switch_never_brings_back_a_speed_without_valid_temperatures() {
+    let tree = Tree::acer();
+    let mut backend = custom(&tree);
+    tree.cpu_temp("bad");
+    // Also before a tick has noticed the loss.
+    backend.set_chord(ChordId::MaxLlm).unwrap();
+    assert_eq!(tree.fan(), "0,0");
+    assert_eq!(status(&backend).state, FanControlState::Fallback);
+    backend.tick();
+    backend.set_chord(ChordId::MaxLlm).unwrap();
+    assert_eq!(tree.fan(), "0,0");
+}
+
+#[test]
+fn choosing_a_custom_profile_applies_its_curve_to_the_current_temperature() {
+    let tree = Tree::acer();
+    let clock = TestClock::default();
+    let mut backend = tree.backend_with(false, &clock);
+    clock.suspend(3600);
+    tree.cpu_temp("88000");
+    backend.set_chord(ChordId::MaxLlm).unwrap();
+    assert_eq!(tree.fan(), "92,0");
+}

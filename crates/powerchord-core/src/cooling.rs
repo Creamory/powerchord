@@ -145,7 +145,7 @@ impl CoolingController {
             return;
         }
         let result = restore_with_retry(vendor);
-        self.record(FanCommand::FIRMWARE, result);
+        let _ = self.record(FanCommand::FIRMWARE, result);
     }
 
     /// Call after resume or an AC change, when the firmware or driver may have changed the fans.
@@ -159,11 +159,13 @@ impl CoolingController {
         self.gpu_curve.reset();
     }
 
-    /// Applies a requested mode right away. Custom speeds need a fresh sample, so they start with
-    /// the next [`step`](Self::step).
-    pub fn request_mode(
+    /// Applies a newly chosen profile right away, under the same rules as [`step`](Self::step), so
+    /// `inputs` must be fresh. The setting is always written, which tells the caller whether the
+    /// interface works.
+    pub fn request(
         &mut self,
-        mode: FanMode,
+        profile: &ChordProfile,
+        inputs: CoolingInputs<'_>,
         vendor: &mut dyn VendorExtension,
         read_only: bool,
     ) -> Result<(), CoreError> {
@@ -174,23 +176,12 @@ impl CoolingController {
         self.external_max = false;
         // Applying a profile can change firmware fan behaviour, so do not trust the record.
         vendor.invalidate_fan_state();
-        let command = match mode {
-            FanMode::Auto => FanCommand::FIRMWARE,
-            FanMode::Max => FanCommand::MAX,
-            // Rewrite what is in effect, which tells the caller whether the interface works.
-            FanMode::Custom => self.applied.unwrap_or(FanCommand::FIRMWARE),
-        };
         // Switching between custom profiles must not skip the recovery period.
-        if mode != FanMode::Custom {
+        if profile.fan_mode != FanMode::Custom {
             self.fallback = None;
         }
-        self.command(command, vendor);
-        match &self.write_error {
-            Some(err) => Err(CoreError::InvalidParameter(format!(
-                "Fan ayarı yazılamadı: {err}"
-            ))),
-            None => Ok(()),
-        }
+        self.evaluate(profile, inputs, vendor, false)
+            .map_err(|err| CoreError::InvalidParameter(format!("Fan ayarı yazılamadı: {err}")))
     }
 
     /// Runs the policy once. Call exactly once per tick.
@@ -224,12 +215,24 @@ impl CoolingController {
             self.manual_ticks = 0;
             vendor.invalidate_fan_state();
         }
+        // A failure is recorded and retried by the next step.
+        let _ = self.evaluate(profile, inputs, vendor, true);
+    }
+
+    /// Decides on a setting and writes it. Only ticks count towards the recovery period. The error
+    /// is that of the first failed write, even if the firmware could be put in control afterwards.
+    fn evaluate(
+        &mut self,
+        profile: &ChordProfile,
+        inputs: CoolingInputs<'_>,
+        vendor: &mut dyn VendorExtension,
+        is_tick: bool,
+    ) -> Result<(), String> {
         let ready = match profile.fan_mode {
             FanMode::Auto => {
                 self.fallback = None;
                 self.forget_sources();
-                self.command(FanCommand::FIRMWARE, vendor);
-                return;
+                return self.command(FanCommand::FIRMWARE, vendor);
             }
             // Full speed is safe without any temperature.
             FanMode::Max => {
@@ -239,17 +242,18 @@ impl CoolingController {
             FanMode::Custom => self.check_inputs(inputs),
         };
         if let Err(failure) = ready {
-            self.enter_fallback(failure, vendor);
-            return;
+            return self.enter_fallback(failure, vendor);
         }
         if let Some(good_ticks) = self.fallback.as_ref().map(|f| f.good_ticks) {
-            if good_ticks + 1 < RECOVERY_TICKS {
-                self.command(FanCommand::FIRMWARE, vendor);
-                let confirmed = self.write_error.is_none();
+            if !is_tick || good_ticks + 1 < RECOVERY_TICKS {
+                let result = self.command(FanCommand::FIRMWARE, vendor);
                 if let Some(fallback) = &mut self.fallback {
-                    fallback.good_ticks = if confirmed { good_ticks + 1 } else { 0 };
+                    fallback.good_ticks = match &result {
+                        Ok(()) => good_ticks + u32::from(is_tick),
+                        Err(_) => 0,
+                    };
                 }
-                return;
+                return result;
             }
             self.fallback = None;
             self.reset_curves();
@@ -267,10 +271,12 @@ impl CoolingController {
             },
             _ => FanCommand::MAX,
         };
-        self.command(command, vendor);
-        if let Some(err) = self.write_error.clone() {
-            self.enter_fallback(Failure::Write(err), vendor);
+        let result = self.command(command, vendor);
+        if let Err(err) = &result {
+            // Its own failure is recorded and retried.
+            let _ = self.enter_fallback(Failure::Write(err.clone()), vendor);
         }
+        result
     }
 
     /// Returns the fans to the firmware for good. Later steps and requests write nothing.
@@ -406,7 +412,11 @@ impl CoolingController {
         self.gpu_source = None;
     }
 
-    fn enter_fallback(&mut self, failure: Failure, vendor: &mut dyn VendorExtension) {
+    fn enter_fallback(
+        &mut self,
+        failure: Failure,
+        vendor: &mut dyn VendorExtension,
+    ) -> Result<(), String> {
         if !matches!(failure, Failure::SourceChanged) {
             self.forget_sources();
         }
@@ -415,17 +425,27 @@ impl CoolingController {
             failure,
             good_ticks: 0,
         });
-        self.command(FanCommand::FIRMWARE, vendor);
+        self.command(FanCommand::FIRMWARE, vendor)
     }
 
-    fn command(&mut self, command: FanCommand, vendor: &mut dyn VendorExtension) {
+    fn command(
+        &mut self,
+        command: FanCommand,
+        vendor: &mut dyn VendorExtension,
+    ) -> Result<(), String> {
         let result = vendor.apply_fan_command(command, false);
-        self.record(command, result);
+        self.record(command, result)
     }
 
-    fn record(&mut self, command: FanCommand, result: Result<(), CoreError>) {
+    fn record(
+        &mut self,
+        command: FanCommand,
+        result: Result<(), CoreError>,
+    ) -> Result<(), String> {
+        let result = result.map_err(|err| err.to_string());
         self.applied = result.is_ok().then_some(command);
-        self.write_error = result.err().map(|err| err.to_string());
+        self.write_error = result.clone().err();
+        result
     }
 }
 

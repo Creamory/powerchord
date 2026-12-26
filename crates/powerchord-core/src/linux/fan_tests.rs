@@ -143,6 +143,29 @@ fn a_driver_found_later_is_not_controlled_from_a_cached_gpu_temperature() {
 }
 
 #[test]
+fn switching_between_healthy_custom_profiles_writes_only_the_new_speed() {
+    let t = cpu_tree("custom-to-custom");
+    let (mut b, fans) = with_fans(&t);
+    for (chord, duty) in [(ChordId::Medium, 40), (ChordId::Max, 70)] {
+        let curve = FanCurve::new(vec![crate::fan::FanPoint::new(40, duty)], 3);
+        b.set_fan_curves(chord, curve.clone(), curve).unwrap();
+    }
+    b.set_chord(ChordId::Medium).unwrap();
+    b.tick();
+    fans.state().writes.clear();
+    b.set_chord(ChordId::Max).unwrap();
+    let new = FanCommand { cpu: Some(70), gpu: None };
+    assert_eq!(fans.state().writes, [new]);
+
+    // Without a temperature the old speed must not come back, not even for a moment.
+    fs::remove_file(t.sys.join(CPU_TEMP)).unwrap();
+    b.tick();
+    fans.state().writes.clear();
+    b.set_chord(ChordId::Medium).unwrap();
+    assert!(fans.state().writes.iter().all(|w| *w == FanCommand::FIRMWARE));
+}
+
+#[test]
 fn an_interface_that_refuses_writes_is_not_a_capability_but_still_retried() {
     let t = cpu_tree("refusing-fans");
     let (mut b, fans) = with_fans(&t);
