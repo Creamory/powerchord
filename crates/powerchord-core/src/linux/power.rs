@@ -39,6 +39,8 @@ pub(super) struct PowerRuntime {
     /// The GPU behind the legacy single-dGPU fields. Kept while it is removed from the bus on
     /// our own request, so it can be brought back.
     selected: Option<GpuDevice>,
+    /// The GPU that the laptop's own GPU fan cools, if that is certain. Not always the selected one.
+    fan_gpu: Option<GpuDevice>,
     gpu_power: GpuPowerController,
     /// Not selected any more, or left behind by an earlier run, with a limit of ours in force.
     former_gpus: Vec<FormerGpu>,
@@ -69,6 +71,7 @@ impl PowerRuntime {
         let ownership = runtime_dir.map(OwnershipFile::new);
         let mut runtime = Self {
             selected: None,
+            fan_gpu: built_in_gpu(&gpus),
             gpus,
             gpu_power: GpuPowerController::attached(None, ownership.clone()),
             former_gpus: Vec::new(),
@@ -142,6 +145,10 @@ impl PowerRuntime {
         self.selected = gpu;
     }
 
+    pub(super) fn fan_gpu_bdf(&self) -> Option<&str> {
+        self.fan_gpu.as_ref().map(|g| g.bdf.as_str())
+    }
+
     /// External power as far as it is known. Unknown is neither AC nor battery.
     pub(super) fn external_power(&self) -> Option<bool> {
         self.battery.external_power
@@ -162,6 +169,16 @@ impl PowerRuntime {
     fn publish(&mut self, states: Vec<ControlState>) {
         self.states.retain(|old| !states.iter().any(|new| new.id == old.id));
         self.states.extend(states);
+    }
+}
+
+/// The one discrete GPU inside the laptop. The kernel marks what sits behind an external port, but
+/// calls nothing built in, so with several unmarked ones it is anybody's guess.
+fn built_in_gpu(gpus: &[GpuDevice]) -> Option<GpuDevice> {
+    let mut inside = gpus.iter().filter(|g| g.role == GpuRole::Discrete && !g.removable);
+    match (inside.next(), inside.next()) {
+        (Some(gpu), None) => Some(gpu.clone()),
+        _ => None,
     }
 }
 
@@ -221,6 +238,16 @@ impl LinuxStandardBackend {
                 self.power.gpu_poll.reset();
                 self.device.dgpu_model = dgpu_model_label(found.as_ref());
             }
+            let fan_gpu = built_in_gpu(&self.power.gpus);
+            let ids = [&fan_gpu, &self.power.fan_gpu].map(|g| g.as_ref().map(GpuDevice::identity));
+            if ids[0] != ids[1] {
+                // What was read so far is about another GPU. The firmware has the fan until the
+                // next look.
+                self.fan_gpu_power = GpuPower::Absent;
+                self.gpu_temp_now = SensorSample::default();
+                self.cooling.reset_curves();
+            }
+            self.power.fan_gpu = fan_gpu;
             self.dgpu_bdf = found.as_ref().map(|g| g.bdf.clone());
             self.dgpu_card_name = found.as_ref().and_then(|g| g.card.clone());
             self.dgpu_audio_bdf = find_dgpu_audio(&self.sysfs_root, self.dgpu_bdf.as_deref());

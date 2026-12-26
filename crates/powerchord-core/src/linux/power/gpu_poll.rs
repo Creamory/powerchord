@@ -66,7 +66,8 @@ impl LinuxStandardBackend {
 
     /// Telemetry of the awake GPU. Returns the previous sample while backing off.
     pub(in crate::linux) fn poll_gpu_telemetry(&mut self) -> Option<NvmlTelemetry> {
-        let wanted = self.curve_needs_temperature() || self.gpu_is_needed();
+        let is_cooled = self.power.fan_gpu_bdf() == self.dgpu_bdf.as_deref();
+        let wanted = (is_cooled && self.curve_needs_temperature()) || self.gpu_is_needed();
         self.power.gpu_poll.advance(wanted);
         if self.power.gpu_poll.due {
             self.power.gpu_poll.sampled_at = self.sampled_at;
@@ -90,6 +91,8 @@ impl LinuxStandardBackend {
     /// per pass.
     pub(in crate::linux) fn other_gpus_to_ask(&mut self) -> Vec<String> {
         let mut due = Vec::new();
+        let cooled = self.power.fan_gpu_bdf().filter(|_| self.curve_needs_temperature());
+        let cooled = cooled.map(str::to_string);
         for gpu in &self.power.gpus {
             if Some(&gpu.bdf) == self.dgpu_bdf.as_ref() {
                 continue;
@@ -102,12 +105,37 @@ impl LinuxStandardBackend {
                 continue;
             }
             // A screen keeps it awake anyway.
-            poll.advance(gpu.connectors.iter().any(|c| c.connected));
+            let has_screen = gpu.connectors.iter().any(|c| c.connected);
+            poll.advance(has_screen || Some(&gpu.bdf) == cooled.as_ref());
             if poll.due {
                 due.push(gpu.bdf.clone());
             }
         }
         due
+    }
+
+    /// Power state and current driver temperature of the GPU that the laptop's own fan cools.
+    /// `selected_temp` is that of the selected GPU, which usually is the same one.
+    pub(in crate::linux) fn read_fan_gpu(
+        &mut self,
+        selected_temp: Option<(f32, Duration)>,
+    ) -> (GpuPower, Option<(f32, Duration)>) {
+        let Some(gpu) = self.power.fan_gpu.clone() else {
+            return (GpuPower::Absent, None);
+        };
+        if Some(&gpu.bdf) == self.dgpu_bdf.as_ref() {
+            return (self.gpu_power, selected_temp);
+        }
+        let known = self.power.gpus.iter().find(|g| g.bdf == gpu.bdf);
+        let power = known.map_or(GpuPower::Suspended, |g| {
+            GpuPower::from_runtime_status(g.runtime_status.as_deref(), true)
+        });
+        if power != GpuPower::Active || !self.curve_needs_temperature() {
+            return (power, None);
+        }
+        let telemetry = self.open_nvml(&gpu).ok().and_then(|api| api.query_telemetry(&gpu.bdf));
+        self.release_nvml_if_idle_policy();
+        (power, telemetry.and_then(|t| t.temp_c).map(|temp| (temp, Duration::ZERO)))
     }
 
     /// Age of what `poll_gpu_telemetry` returned.

@@ -161,7 +161,10 @@ pub struct LinuxStandardBackend {
     resume: ResumeDetector,
     sensor_tracker: SensorTracker,
     gpu_power: GpuPower,
-    /// GPU temperature read in the last refresh itself. The one in `telemetry` may be cached.
+    /// State of the GPU that the laptop's own fan cools. `Absent` if there is none for certain.
+    fan_gpu_power: GpuPower,
+    /// Temperature of that GPU, read in the last refresh itself. The one in `telemetry` is that of
+    /// the selected GPU and may be cached.
     gpu_temp_now: SensorSample,
     /// `Clock::boottime` of the last telemetry refresh.
     sampled_at: Duration,
@@ -336,6 +339,7 @@ impl LinuxStandardBackend {
             clock,
             sensor_tracker: SensorTracker::new(),
             gpu_power: GpuPower::Unknown,
+            fan_gpu_power: GpuPower::Unknown,
             gpu_temp_now: SensorSample::default(),
             sampled_at: Duration::ZERO,
             cooling,
@@ -600,7 +604,7 @@ impl LinuxStandardBackend {
         let inputs = CoolingInputs {
             cpu_temp: &cpu_temp,
             gpu_temp: &self.gpu_temp_now,
-            gpu_power: self.gpu_power,
+            gpu_power: self.fan_gpu_power,
         };
         let profile = self.config.active_profile();
         let result = if let Some(origin) = request {
@@ -630,24 +634,40 @@ impl LinuxStandardBackend {
 
     fn sample_sensors(&mut self, nvml_temp: Option<(f32, Duration)>) -> SensorTelemetry {
         let others = self.other_gpus_to_ask();
+        let (fan_gpu_power, fan_nvml_temp) = self.read_fan_gpu(nvml_temp);
+        self.fan_gpu_power = fan_gpu_power;
+        let fan_bdf = self.power.fan_gpu_bdf();
         let bdf = self.dgpu_bdf.as_deref();
         let mut ask: Vec<&str> = others.iter().map(String::as_str).collect();
         ask.extend(bdf.filter(|_| self.may_ask_gpu()));
+        let gpus: Vec<&str> = bdf.into_iter().chain(fan_bdf).collect();
         let mut channels = self.sensor_tracker.sample(
             &self.sysfs_root,
-            SampleScope::Control { gpus: bdf.as_slice(), ask: &ask },
+            SampleScope::Control { gpus: &gpus, ask: &ask },
             self.sampled_at,
         );
-        if self.gpu_power == GpuPower::Suspended {
+        if fan_gpu_power == GpuPower::Suspended {
             sensors::mark_gpu_suspended(&mut channels);
         }
-        let gpu_temp = |max_age| {
-            sensors::select_gpu_temp(&channels, self.gpu_power, bdf, nvml_temp, max_age)
-        };
-        self.gpu_temp_now = gpu_temp(Duration::ZERO);
+        let now = Duration::ZERO;
+        self.gpu_temp_now =
+            sensors::select_gpu_temp(&channels, fan_gpu_power, fan_bdf, fan_nvml_temp, now);
+        // The laptop's own sensors know nothing about a GPU outside of it.
+        let about_selected: Vec<_> = channels
+            .iter()
+            .filter(|c| fan_bdf == bdf || !c.is_embedded_gpu_temp())
+            .cloned()
+            .collect();
+        let shown_for = sensors::NVML_FRESH_FOR;
         SensorTelemetry {
             cpu_temp: sensors::select_cpu_temp(&channels),
-            gpu_temp: gpu_temp(sensors::NVML_FRESH_FOR),
+            gpu_temp: sensors::select_gpu_temp(
+                &about_selected,
+                self.gpu_power,
+                bdf,
+                nvml_temp,
+                shown_for,
+            ),
             cpu_fan: sensors::select_fan(&channels, SensorClass::CpuFan),
             gpu_fan: sensors::select_gpu_fan(&channels, bdf),
             readings: channels.into_iter().map(|c| c.reading).collect(),

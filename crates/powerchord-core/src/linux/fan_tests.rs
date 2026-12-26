@@ -150,6 +150,176 @@ fn a_driver_found_later_is_not_controlled_from_a_cached_gpu_temperature() {
     assert_eq!(gpu_duty, hot, "41 °C is no longer true");
 }
 
+/// GPU driver with one temperature per address.
+#[derive(Clone, Default)]
+struct Thermometers {
+    temps: Arc<Mutex<BTreeMap<String, f32>>>,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Thermometers {
+    fn set(&self, bdf: &str, temp: f32) {
+        self.temps.lock().unwrap().insert(bdf.to_string(), temp);
+    }
+}
+
+impl NvmlApi for Thermometers {
+    fn query_telemetry(&self, bdf: &str) -> Option<NvmlTelemetry> {
+        self.asked.lock().unwrap().push(bdf.to_string());
+        let temp_c = self.temps.lock().unwrap().get(bdf).copied();
+        Some(NvmlTelemetry { temp_c, ..NvmlTelemetry::default() })
+    }
+    fn power_limits(&self, _: &str) -> Result<PowerLimits, PowerLimitError> {
+        Err(PowerLimitError::NotSupported)
+    }
+    fn set_power_limit_mw(&self, _: &str, _: u32) -> Result<(), PowerLimitError> {
+        Err(PowerLimitError::NotSupported)
+    }
+    fn reset_locked_clocks(&self, _: &str) -> Result<(), PowerLimitError> {
+        Err(PowerLimitError::NotSupported)
+    }
+}
+
+const EXTERNAL: &str = "0000:41:00.0";
+
+/// An awake NVIDIA GPU, behind an external port or not.
+fn plug_in(t: &TempTree, card: &str, bdf: &str, external: bool) -> PathBuf {
+    let pci = add_card(&t.sys, card, bdf, VENDOR_NVIDIA, &[]);
+    if external {
+        write_file(&pci.join("removable"), "removable");
+    }
+    write_file(&pci.join("power/runtime_status"), "active");
+    write_file(&pci.join("power/control"), "auto");
+    pci
+}
+
+fn unplug(t: &TempTree, card: &str, bdf: &str) {
+    fs::remove_dir_all(t.sys.join("class/drm").join(card)).unwrap();
+    fs::remove_dir_all(t.sys.join("bus/pci/devices").join(bdf)).unwrap();
+}
+
+/// Backend with recording fans and a GPU driver, following its curves.
+fn with_gpu_curve(t: &TempTree) -> (LinuxStandardBackend, FakeFans, Thermometers) {
+    let (mut b, fans) = with_fans(t);
+    let driver = Thermometers::default();
+    let loaded = driver.clone();
+    b.enable_nvml = true;
+    b.nvml_loader = Box::new(move || Some(Box::new(loaded.clone()) as Box<dyn NvmlApi>));
+    b.close_nvml();
+    b.config.active_profile_mut().fan_mode = FanMode::Custom;
+    b.config.active_profile_mut().dgpu_policy = DgpuPolicy::OnDemand;
+    (b, fans, driver)
+}
+
+#[test]
+fn the_laptop_gpu_fan_follows_the_built_in_gpu_and_no_other() {
+    let t = cpu_tree("external-gpu");
+    plug_in(&t, "card5", EXTERNAL, true);
+    let (mut b, fans, driver) = with_gpu_curve(&t);
+    driver.set(EXTERNAL, 41.0);
+    driver.set(GPU, 95.0);
+    let curve = b.config.active_profile().gpu_fan_curve.clone();
+    let duty = |temp| Some(FanCurveState::default().evaluate(&curve, temp));
+    let gpu_fan = |fans: &FakeFans| fans.state().current.unwrap().gpu;
+    b.tick();
+    assert_eq!(b.dgpu_bdf.as_deref(), Some(EXTERNAL));
+    assert!(fans.state().current.unwrap().cpu.is_some(), "the CPU fan is not affected");
+    assert_eq!(gpu_fan(&fans), None, "no GPU is known to be in the laptop");
+
+    // The built-in one appears later. The limits stay with the external one, the fan does not.
+    let pci = plug_in(&t, "card1", GPU, false);
+    b.tick();
+    assert_eq!(gpu_fan(&fans), None);
+    b.tick();
+    assert_eq!(b.dgpu_bdf.as_deref(), Some(EXTERNAL));
+    assert_eq!(gpu_fan(&fans), duty(95.0));
+    let shown = b.snapshot().telemetry;
+    assert_eq!(shown.gpu_temp_c, 41.0, "the GPU on display stays the selected one");
+
+    // Its own state counts, not that of the external one.
+    write_file(&pci.join("power/runtime_status"), "suspended");
+    driver.asked.lock().unwrap().clear();
+    b.tick();
+    assert_eq!(gpu_fan(&fans), None);
+    assert!(!driver.asked.lock().unwrap().iter().any(|bdf| bdf == GPU));
+    write_file(&pci.join("power/runtime_status"), "active");
+    let external = t.sys.join("bus/pci/devices").join(EXTERNAL).join("power/runtime_status");
+    write_file(&external, "suspended");
+    b.tick();
+    assert_eq!(gpu_fan(&fans), duty(95.0));
+    driver.temps.lock().unwrap().remove(GPU);
+    b.tick();
+    assert_eq!(fans.state().current, Some(FanCommand::FIRMWARE), "running without a temperature");
+    driver.set(GPU, 95.0);
+    for _ in 0..crate::cooling::RECOVERY_TICKS {
+        b.tick();
+    }
+    assert_eq!(gpu_fan(&fans), duty(95.0));
+
+    // Another one that is not marked as external: either may be the built-in one.
+    plug_in(&t, "card2", "0000:02:00.0", false);
+    b.tick();
+    assert_eq!(gpu_fan(&fans), None);
+    b.tick();
+    assert_eq!(gpu_fan(&fans), None);
+    assert!(fans.state().current.unwrap().cpu.is_some());
+    unplug(&t, "card2", "0000:02:00.0");
+    b.tick();
+    b.tick();
+    assert_eq!(gpu_fan(&fans), duty(95.0));
+
+    // Without a curve to follow, nobody has to ask.
+    b.config.active_profile_mut().fan_mode = FanMode::Auto;
+    driver.asked.lock().unwrap().clear();
+    b.tick();
+    assert!(!driver.asked.lock().unwrap().iter().any(|bdf| bdf == GPU));
+}
+
+#[test]
+fn a_gpu_that_leaves_takes_its_temperature_with_it() {
+    let t = cpu_tree("gpu-leaves");
+    plug_in(&t, "card1", GPU, false);
+    let (mut b, fans, driver) = with_gpu_curve(&t);
+    driver.set(GPU, 41.0);
+    driver.set(EXTERNAL, 95.0);
+    b.tick();
+    assert!(fans.state().current.unwrap().gpu.is_some());
+    // It is replaced while a tick is under way: its last reading must not reach the fan any more.
+    b.refresh_telemetry();
+    unplug(&t, "card1", GPU);
+    plug_in(&t, "card5", EXTERNAL, true);
+    b.revalidate_controls(false);
+    b.run_cooling(None).unwrap();
+    assert_eq!(fans.state().current.unwrap().gpu, None);
+}
+
+#[test]
+fn the_embedded_gpu_sensor_belongs_to_the_built_in_gpu() {
+    let t = cpu_tree("embedded-gpu-sensor");
+    let ec = t.sys.join("class/hwmon/hwmon4");
+    write_file(&ec.join("name"), "acer");
+    write_file(&ec.join("temp2_input"), "83000");
+    let external = plug_in(&t, "card5", EXTERNAL, true);
+    let (mut b, fans) = with_fans(&t);
+    b.config.active_profile_mut().fan_mode = FanMode::Custom;
+    b.tick();
+    let shown = |b: &LinuxStandardBackend| b.snapshot().telemetry.sensors.unwrap().gpu_temp;
+    assert_eq!(shown(&b).value, None, "it says nothing about the external GPU");
+    assert_eq!(fans.state().current.unwrap().gpu, None);
+
+    let pci = plug_in(&t, "card1", GPU, false);
+    b.tick();
+    b.tick();
+    assert_eq!(shown(&b).value, None);
+    assert!(fans.state().current.unwrap().gpu.is_some());
+    write_file(&external.join("power/runtime_status"), "suspended");
+    b.tick();
+    assert!(fans.state().current.unwrap().gpu.is_some());
+    write_file(&pci.join("power/runtime_status"), "suspended");
+    b.tick();
+    assert_eq!(fans.state().current.unwrap().gpu, None);
+}
+
 #[test]
 fn switching_between_healthy_custom_profiles_writes_only_the_new_speed() {
     let t = cpu_tree("custom-to-custom");

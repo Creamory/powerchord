@@ -241,6 +241,11 @@ pub struct SensorChannel {
 }
 
 impl SensorChannel {
+    /// A GPU temperature measured by the laptop itself, so it is about the built-in GPU.
+    pub(crate) fn is_embedded_gpu_temp(&self) -> bool {
+        self.reading.class == SensorClass::Gpu && self.evidence == Evidence::VendorMap
+    }
+
     fn is_cpu_temp(&self) -> bool {
         matches!(
             self.reading.class,
@@ -1014,7 +1019,7 @@ pub fn select_gpu_fan(channels: &[SensorChannel], bdf: Option<&str>) -> SensorSa
 /// controller stays readable then, but what it returns describes no running GPU.
 pub fn mark_gpu_suspended(channels: &mut [SensorChannel]) {
     for channel in channels {
-        if channel.reading.class == SensorClass::Gpu && channel.evidence == Evidence::VendorMap {
+        if channel.is_embedded_gpu_temp() {
             channel.reading.value = None;
             channel.reading.status = SampleStatus::Suspended;
         }

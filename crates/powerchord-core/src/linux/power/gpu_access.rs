@@ -96,7 +96,7 @@ impl LinuxStandardBackend {
     }
 
     /// Opens NVML while `gpu` is awake, if that is an NVIDIA device.
-    fn open_nvml(&mut self, gpu: &GpuDevice) -> Result<&dyn NvmlApi, PortError> {
+    pub(super) fn open_nvml(&mut self, gpu: &GpuDevice) -> Result<&dyn NvmlApi, PortError> {
         let wanted = self.enable_nvml && gpu.vendor_id == VENDOR_NVIDIA;
         if wanted && !self.nvml_load_attempted && is_ready(&self.sysfs_root, gpu) {
             self.nvml_load_attempted = true;
