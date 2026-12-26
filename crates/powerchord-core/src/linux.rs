@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::acer::{unsupported, AcerNitroExtension, GenericLaptopExtension, VendorExtension};
+use crate::automation::{ActiveRules, Rule};
 use crate::backend::{CoreError, HardwareBackend};
 use crate::chord::{ChordId, ChordProfile, DgpuPolicy, FanMode};
 use crate::clock::{Clock, ResumeDetector, SystemClock};
@@ -11,7 +12,7 @@ use crate::config::{AutomationConfig, KeyboardConfig, PowerChordConfig, ThemeId,
 use crate::control::control_id;
 use crate::device::{DeviceCapabilities, DeviceInfo};
 use crate::cooling::{CoolingController, CoolingInputs, RequestOrigin};
-use crate::display::{is_internal_panel_name, DisplayReport, DisplayReportSlot};
+use crate::display::{DisplayReport, DisplayReportSlot};
 use crate::fan::FanCurve;
 use crate::gpu::{enumerate_gpus, GpuDevice, GpuRole};
 use crate::nvml::{NvmlApi, NvmlClient, NvmlLoader, NvmlTelemetry};
@@ -169,9 +170,9 @@ pub struct LinuxStandardBackend {
     vendor: Option<Box<dyn VendorExtension>>,
     telemetry: TelemetrySnapshot,
     power: PowerRuntime,
+    /// Last known state, also while a hold is in force.
     prev_on_ac: Option<bool>,
-    chord_before_battery: Option<ChordId>,
-    chord_before_workload: Option<ChordId>,
+    rules: ActiveRules,
     detected_workload_kind: DetectedWorkload,
     detected_workload_ticks: u32,
     idle_workload_ticks: u32,
@@ -183,18 +184,35 @@ pub struct LinuxStandardBackend {
     stopping: bool,
 }
 
+/// Where a backend reads and writes.
+pub(crate) struct Places {
+    pub sysfs_root: PathBuf,
+    pub proc_root: PathBuf,
+    pub config_path: Option<PathBuf>,
+    /// For what has to survive the process but not a reboot. Not used in read-only mode.
+    pub runtime_dir: Option<PathBuf>,
+}
+
+fn system_nvml_loader() -> NvmlLoader {
+    Box::new(|| NvmlClient::try_load().map(|c| Box::new(c) as Box<dyn NvmlApi>))
+}
+
 impl LinuxStandardBackend {
     /// Creates a backend targeting real `/sys` and `/proc`.
     /// Automatically enforces `read_only = true` if the current process is not root (`uid != 0`).
     pub fn new(config_path: Option<PathBuf>, requested_read_only: bool) -> Self {
         let read_only = requested_read_only || effective_uid() != 0;
-        Self::with_roots(
-            PathBuf::from("/sys"),
-            PathBuf::from("/proc"),
+        // Set by systemd.
+        let runtime_dir = std::env::var_os("RUNTIME_DIRECTORY")
+            .and_then(|dirs| std::env::split_paths(&dirs).next())
+            .filter(|dir| dir.is_absolute());
+        let places = Places {
+            sysfs_root: PathBuf::from("/sys"),
+            proc_root: PathBuf::from("/proc"),
             config_path,
-            read_only,
-            true,
-        )
+            runtime_dir,
+        };
+        Self::with_places(places, read_only, true, Box::new(SystemClock), system_nvml_loader())
     }
 
     /// Creates a backend with explicit sysfs/procfs roots (used by fake-tree unit tests).
@@ -224,8 +242,7 @@ impl LinuxStandardBackend {
         enable_nvml: bool,
         clock: Box<dyn Clock>,
     ) -> Self {
-        let loader: NvmlLoader =
-            Box::new(|| NvmlClient::try_load().map(|c| Box::new(c) as Box<dyn NvmlApi>));
+        let loader = system_nvml_loader();
         Self::with_parts(sysfs_root, proc_root, config_path, read_only, enable_nvml, clock, loader)
     }
 
@@ -238,6 +255,19 @@ impl LinuxStandardBackend {
         clock: Box<dyn Clock>,
         nvml_loader: NvmlLoader,
     ) -> Self {
+        let places = Places { sysfs_root, proc_root, config_path, runtime_dir: None };
+        Self::with_places(places, read_only, enable_nvml, clock, nvml_loader)
+    }
+
+    pub(crate) fn with_places(
+        places: Places,
+        read_only: bool,
+        enable_nvml: bool,
+        clock: Box<dyn Clock>,
+        nvml_loader: NvmlLoader,
+    ) -> Self {
+        let Places { sysfs_root, proc_root, config_path, runtime_dir } = places;
+        let runtime_dir = runtime_dir.filter(|_| !read_only);
         // Before anything slower: a crashed run may have left manual fan speeds behind.
         let mut vendor = probe_vendor(&sysfs_root);
         let mut cooling = CoolingController::new();
@@ -285,7 +315,7 @@ impl LinuxStandardBackend {
             sensors: None,
         };
 
-        let power = PowerRuntime::new(&sysfs_root, discovery.gpus);
+        let power = PowerRuntime::new(&sysfs_root, discovery.gpus, runtime_dir.as_deref());
         let mut backend = Self {
             sysfs_root,
             proc_root,
@@ -314,8 +344,7 @@ impl LinuxStandardBackend {
             telemetry: initial_telemetry,
             power,
             prev_on_ac: None,
-            chord_before_battery: None,
-            chord_before_workload: None,
+            rules: ActiveRules::default(),
             detected_workload_kind: DetectedWorkload::None,
             detected_workload_ticks: 0,
             idle_workload_ticks: 0,
@@ -327,8 +356,11 @@ impl LinuxStandardBackend {
         };
 
         backend.prev_cpu_stat = read_cpu_stat(&backend.proc_root);
+        // Settles the chord first, so that nothing of the other profile is applied in between.
+        backend.refresh_battery();
+        backend.follow_external_power();
+        backend.config.override_chord(backend.automatic_chord());
         backend.refresh_telemetry();
-        backend.prev_on_ac = backend.power.external_power();
         backend.init_power();
         backend.apply_profile_settings();
         backend.start_cooling();
@@ -354,21 +386,6 @@ impl LinuxStandardBackend {
         if let Some(path) = &self.config_path {
             self.config.persist(path);
         }
-    }
-
-    /// Opens NVML if the selected GPU is an NVIDIA device that is awake right now.
-    fn ensure_nvml(&mut self) -> Option<&dyn NvmlApi> {
-        if !self.enable_nvml
-            || !self.power.is_nvidia()
-            || self.read_dgpu_runtime_status().as_deref() != Some("active")
-        {
-            return None;
-        }
-        if !self.nvml_load_attempted {
-            self.nvml_load_attempted = true;
-            self.nvml = (self.nvml_loader)();
-        }
-        self.nvml.as_deref()
     }
 
     /// Drops `NvmlClient` so `/dev/nvidiactl` is closed when RTD3 sleep or on-demand is desired.
@@ -608,9 +625,10 @@ impl LinuxStandardBackend {
 
     fn sample_sensors(&mut self, nvml_temp: Option<(f32, Duration)>) -> SensorTelemetry {
         let bdf = self.dgpu_bdf.as_deref();
+        let ask_gpu = self.may_ask_gpu();
         let mut channels = self.sensor_tracker.sample(
             &self.sysfs_root,
-            SampleScope::Control { gpu: bdf },
+            SampleScope::Control { gpu: bdf, ask_gpu },
             self.sampled_at,
         );
         if self.gpu_power == GpuPower::Suspended {
@@ -635,12 +653,15 @@ impl LinuxStandardBackend {
         chord: ChordId,
         is_manual: bool,
     ) -> Result<(), CoreError> {
-        self.config.active_chord = chord;
         self.cooling.reset_curves();
-        if is_manual && self.detected_workload_kind != DetectedWorkload::None {
-            self.manual_override = true;
+        if is_manual {
+            self.config.choose_chord(chord);
+            self.rules.clear();
+            self.manual_override = self.detected_workload_kind != DetectedWorkload::None;
+            self.persist_config();
+        } else {
+            self.config.override_chord(chord);
         }
-        self.persist_config();
         self.apply_active_profile(if is_manual {
             RequestOrigin::User
         } else {
@@ -717,87 +738,65 @@ impl LinuxStandardBackend {
         DetectedWorkload::None
     }
 
+    /// The chord without any hold: what automation asks for, or else the user's choice.
+    fn automatic_chord(&self) -> ChordId {
+        self.rules.chord(&self.config.automation).unwrap_or(self.config.chosen_chord())
+    }
+
+    /// Notices a change between adapter and battery. The first known state counts as one, missing
+    /// data never does.
+    fn follow_external_power(&mut self) {
+        let known = self.power.external_power();
+        if let Some(on_ac) = known.filter(|_| known != self.prev_on_ac) {
+            self.rules.set_on_battery(!on_ac);
+            self.prev_on_ac = known;
+        }
+    }
+
     fn run_automation(&mut self) {
-        // AC and workload changes are picked up from the same baseline once the hold ends.
+        self.follow_external_power();
+        // Its outcome is picked up when the hold ends. Workloads are looked for again then.
         if self.config.is_held() {
             return;
         }
-        let auto = self.config.automation.clone();
-        let on_ac = self.telemetry.on_ac_power;
-
-        // AC <-> Battery transition with remembered chord. Missing AC data is not a transition.
-        let known_ac = self.power.external_power();
-        if let (Some(prev_ac), Some(on_ac)) = (self.prev_on_ac, known_ac) {
-            if prev_ac && !on_ac && auto.auto_low_on_battery {
-                if self.config.active_chord != ChordId::Low {
-                    self.chord_before_battery = Some(self.config.active_chord);
-                }
-                let _ = self.switch_chord_internal(ChordId::Low, false);
-            } else if !prev_ac && on_ac && auto.auto_low_on_battery {
-                if self.config.active_chord == ChordId::Low {
-                    let restore = self.chord_before_battery.take().unwrap_or(ChordId::Medium);
-                    let _ = self.switch_chord_internal(restore, false);
-                } else {
-                    self.chord_before_battery = None;
-                }
-            }
+        self.follow_workload();
+        let chord = self.automatic_chord();
+        if chord != self.config.active_chord {
+            let _ = self.switch_chord_internal(chord, false);
         }
-        self.prev_on_ac = known_ac.or(self.prev_on_ac);
+    }
 
-        // Workload detection with 2-tick enter / 8-tick exit hysteresis & manual override respect.
+    /// Workload detection with 2-tick enter / 8-tick exit hysteresis & manual override respect.
+    fn follow_workload(&mut self) {
         let detected = self.detect_active_workload();
-        match detected {
+        let auto = &self.config.automation;
+        let (rule, enabled) = match detected {
             DetectedWorkload::None => {
                 self.detected_workload_ticks = 0;
                 if self.detected_workload_kind != DetectedWorkload::None {
                     self.idle_workload_ticks += 1;
                     if self.idle_workload_ticks >= 8 {
-                        let base = self.chord_before_workload.take();
                         self.detected_workload_kind = DetectedWorkload::None;
                         self.idle_workload_ticks = 0;
-                        let was_manual = self.manual_override;
                         self.manual_override = false;
-                        if !was_manual {
-                            let target = if !on_ac && auto.auto_low_on_battery {
-                                ChordId::Low
-                            } else {
-                                base.unwrap_or(ChordId::Medium)
-                            };
-                            if self.config.active_chord != target {
-                                let _ = self.switch_chord_internal(target, false);
-                            }
-                        }
+                        self.rules.set_workload(None);
                     }
                 }
+                return;
             }
-            kind => {
-                self.idle_workload_ticks = 0;
-                let enabled = match kind {
-                    DetectedWorkload::LocalLlm => auto.auto_max_llm_on_llm,
-                    DetectedWorkload::Gaming => auto.auto_max_on_gaming,
-                    DetectedWorkload::None => false,
-                };
-                if !enabled {
-                    return;
-                }
-                if self.detected_workload_kind != kind {
-                    self.detected_workload_ticks += 1;
-                    if self.detected_workload_ticks >= 2 {
-                        let target_chord = match kind {
-                            DetectedWorkload::LocalLlm => ChordId::MaxLlm,
-                            DetectedWorkload::Gaming => ChordId::Max,
-                            DetectedWorkload::None => self.config.active_chord,
-                        };
-                        if self.detected_workload_kind == DetectedWorkload::None {
-                            self.chord_before_workload = Some(self.config.active_chord);
-                        }
-                        self.detected_workload_kind = kind;
-                        self.detected_workload_ticks = 0;
-                        if !self.manual_override && self.config.active_chord != target_chord {
-                            let _ = self.switch_chord_internal(target_chord, false);
-                        }
-                    }
-                }
+            DetectedWorkload::LocalLlm => (Rule::LocalLlm, auto.auto_max_llm_on_llm),
+            DetectedWorkload::Gaming => (Rule::Gaming, auto.auto_max_on_gaming),
+        };
+        self.idle_workload_ticks = 0;
+        if !enabled || self.detected_workload_kind == detected {
+            return;
+        }
+        self.detected_workload_ticks += 1;
+        if self.detected_workload_ticks >= 2 {
+            self.detected_workload_kind = detected;
+            self.detected_workload_ticks = 0;
+            if !self.manual_override {
+                self.rules.set_workload(Some(rule));
             }
         }
     }
@@ -858,8 +857,8 @@ impl LinuxStandardBackend {
             None => GpuPower::Absent,
         };
         let (dgpu_power_state, gpu_temp_c, gpu_usage_pct, dgpu_power_w, dgpu_processes) =
-            match runtime_status.as_deref() {
-                Some("active") => {
+            match self.gpu_power {
+                GpuPower::Active => {
                     let nvml_tel = self.poll_gpu_telemetry();
                     if let Some(ref tel) = nvml_tel {
                         if let Some(ref name) = tel.name {
@@ -886,7 +885,7 @@ impl LinuxStandardBackend {
                     self.release_nvml_if_idle_policy();
                     (DgpuPowerState::D0Active, t, u, w, processes)
                 }
-                // "suspended", missing PCI device (removed), or no dGPU -> D3Cold, ZERO NVML calls.
+                // Suspended, removed, no dGPU, or no evidence that it runs -> D3Cold, ZERO NVML calls.
                 _ => {
                     self.close_nvml();
                     self.reconcile_gpu_power();
@@ -897,11 +896,17 @@ impl LinuxStandardBackend {
         let gpu_temp_age = self.gpu_telemetry_age();
         let samples = self.sample_sensors(gpu_temp_c.map(|t| (t, gpu_temp_age)));
         let legacy = |sample: &sensors::SensorSample| sample.valid_value().unwrap_or(0.0);
-        // The legacy field has no status. Between two looks at an idle GPU it keeps the last value.
-        let gpu_temp_legacy = match samples.gpu_temp.valid_value() {
-            Some(temp) => temp,
-            None => gpu_temp_c.unwrap_or(0.0),
-        };
+        // Legacy fields have no status. Between two looks at an idle GPU they keep the last value.
+        let resting = self.gpu_power == GpuPower::Active && !self.may_ask_gpu();
+        let last_seen = |sample: &sensors::SensorSample| sample.value.filter(|_| resting);
+        let gpu_temp_legacy = samples
+            .gpu_temp
+            .valid_value()
+            .or(gpu_temp_c)
+            .or_else(|| last_seen(&samples.gpu_temp))
+            .unwrap_or(0.0);
+        let gpu_fan_legacy =
+            last_seen(&samples.gpu_fan).unwrap_or_else(|| legacy(&samples.gpu_fan));
 
         warnings.extend(self.control_warnings());
         if self.read_only {
@@ -920,7 +925,7 @@ impl LinuxStandardBackend {
             cpu_usage_pct: (cpu_usage_pct * 10.0).round() / 10.0,
             gpu_usage_pct: (gpu_usage_pct * 10.0).round() / 10.0,
             cpu_fan_rpm: legacy(&samples.cpu_fan) as u16,
-            gpu_fan_rpm: legacy(&samples.gpu_fan) as u16,
+            gpu_fan_rpm: gpu_fan_legacy as u16,
             cpu_fan_pct: samples.cpu_fan.percent.unwrap_or(0),
             gpu_fan_pct: samples.gpu_fan.percent.unwrap_or(0),
             dgpu_power_state,
@@ -971,18 +976,6 @@ fn discover_hardware(sysfs_root: &Path, proc_root: &Path) -> DiscoveredHardware 
     let dgpu_audio_bdf = find_dgpu_audio(sysfs_root, dgpu_bdf.as_deref());
     let dgpu_wired_outputs = external_outputs(dgpu);
 
-    let mut has_internal_panel = false;
-    if let Ok(entries) = fs::read_dir(sysfs_root.join("class/drm")) {
-        for entry in entries.flatten() {
-            let fname = entry.file_name().to_string_lossy().into_owned();
-            if let Some((_, conn)) = fname.split_once('-') {
-                if is_internal_panel_name(conn) {
-                    has_internal_panel = true;
-                }
-            }
-        }
-    }
-
     let has_dgpu = dgpu_bdf.is_some();
 
     DiscoveredHardware {
@@ -1009,7 +1002,8 @@ fn discover_hardware(sysfs_root: &Path, proc_root: &Path) -> DiscoveredHardware 
             has_usb_off_charging: false,
             has_lcd_overdrive: false,
             has_boot_sound: false,
-            has_display_hz_control: has_internal_panel,
+            // Set in each snapshot from what the user session reports.
+            has_display_hz_control: false,
         },
         dgpu_bdf,
         dgpu_audio_bdf,
@@ -1087,7 +1081,10 @@ impl HardwareBackend for LinuxStandardBackend {
         let requested_hz = self.config.active_profile().display_refresh_hz;
         let mut telemetry = self.telemetry.clone();
         telemetry.active_refresh_hz = requested_hz;
-        telemetry.display = Some(self.display_report.telemetry(requested_hz, Instant::now()));
+        let display = self.display_report.telemetry(requested_hz, Instant::now());
+        let mut capabilities = self.capabilities.clone();
+        capabilities.has_display_hz_control = display.can_change_rate();
+        telemetry.display = Some(display);
         if let Some(samples) = &mut telemetry.sensors {
             samples.age_by(self.sample_age());
             samples.fan_control = self.cooling.status(
@@ -1100,7 +1097,7 @@ impl HardwareBackend for LinuxStandardBackend {
         telemetry.warnings.splice(0..0, self.cooling.warnings());
         SystemSnapshot {
             device: self.device.clone(),
-            capabilities: self.capabilities.clone(),
+            capabilities,
             config: self.config.clone(),
             active_chord: self.config.active_chord,
             telemetry: self.config.annotate(telemetry),
@@ -1150,18 +1147,21 @@ impl HardwareBackend for LinuxStandardBackend {
         fans
     }
 
+    fn shutdown_notes(&self) -> Vec<String> {
+        LinuxStandardBackend::shutdown_notes(self)
+    }
+
     fn set_chord(&mut self, chord: ChordId) -> Result<(), CoreError> {
         self.ensure_running()?;
-        self.config.cancel_hold();
         self.switch_chord_internal(chord, true)
     }
 
     fn set_chord_hold(&mut self, chord: Option<ChordId>) -> Result<(), CoreError> {
         self.ensure_running()?;
-        match self.config.apply_hold(chord) {
-            Some(target) => self.switch_chord_internal(target, false),
-            None => Ok(()),
+        if self.config.apply_hold(chord).is_none() {
+            return Ok(());
         }
+        self.switch_chord_internal(chord.unwrap_or_else(|| self.automatic_chord()), false)
     }
 
     fn chord_hold_active(&self) -> bool {
@@ -1589,6 +1589,141 @@ mod tests {
         backend.apply_active_profile(RequestOrigin::User).unwrap();
         assert_eq!(read_trimmed(&bl.join("brightness")).as_deref(), Some("32768"));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A laptop with an adapter and a configuration file whose saved chord is `chord`.
+    fn laptop(label: &str, online: &str, chord: ChordId) -> (PathBuf, PathBuf, PathBuf) {
+        let (base, sysfs, _) = make_temp_roots(label);
+        let ac = sysfs.join("class/power_supply/ACAD");
+        write_file(&ac.join("type"), "Mains\n");
+        write_file(&ac.join("online"), online);
+        let mut config = PowerChordConfig { active_chord: chord, ..PowerChordConfig::default() };
+        for profile in config.profiles.values_mut() {
+            profile.lcd_overdrive = profile.id == ChordId::Max;
+        }
+        config.save_to_path(&base.join("config.toml")).unwrap();
+        (base.clone(), ac.join("online"), base.join("config.toml"))
+    }
+
+    fn start(base: &Path) -> LinuxStandardBackend {
+        let config = Some(base.join("config.toml"));
+        LinuxStandardBackend::with_roots(base.join("sys"), base.join("proc"), config, false, false)
+    }
+
+    #[test]
+    fn automatic_switches_are_never_saved_as_the_users_choice() {
+        let (base, online, config) = laptop("auto-saved", "1", ChordId::Max);
+        let saved = || PowerChordConfig::load_from_path(&config).unwrap();
+        let mut backend = start(&base);
+        write_file(&online, "0\n");
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Low);
+        assert!(!backend.snapshot().config.lcd_overdrive);
+        assert_eq!(saved().active_chord, ChordId::Max);
+        // Saving something else meanwhile does not let the override through either.
+        backend.set_theme(ThemeId::Daylight).unwrap();
+        assert_eq!((saved().active_chord, saved().lcd_overdrive), (ChordId::Max, true));
+
+        // Restarted on battery, plugged in later.
+        drop(backend);
+        let mut backend = start(&base);
+        assert_eq!(backend.snapshot().active_chord, ChordId::Low);
+        write_file(&online, "1\n");
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Max);
+
+        // Restarted after the adapter came back.
+        write_file(&online, "0\n");
+        backend.tick();
+        drop(backend);
+        write_file(&online, "1\n");
+        assert_eq!(start(&base).snapshot().active_chord, ChordId::Max);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_choice_made_on_battery_is_the_users_choice() {
+        let (base, online, config) = laptop("auto-manual", "0", ChordId::Max);
+        let saved = || PowerChordConfig::load_from_path(&config).unwrap().active_chord;
+        let mut backend = start(&base);
+        assert_eq!(backend.snapshot().active_chord, ChordId::Low);
+        backend.set_chord(ChordId::Medium).unwrap();
+        backend.tick();
+        assert_eq!((backend.snapshot().active_chord, saved()), (ChordId::Medium, ChordId::Medium));
+
+        // A workload on top of it returns to that choice.
+        write_file(&base.join("proc/77/comm"), "gamemoded\n");
+        backend.tick();
+        backend.tick();
+        assert_eq!((backend.snapshot().active_chord, saved()), (ChordId::Max, ChordId::Medium));
+        fs::remove_dir_all(base.join("proc/77")).unwrap();
+        for _ in 0..8 {
+            backend.tick();
+        }
+        assert_eq!(backend.snapshot().active_chord, ChordId::Medium);
+
+        // Low chosen by hand stays when the adapter returns.
+        backend.set_chord(ChordId::Low).unwrap();
+        write_file(&online, "1\n");
+        backend.tick();
+        assert_eq!((backend.snapshot().active_chord, saved()), (ChordId::Low, ChordId::Low));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_hold_saves_nothing_derived_from_the_held_profile() {
+        let (base, _, config) = laptop("hold-derived", "1", ChordId::Medium);
+        let saved = || PowerChordConfig::load_from_path(&config).unwrap();
+        let mut backend = start(&base);
+        backend.set_chord_hold(Some(ChordId::Max)).unwrap();
+        backend.set_theme(ThemeId::Daylight).unwrap();
+        assert!(backend.snapshot().config.lcd_overdrive);
+        assert_eq!((saved().active_chord, saved().lcd_overdrive), (ChordId::Medium, false));
+        backend.set_chord_hold(None).unwrap();
+        assert_eq!((saved().active_chord, saved().lcd_overdrive), (ChordId::Medium, false));
+        assert!(!backend.snapshot().config.lcd_overdrive);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_hold_over_an_automatic_chord_returns_to_automation() {
+        let (base, online, config) = laptop("hold-over-auto", "0", ChordId::Max);
+        let mut backend = start(&base);
+        backend.set_chord_hold(Some(ChordId::Medium)).unwrap();
+        backend.set_chord_hold(None).unwrap();
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Low);
+        write_file(&online, "1\n");
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Max);
+        assert_eq!(PowerChordConfig::load_from_path(&config).unwrap().active_chord, ChordId::Max);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refresh_control_is_offered_only_for_a_reported_panel_with_several_rates() {
+        let (base, sysfs, procfs) = make_temp_roots("hz-control");
+        write_file(&sysfs.join("class/drm/card1-eDP-1/status"), "connected\n");
+        let mut backend = LinuxStandardBackend::with_roots(sysfs, procfs, None, false, false);
+        let offered = |b: &LinuxStandardBackend| b.snapshot().capabilities.has_display_hz_control;
+        assert!(!offered(&backend), "a connector name says nothing about rates");
+
+        let panel = r#","observed":{"connector":"eDP-1","mode_id":"1","width":1920,
+            "height":1200,"refresh_mhz":60000}"#;
+        for (observed, rates, expected) in [
+            (panel, "60000,165000", true),
+            (panel, "60000", false),
+            (panel, "59940,60000", false),
+            ("", "60000,165000", false),
+        ] {
+            let json = format!(
+                r#"{{"backend":"sway","requested_hz":60,"status":"kept",
+                    "available_mhz":[{rates}]{observed}}}"#
+            );
+            backend.report_display(serde_json::from_str(&json).unwrap()).unwrap();
+            assert_eq!(offered(&backend), expected, "{json}");
+        }
         let _ = fs::remove_dir_all(&base);
     }
 

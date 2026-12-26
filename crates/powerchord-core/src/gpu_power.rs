@@ -5,8 +5,10 @@
 //! - A value outside the current bounds is never written and never silently clamped. The stored
 //!   preference is left untouched and the reason is reported.
 //! - Control is advertised only after a write was accepted *and* confirmed by reading it back.
+//! - A reading that is missing right now says nothing about the setter. Only a setter that refuses
+//!   on principle marks the device as unsupported.
 //! - The limit found before the first change is restored when no request is in force. Only a
-//!   limit this process changed is ever restored.
+//!   limit PowerChord changed is ever restored, by this process or by the one before it.
 //! - Every write goes through one function that asks the driver for its bounds again first.
 //!
 //! Internally everything is in microwatts, the finest native unit, so no bound is widened and no
@@ -20,6 +22,7 @@ use crate::control::{
     ControlStatus, ControlValue,
 };
 use crate::gpu::pci_dir;
+use crate::gpu_ownership::{LimitRecord, OwnershipFile};
 use crate::nvml::NvmlApi;
 
 const UW_PER_W: u64 = 1_000_000;
@@ -188,6 +191,7 @@ enum Support {
     #[default]
     Unknown,
     Proven,
+    /// The setter itself said so.
     Unsupported(String),
 }
 
@@ -200,9 +204,16 @@ struct Owned {
     value: u64,
     /// Where firmware moved it while `value` was outside a temporarily reduced range.
     clamped: Option<u64>,
+    /// Seen in force by a read after the write.
+    confirmed: bool,
 }
 
 impl Owned {
+    /// Written, but not read back yet.
+    fn written(original: u64, value: u64) -> Self {
+        Self { original, value, clamped: None, confirmed: false }
+    }
+
     /// False once somebody else has set the limit.
     fn is(&self, current: u64) -> bool {
         current == self.value || Some(current) == self.clamped
@@ -223,8 +234,18 @@ pub(crate) enum Release {
 pub(crate) struct GpuPowerController {
     identity: Option<String>,
     limits: Option<NativeLimits>,
+    /// The device has a limit interface: bounds were read, or asking failed for another reason.
+    seen: bool,
+    /// The last look was incomplete. The next complete one makes a decision due.
+    unread: bool,
     support: Support,
     owned: Option<Owned>,
+    /// Left by an earlier run. Judged by the first complete reading.
+    claim: Option<LimitRecord>,
+    /// Survives this process. `None` without a runtime directory.
+    file: Option<OwnershipFile>,
+    recorded: Option<LimitRecord>,
+    record_error: Option<String>,
     /// A write decision is due. Between triggers the device is only observed, so changes made
     /// by firmware or another tool are reported instead of being fought every second.
     pending: bool,
@@ -263,16 +284,22 @@ fn check_range(request_w: u16, (min, max): (u64, u64)) -> Result<u64, String> {
 }
 
 impl GpuPowerController {
-    /// Attaches to a device. A different device never inherits bounds, proof or ownership.
-    pub fn bind(&mut self, identity: Option<String>) {
-        if self.identity != identity {
-            *self = Self {
-                identity,
-                pending: true,
-                probe_due: true,
-                ..Self::default()
-            };
-        }
+    /// Attached to a device, with what an earlier run left in `file` about it.
+    pub fn attached(identity: Option<String>, file: Option<OwnershipFile>) -> Self {
+        let mut controller = Self::default();
+        controller.claim = file
+            .as_ref()
+            .zip(identity.as_ref())
+            .and_then(|(file, identity)| file.load().remove(identity));
+        controller.recorded = controller.claim;
+        controller.file = file;
+        controller.identity = identity;
+        controller.invalidate();
+        controller
+    }
+
+    pub fn identity(&self) -> Option<&str> {
+        self.identity.as_deref()
     }
 
     /// Forgets the bounds after AC, resume or topology changes. They are unknown until the
@@ -303,16 +330,17 @@ impl GpuPowerController {
         self.support == Support::Proven && self.range().is_some_and(|(min, max)| min < max)
     }
 
+    /// Whether a limit of ours is, or may still be, in force.
     pub fn owns_limit(&self) -> bool {
-        self.owned.is_some()
+        self.owned.is_some() || self.claim.is_some()
     }
 
     pub fn state(&self) -> Option<&ControlState> {
         self.state.as_ref()
     }
 
-    pub fn warning(&self) -> Option<&str> {
-        self.warning.as_deref()
+    pub fn warnings(&self) -> impl Iterator<Item = &String> {
+        self.warning.iter().chain(&self.record_error)
     }
 
     fn range(&self) -> Option<(u64, u64)> {
@@ -379,6 +407,7 @@ impl GpuPowerController {
         state.applied = self
             .owned
             .map(|o| o.clamped.unwrap_or(o.value))
+            .filter(|_| self.owned.is_some_and(|o| o.confirmed))
             .or(limits.current.filter(|_| status == ControlStatus::Applied))
             .map(|uw| ControlValue::Number(nearest_mw(uw)));
         state.observed = limits.current.map(|uw| ControlValue::Number(nearest_mw(uw)));
@@ -410,7 +439,7 @@ impl GpuPowerController {
                 ControlStatus::Deferred,
                 Some("GPU uykuda; istek, GPU kendiliğinden uyandığında değerlendirilecek".into()),
             );
-        } else if self.owned.is_some() {
+        } else if self.owns_limit() {
             self.publish(
                 request,
                 &source,
@@ -439,32 +468,58 @@ impl GpuPowerController {
         self.publish(request, "", ControlStatus::Unsupported, Some(reason));
     }
 
-    fn mark_unsupported(&mut self, request: GpuPowerRequest, source: &str, reason: String) {
-        self.support = Support::Unsupported(reason.clone());
+    /// The device answered, but not with what a decision needs. Asked again at the usual pace;
+    /// a device that has never answered is reported as unsupported meanwhile.
+    fn undecided(&mut self, request: GpuPowerRequest, source: &str, reason: String) {
         self.pending = false;
-        self.publish(request, source, ControlStatus::Unsupported, Some(reason));
+        let status =
+            if self.seen { ControlStatus::Failed } else { ControlStatus::Unsupported };
+        self.publish(request, source, status, Some(reason));
+    }
+
+    /// A look that did not deliver. Bounds stay as last known, the current value is unknown.
+    fn missed(&mut self) {
+        self.unread = true;
+        if let Some(known) = &mut self.limits {
+            (known.current, known.enforced) = (None, None);
+        }
     }
 
     /// Takes in freshly read limits. New bounds make a new decision due.
     fn learn(&mut self, limits: NativeLimits) {
+        if limits.range().is_none() || limits.current.is_none() {
+            self.missed();
+            self.limits.get_or_insert(limits).current = limits.current;
+            return;
+        }
+        self.seen = true;
+        if std::mem::take(&mut self.unread) {
+            self.pending = true;
+        }
         if self.range() != limits.range() {
             self.pending = true;
             self.probe_due = true;
             self.support = Support::Unknown;
         }
-        if let (Some(owned), Some(current), true) =
-            (&mut self.owned, limits.current, limits.range().is_some())
-        {
+        if let (Some(claim), Some(current)) = (self.claim.take(), limits.current) {
+            if current == claim.last_set && current != claim.original {
+                self.owned = Some(Owned::written(claim.original, current));
+            } else {
+                self.record(None);
+            }
+        }
+        if let (Some(owned), Some(current)) = (&mut self.owned, limits.current) {
             if !limits.fits(owned.value) && current != owned.value {
                 // Our value no longer fits, so firmware lowered it. That is not a new owner.
                 owned.clamped = Some(current);
             }
+            owned.confirmed |= owned.clamped.unwrap_or(owned.value) == current;
         }
         self.limits = Some(limits);
     }
 
     fn refresh(&mut self, port: &dyn PowerLimitPort) -> Result<NativeLimits, Refusal> {
-        let limits = port.limits().map_err(|err| self.classify(err))?;
+        let limits = port.limits().map_err(|err| self.read_refused(&err))?;
         self.learn(limits);
         Ok(limits)
     }
@@ -480,33 +535,33 @@ impl GpuPowerController {
         let limits = match port.limits() {
             Ok(limits) => limits,
             Err(PowerLimitError::Asleep) => return self.defer(request),
-            Err(PowerLimitError::NotSupported) => {
-                self.limits = None;
-                let reason = PowerLimitError::NotSupported.describe();
-                return self.mark_unsupported(request, source, reason);
-            }
             Err(err) => {
-                // Decided again as soon as the limits are readable; no need to keep asking.
-                self.limits = None;
-                self.pending = false;
-                return self.publish(request, source, ControlStatus::Failed, Some(err.describe()));
+                self.missed();
+                self.seen |= err != PowerLimitError::NotSupported;
+                return self.undecided(request, source, err.describe());
             }
         };
         self.learn(limits);
 
         let (range, current) = match usable(&limits) {
             Ok(found) => found,
-            Err(reason) => return self.mark_unsupported(request, source, reason),
+            Err(reason) if self.unread => return self.undecided(request, source, reason),
+            Err(reason) => {
+                self.pending = false;
+                return self.publish(request, source, ControlStatus::Unsupported, Some(reason));
+            }
         };
 
         let (target, status, reason) = self.plan(request, range);
         if read_only {
+            self.pending = false;
             let reason = reason.unwrap_or_else(|| "salt-okunur mod: yazılmadı".to_string());
             let status = if target.is_some() { ControlStatus::ReadOnly } else { status };
             return self.publish(request, source, status, Some(reason));
         }
         if let Support::Unsupported(why) = &self.support {
             let why = why.clone();
+            self.pending = false;
             return self.publish(request, source, ControlStatus::Unsupported, Some(why));
         }
 
@@ -607,8 +662,9 @@ impl GpuPowerController {
         choose: impl FnOnce(&Self, &NativeLimits) -> Option<u64>,
     ) -> Result<(u64, Option<u64>), Refusal> {
         let limits = self.refresh(port)?;
-        let (range, before) =
-            usable(&limits).map_err(|why| (ControlStatus::Unsupported, why))?;
+        let status =
+            if self.unread { ControlStatus::Failed } else { ControlStatus::Unsupported };
+        let (range, before) = usable(&limits).map_err(|why| (status, why))?;
         let Some(target) = choose(self, &limits) else {
             return Ok((before, None));
         };
@@ -622,8 +678,40 @@ impl GpuPowerController {
             return Err((ControlStatus::Rejected, why));
         }
         self.probe_due = false;
-        port.set_uw(target).map_err(|err| self.classify(err))?;
+        let original = self.original(before);
+        let recorded = self.recorded;
+        if target != original {
+            self.record(Some(LimitRecord { original, last_set: target }));
+        }
+        if let Err(err) = port.set_uw(target) {
+            self.record(recorded);
+            return Err(self.write_refused(&err));
+        }
         Ok((before, Some(target)))
+    }
+
+    /// What has to be restored in the end, given the limit found before a write.
+    fn original(&self, before: u64) -> u64 {
+        let still_ours = |o: &Owned| {
+            o.is(before) || self.limits.is_some_and(|l| !l.fits(o.original))
+        };
+        self.owned.filter(still_ours).map_or(before, |o| o.original)
+    }
+
+    /// Keeps the file in step. Without it the limit still works, but a crash forgets the original.
+    fn record(&mut self, record: Option<LimitRecord>) {
+        let (Some(file), Some(identity)) = (&self.file, &self.identity) else {
+            return;
+        };
+        if self.recorded == record {
+            return;
+        }
+        self.record_error = file.update(identity, record).err().map(|err| {
+            format!("GPU'nun özgün güç sınırı çökmeye karşı kaydedilemedi: {err}.")
+        });
+        if self.record_error.is_none() {
+            self.recorded = record;
+        }
     }
 
     /// Writes a value, takes ownership of what actually changed and confirms the result.
@@ -635,18 +723,13 @@ impl GpuPowerController {
         let (before, Some(target)) = self.guarded_set(port, choose)? else {
             return Ok(());
         };
-        let still_ours = |o: &Owned| {
-            o.is(before) || self.limits.is_some_and(|l| !l.fits(o.original))
-        };
-        let original = self.owned.filter(still_ours).map_or(before, |o| o.original);
+        let original = self.original(before);
         // Take ownership before reading back, so a failed readback still gets restored.
-        self.owned = Some(Owned { original, value: target, clamped: None });
+        self.owned = Some(Owned::written(original, target));
         let observed = self.read_back(port)?;
-        self.owned = (observed != original).then_some(Owned {
-            original,
-            value: observed,
-            clamped: None,
-        });
+        self.owned = (observed != original)
+            .then_some(Owned { confirmed: true, ..Owned::written(original, observed) });
+        self.record(self.owned.map(|_| LimitRecord { original, last_set: observed }));
         if observed == target {
             self.support = Support::Proven;
             Ok(())
@@ -665,7 +748,10 @@ impl GpuPowerController {
     /// Restores the limit found before our first change, if ours is still in force. While the
     /// original does not fit, the driver default stands in for it and ownership is kept.
     pub fn release(&mut self, port: &dyn PowerLimitPort) -> Result<Release, Refusal> {
-        if self.owned.is_none() {
+        if self.claim.is_some() {
+            self.refresh(port)?;
+        }
+        if self.owned.is_none() && self.claim.is_none() {
             return Ok(Release::Done);
         }
         if let Err(why) = usable(&self.refresh(port)?) {
@@ -681,21 +767,24 @@ impl GpuPowerController {
         let Some(owned) = self.owned.as_mut().filter(|o| o.is(before)) else {
             // Someone else changed the limit after us; it is no longer ours to restore.
             self.owned = None;
+            self.record(None);
             return Ok(Release::Done);
         };
         let original = owned.original;
         let mut now = before;
         if let Some(target) = written {
-            owned.clamped = Some(target);
+            (owned.clamped, owned.confirmed) = (Some(target), false);
             now = self.read_back(port)?;
             if now != target {
-                self.owned = Some(Owned { original, value: now, clamped: None });
+                self.owned = Some(Owned { confirmed: true, ..Owned::written(original, now) });
+                self.record(Some(LimitRecord { original, last_set: now }));
                 let why = format!("{} sınırı geri yüklenemedi", watts(target));
                 return Err((ControlStatus::Mismatch, why));
             }
         }
         if now == original {
             self.owned = None;
+            self.record(None);
             return Ok(Release::Done);
         }
         Ok(Release::Deferred(format!(
@@ -710,10 +799,22 @@ impl GpuPowerController {
         })
     }
 
-    fn classify(&mut self, err: PowerLimitError) -> Refusal {
+    fn read_refused(&mut self, err: &PowerLimitError) -> Refusal {
+        if *err == PowerLimitError::Asleep {
+            self.pending = true;
+            return (ControlStatus::Deferred, err.describe());
+        }
+        self.missed();
+        (ControlStatus::Failed, err.describe())
+    }
+
+    fn write_refused(&mut self, err: &PowerLimitError) -> Refusal {
         let why = err.describe();
         match err {
-            PowerLimitError::NotSupported => {
+            // A setter that has worked on this device is not missing.
+            PowerLimitError::NotSupported
+                if self.support != Support::Proven && self.owned.is_none() =>
+            {
                 self.support = Support::Unsupported(why.clone());
                 (ControlStatus::Unsupported, why)
             }
@@ -824,6 +925,8 @@ pub(crate) mod tests {
         settles_at: Cell<Option<u32>>,
         /// After this many reads the maximum drops to the given value.
         shrink_after_reads: Cell<Option<(u32, u32)>>,
+        /// The limit in force cannot be read any more once something was written.
+        unreadable_after_write: Cell<bool>,
     }
 
     impl FakePort {
@@ -840,6 +943,7 @@ pub(crate) mod tests {
                 set_error: RefCell::default(),
                 settles_at: Cell::default(),
                 shrink_after_reads: Cell::default(),
+                unreadable_after_write: Cell::default(),
             }
         }
 
@@ -882,16 +986,20 @@ pub(crate) mod tests {
                 (l.min_mw.unwrap()..=l.max_mw.unwrap()).contains(&mw),
                 "out-of-range write: {mw} mW"
             );
-            self.update(|l| l.current_mw = Some(self.settles_at.get().unwrap_or(mw)));
+            let now = self.settles_at.get().unwrap_or(mw);
+            self.update(|l| l.current_mw = (!self.unreadable_after_write.get()).then_some(now));
             Ok(())
         }
     }
 
     fn controller() -> GpuPowerController {
-        let mut c = GpuPowerController::default();
-        c.bind(Some("pci:test".into()));
+        let mut c = GpuPowerController::attached(Some("pci:test".into()), None);
         c.allow_probe(true);
         c
+    }
+
+    fn warning(c: &GpuPowerController) -> &str {
+        c.warnings().next().unwrap()
     }
 
     fn status(c: &GpuPowerController) -> ControlStatus {
@@ -910,7 +1018,7 @@ pub(crate) mod tests {
         assert_eq!(state.requested, Some(ControlValue::Number(140_000)));
         assert_eq!(state.selected, None);
         assert!(state.reason.as_ref().unwrap().contains("140 W"));
-        assert!(c.warning().unwrap().contains("140 W"));
+        assert!(warning(&c).contains("140 W"));
         assert!(c.has_control());
         assert_eq!(c.range_watts(), Some((35, 80)));
     }
@@ -925,7 +1033,7 @@ pub(crate) mod tests {
         c.reconcile(&port, builtin, false);
         assert_eq!(status(&c), ControlStatus::FirmwareDefault);
         assert_eq!(port.current(), 175_000);
-        assert_eq!(c.warning(), None);
+        assert_eq!(c.warnings().count(), 0);
 
         // Above the old 140 W ceiling is an ordinary request here.
         c.request_apply();
@@ -1011,7 +1119,7 @@ pub(crate) mod tests {
         assert_eq!(status(&c), ControlStatus::Mismatch);
         assert!(!c.has_control());
         assert_eq!(c.state().unwrap().observed, Some(ControlValue::Number(65_000)));
-        assert!(c.warning().unwrap().contains("65 W"));
+        assert!(warning(&c).contains("65 W"));
 
         // An explicit request reports the same thing as an error, and the next decision restores.
         assert!(c.set_explicit(&port, 45, false).unwrap_err().contains("65 W"));
@@ -1081,7 +1189,7 @@ pub(crate) mod tests {
         c.request_apply();
         c.reconcile(&port, NO_REQUEST, false);
         assert_eq!(status(&c), ControlStatus::Failed);
-        assert!(c.owns_limit() && c.warning().is_some());
+        assert!(c.owns_limit() && c.warnings().count() == 1);
         *port.set_error.borrow_mut() = None;
         c.release(&port).unwrap();
         assert_eq!(port.current(), 80_000);
@@ -1143,7 +1251,7 @@ pub(crate) mod tests {
             c.set_explicit(&port, 0, false).unwrap();
             c.reconcile(&port, NO_REQUEST, false);
             assert_eq!(status(&c), ControlStatus::Deferred);
-            assert_eq!(c.warning(), None);
+            assert_eq!(c.warnings().count(), 0);
 
             port.update(|l| (l.max_mw, l.current_mw) = (Some(80_000), Some(after * 1000)));
             c.reconcile(&port, NO_REQUEST, false);
@@ -1186,11 +1294,86 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn another_device_inherits_nothing() {
+    fn a_reading_missing_once_neither_ends_support_nor_the_restore() {
+        type Hide = fn(&mut PowerLimits);
+        let gaps: [Hide; 2] = [|l| l.current_mw = None, |l| (l.min_mw, l.max_mw) = (None, None)];
+        for hide in gaps {
+            // In force, then unreadable for one look, then back.
+            let (port, mut c) = (FakePort::new(35, 80, 80), controller());
+            c.reconcile(&port, chosen(50), false);
+            let complete = port.limits.get();
+            port.update(hide);
+            c.request_apply();
+            c.reconcile(&port, NO_REQUEST, false);
+            assert_eq!(status(&c), ControlStatus::Failed);
+            assert!(c.owns_limit());
+            assert!(!c.decision_due(), "asked again at the usual pace, not on every tick");
+            assert_eq!(c.validate(60), Ok(()));
+            port.limits.set(complete);
+            c.reconcile(&port, NO_REQUEST, false);
+            assert_eq!(status(&c), ControlStatus::FirmwareDefault);
+            assert_eq!(port.current(), 80_000);
+            assert!(c.has_control());
+        }
+    }
+
+    #[test]
+    fn only_the_setter_can_prove_that_limits_cannot_be_set() {
+        // Never readable so far: reported, but asked again.
         let (port, mut c) = (FakePort::new(35, 80, 80), controller());
+        port.update(|l| l.current_mw = None);
         c.reconcile(&port, chosen(50), false);
-        c.bind(Some("pci:other".into()));
-        assert!(!c.has_control() && !c.owns_limit());
-        assert_eq!(c.range_watts(), None);
+        assert_eq!(status(&c), ControlStatus::Unsupported);
+        port.update(|l| l.current_mw = Some(80_000));
+        c.reconcile(&port, chosen(50), false);
+        assert_eq!(status(&c), ControlStatus::Applied);
+
+        // A setter that has worked is not written off by one refusal.
+        *port.set_error.borrow_mut() = Some(PowerLimitError::NotSupported);
+        c.request_apply();
+        c.reconcile(&port, NO_REQUEST, false);
+        assert_eq!(status(&c), ControlStatus::Failed);
+        *port.set_error.borrow_mut() = None;
+        c.request_apply();
+        c.reconcile(&port, NO_REQUEST, false);
+        assert_eq!(port.current(), 80_000);
+    }
+
+    #[test]
+    fn applied_stays_empty_until_the_value_was_read_back() {
+        let (port, mut c) = (FakePort::new(35, 80, 80), controller());
+        port.unreadable_after_write.set(true);
+        c.reconcile(&port, chosen(50), false);
+        let state = c.state().unwrap();
+        assert_eq!((state.status, &state.applied), (ControlStatus::Failed, &None));
+        assert!(c.owns_limit(), "written, so it has to be restored");
+
+        port.unreadable_after_write.set(false);
+        port.update(|l| l.current_mw = Some(50_000));
+        c.reconcile(&port, chosen(50), false);
+        let state = c.state().unwrap();
+        assert_eq!(state.status, ControlStatus::Applied);
+        assert_eq!(state.applied, Some(ControlValue::Number(50_000)));
+
+        // The same for the value written by a restore.
+        port.unreadable_after_write.set(true);
+        c.request_apply();
+        c.reconcile(&port, NO_REQUEST, false);
+        assert_eq!(c.state().unwrap().applied, None);
+    }
+
+    #[test]
+    fn a_decision_is_consumed_even_if_nothing_may_be_written() {
+        let (port, mut c) = (FakePort::new(35, 80, 80), controller());
+        c.reconcile(&port, chosen(50), true);
+        assert!(!c.decision_due());
+
+        let mut c = controller();
+        *port.set_error.borrow_mut() = Some(PowerLimitError::NotSupported);
+        c.reconcile(&port, chosen(50), false);
+        c.request_apply();
+        c.reconcile(&port, chosen(50), false);
+        assert_eq!(status(&c), ControlStatus::Unsupported);
+        assert!(!c.decision_due());
     }
 }

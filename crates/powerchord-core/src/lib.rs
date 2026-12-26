@@ -1,4 +1,5 @@
 pub mod acer;
+mod automation;
 pub mod backend;
 pub mod battery;
 pub mod chord;
@@ -14,6 +15,7 @@ mod directory;
 pub mod display;
 pub mod fan;
 pub mod gpu;
+mod gpu_ownership;
 pub mod gpu_power;
 mod gpu_usage;
 pub mod linux;
@@ -30,7 +32,7 @@ mod wifi;
 
 pub use acer::{normalize_hex6, AcerNitroExtension, GenericLaptopExtension, VendorExtension};
 pub use backend::{CoreError, HardwareBackend};
-pub use battery::{BatterySummary, BatteryUnit, ChargeLimitInfo, ChargeLimitKind};
+pub use battery::{BatterySummary, BatteryUnit, ChargeLimitInfo, ChargeLimitKind, ChargeLimitObservation};
 pub use chord::{ChordId, ChordProfile, CpuEpp, DgpuPolicy, FanMode, PlatformProfile};
 pub use clock::{Clock, SystemClock};
 pub use config::{
