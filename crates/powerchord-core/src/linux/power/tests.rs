@@ -16,6 +16,9 @@ struct DriverState {
     loads: u32,
     open: u32,
     clock_resets: u32,
+    polls: u32,
+    /// The GPU suspends right after this many limit reads.
+    suspend_after_reads: Option<u32>,
     /// Runtime status files that must read `active` whenever the driver is touched.
     sysfs: PathBuf,
 }
@@ -70,18 +73,34 @@ impl FakeNvml {
     fn touch(&self, bdf: &str) {
         let s = self.0 .0.lock().unwrap();
         let status = read_trimmed(&pci_dir(&s.sysfs, bdf).join("power/runtime_status"));
-        assert_eq!(status.as_deref(), Some("active"), "driver touched while {bdf} was not awake");
+        drop(s);
+        // A second panic while unwinding would abort the whole test run.
+        if !std::thread::panicking() {
+            let awake = Some("active");
+            assert_eq!(status.as_deref(), awake, "driver touched while {bdf} was not awake");
+        }
     }
 }
 
 impl NvmlApi for FakeNvml {
     fn query_telemetry(&self, bdf: &str) -> Option<NvmlTelemetry> {
         self.touch(bdf);
-        Some(NvmlTelemetry::default())
+        self.0 .0.lock().unwrap().polls += 1;
+        Some(NvmlTelemetry { temp_c: Some(41.0), ..NvmlTelemetry::default() })
     }
     fn power_limits(&self, bdf: &str) -> Result<PowerLimits, PowerLimitError> {
         self.touch(bdf);
-        Ok(self.0 .0.lock().unwrap().limits[bdf])
+        let mut s = self.0 .0.lock().unwrap();
+        s.suspend_after_reads = match s.suspend_after_reads {
+            Some(1) => {
+                let status = pci_dir(&s.sysfs, bdf).join("power/runtime_status");
+                fs::write(status, "suspended").unwrap();
+                None
+            }
+            Some(n) => Some(n - 1),
+            None => None,
+        };
+        Ok(s.limits[bdf])
     }
     fn set_power_limit_mw(&self, bdf: &str, mw: u32) -> Result<(), PowerLimitError> {
         self.touch(bdf);
@@ -604,4 +623,52 @@ fn preferences_for_other_hardware_are_reported_but_never_rewritten() {
     }
     assert!(!fault::writes("scaling_governor").contains(&"powersave".to_string()));
     assert_eq!(b.config.profiles, PowerChordConfig::default().profiles);
+}
+
+#[test]
+fn a_denied_reset_is_an_error_and_keeps_the_preference() {
+    let (t, _) = nvidia_tree("e2e-denied", "active");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    let mut b = backend(&t, &driver, None, false);
+    b.set_dgpu_tgp_limit(50).unwrap();
+    driver.0.lock().unwrap().set_error = Some(PowerLimitError::PermissionDenied);
+    assert!(b.set_dgpu_tgp_limit(0).is_err());
+    assert_eq!(b.config.active_profile().dgpu_tgp_limit_w, 50);
+    assert!(b.config.active_profile().has_chosen_gpu_power());
+}
+
+#[test]
+fn profile_edits_are_checked_against_fresh_limits() {
+    let (t, _) = nvidia_tree("e2e-fresh", "active");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    let mut b = backend(&t, &driver, None, false);
+    driver.update(GPU, |l| l.max_mw = Some(55_000));
+    let max = b.config.profile(ChordId::Max).clone();
+    assert!(b.update_chord_profile(ChordProfile { dgpu_tgp_limit_w: 70, ..max }).is_err());
+    assert_eq!(b.config.profile(ChordId::Max).dgpu_tgp_limit_w, 140);
+}
+
+#[test]
+fn amd_bounds_round_inwards_and_the_original_is_restored_exactly() {
+    let t = TempTree::new("e2e-amd-units");
+    let dgpu = add_card(&t.sys, "card1", "0000:03:00.0", VENDOR_AMD, &[]);
+    write_file(&dgpu.join("removable"), "removable");
+    write_file(&dgpu.join("power/runtime_status"), "active");
+    let hwmon = dgpu.join("hwmon/hwmon5");
+    for (name, value) in [
+        ("power1_cap", "99999999"),
+        ("power1_cap_default", "99999999"),
+        ("power1_cap_min", "45000001"),
+        ("power1_cap_max", "120000999"),
+    ] {
+        write_file(&hwmon.join(name), value);
+    }
+    let mut b = backend(&t, &FakeDriver::default(), None, false);
+    assert!(b.set_dgpu_tgp_limit(45).is_err(), "45 W is 1 uW below the minimum");
+    b.set_dgpu_tgp_limit(46).unwrap();
+    let range = control(&b, control_id::GPU_POWER_LIMIT).range.unwrap();
+    assert_eq!((range.min, range.max), (45_001, 120_000));
+    drop(b);
+    assert_eq!(read_trimmed(&hwmon.join("power1_cap")).as_deref(), Some("99999999"));
+    assert!(!fault::writes("power1_cap").contains(&"45000000".to_string()));
 }

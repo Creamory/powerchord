@@ -358,6 +358,7 @@ impl LinuxStandardBackend {
     pub(super) fn reconcile_gpu_power(&mut self) {
         let request = self.gpu_power_request();
         let read_only = self.read_only;
+        self.power.gpu_power.allow_probe(true);
         if self.dgpu_bdf.is_some() {
             match self.with_power_port(|ctl, port| ctl.reconcile(port, request, read_only)) {
                 Ok(()) => {}
@@ -379,12 +380,16 @@ impl LinuxStandardBackend {
         let read_only = self.read_only;
         let result = if self.dgpu_bdf.is_none() {
             Err("harici GPU bulunamadı".to_string())
-        } else if watts == 0 {
-            Ok(())
         } else {
             match self.with_power_port(|ctl, port| ctl.set_explicit(port, watts, read_only)) {
                 Ok(result) => result,
                 Err(PortError::Asleep) => self.power.gpu_power.validate(watts),
+                // Nothing of ours is in force, so there is nothing to give back.
+                Err(PortError::Unavailable(_))
+                    if watts == 0 && !self.power.gpu_power.owns_limit() =>
+                {
+                    Ok(())
+                }
                 Err(PortError::Unavailable(why)) => Err(why.to_string()),
             }
         };
@@ -460,23 +465,39 @@ impl LinuxStandardBackend {
 
     // ---- profile validation ------------------------------------------------------------------
 
+    /// Asks an awake GPU for its current limits; a sleeping one is judged by the last known ones.
+    fn validate_gpu_power(&mut self, watts: u16) -> Result<(), String> {
+        if watts == 0 {
+            return Ok(());
+        }
+        if self.dgpu_bdf.is_none() {
+            return Err("harici GPU bulunamadı".to_string());
+        }
+        let result = match self.with_power_port(|ctl, port| ctl.check_request(port, watts)) {
+            Ok(result) => result,
+            Err(PortError::Asleep) => self.power.gpu_power.validate(watts),
+            Err(PortError::Unavailable(why)) => Err(why.to_string()),
+        };
+        self.release_nvml_if_idle_policy();
+        result
+    }
+
     /// Checks the fields a client changed against this machine. Unchanged fields are never
     /// judged: a profile saved elsewhere stays editable and keeps its stored preferences.
-    pub(super) fn validate_profile_update(&self, new: &mut ChordProfile) -> Result<(), CoreError> {
-        let old = self.config.profile(new.id);
-        let root = &self.sysfs_root;
+    pub(super) fn validate_profile_update(
+        &mut self,
+        new: &mut ChordProfile,
+    ) -> Result<(), CoreError> {
+        let old = self.config.profile(new.id).clone();
         let mut checks: Vec<Result<(), String>> = Vec::new();
 
         if new.dgpu_tgp_limit_w == old.dgpu_tgp_limit_w {
             new.dgpu_tgp_user_set |= old.dgpu_tgp_user_set;
         } else {
             new.dgpu_tgp_user_set = new.dgpu_tgp_limit_w > 0;
-            checks.push(if self.dgpu_bdf.is_none() && new.dgpu_tgp_limit_w > 0 {
-                Err("harici GPU bulunamadı".to_string())
-            } else {
-                self.power.gpu_power.validate(new.dgpu_tgp_limit_w)
-            });
+            checks.push(self.validate_gpu_power(new.dgpu_tgp_limit_w));
         }
+        let root = &self.sysfs_root;
         if new.cpu_epp != old.cpu_epp {
             checks.push(cpu::validate_epp(root, new.cpu_epp));
         }
