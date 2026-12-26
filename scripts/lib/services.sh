@@ -95,6 +95,17 @@ has_managed_state() {
   [[ -e $state/services || -e $state/previous/daemon ]] || compgen -G "$state/*.masked" >/dev/null
 }
 
+# DAMX conflicts with the daemon and with the Acer driver. Each uninstaller leaves it off while the
+# other part is present, so that the last one restores it.
+# shellcheck disable=SC2034 # used by uninstall.sh and install-acer-driver.sh
+damx="damx-daemon.service"
+
+# Also true for an interrupted installation and for one by the first release, which kept no record.
+acer_driver_present() {
+  [[ -e $root/etc/modprobe.d/powerchord-acer.conf || -e $state/acer-modules ||
+    -d $state/acer-previous ]] || compgen -G "$root/usr/src/powerchord-acer-wmi-*" >/dev/null
+}
+
 is_recorded() {
   [[ -f $state/services ]] && grep -qF -- "$1 " "$state/services"
 }

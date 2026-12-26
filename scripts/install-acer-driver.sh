@@ -33,8 +33,7 @@ require_root
 name=powerchord-acer-wmi
 version=0.1.0
 module=powerchord_acer_wmi
-damx="damx-daemon.service"
-# root and state come from services.sh; root is empty outside the tests.
+# root, damx and state come from services.sh; root is empty outside the tests.
 # shellcheck disable=SC2154
 source_dir=$root/usr/src/$name-$version
 blacklist=$root/etc/modprobe.d/powerchord-acer.conf
@@ -114,12 +113,14 @@ if [[ $mode == rollback ]]; then
     warn "The original driver could not be loaded. Reboot, or run $0 --rollback again."
     exit 1
   fi
-  # While PowerChord is installed it replaces DAMX as well, and uninstall.sh restores it.
-  if has_systemd; then
+  if has_systemd && is_recorded "$damx"; then
+    # Aborts if systemd gives no clear answer. Running this again continues here.
     query_unit powerchordd.service
     # load is set by query_unit.
     # shellcheck disable=SC2154
-    if [[ $load == not-found ]] && ! restore_damx; then
+    if [[ $load != not-found || -e $root/usr/bin/powerchordd || -d $state/previous ]]; then
+      echo "$damx stays off until PowerChord is uninstalled, which replaces it as well."
+    elif ! restore_damx; then
       warn "$damx could not be restored. Fix the cause and run $0 --rollback again."
       exit 1
     fi

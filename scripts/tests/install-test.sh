@@ -75,6 +75,23 @@ cat >"$tmp/path/busctl" <<'FAKE'
 #!/usr/bin/env bash
 echo "busctl $*" >>"$FAKE/log"
 FAKE
+# Just enough DKMS and modules for install-acer-driver.sh, which has its own detailed tests.
+cat >"$tmp/path/dkms" <<'FAKE'
+#!/usr/bin/env bash
+status=$FAKE/dkms
+case $1 in
+  status) cat "$status" 2>/dev/null || true ;;
+  add) echo "powerchord-acer-wmi/0.1.0: added" >"$status" ;;
+  install) echo "powerchord-acer-wmi/0.1.0, 7.4, x86_64: installed" >"$status" ;;
+  remove) rm "$status" ;;
+esac
+FAKE
+cat >"$tmp/path/modprobe" <<'FAKE'
+#!/usr/bin/env bash
+modules=$POWERCHORD_TEST_ROOT/sys/module
+if [[ $1 == -r ]]; then rmdir "$modules/$2"; else mkdir -p "$modules/$1"; fi
+FAKE
+printf '#!/bin/sh\n' >"$tmp/path/make"
 # Fails or, with INSTALL_SIGNAL, is interrupted while copying a file that matches FAIL_FILE.
 real_install=$(command -v install)
 export real_install
@@ -122,6 +139,7 @@ expect() {
   [[ $(flags "$1") == "$2" ]] || fail "$1 is '$(flags "$1")', expected '$2'"
 }
 run_install() { "$repo/scripts/install.sh" --prebuilt "$@" >"$tmp/output" 2>&1; }
+run_acer() { "$repo/scripts/install-acer-driver.sh" "$@" >"$tmp/output" 2>&1; }
 run_uninstall() { "$repo/scripts/uninstall.sh" "$@" >"$tmp/output" 2>&1; }
 installed_version() { cat "$POWERCHORD_TEST_ROOT/usr/bin/powerchordd" 2>/dev/null || echo none; }
 expect_clean() {
@@ -418,6 +436,60 @@ run_install --no-init && fail "took over a transaction that manages services"
 [[ $(installed_version) == 2 ]] || fail "changed files"
 run_uninstall || fail "uninstall"
 expect "$PPD" "installed enabled active"
+expect_clean
+
+# DAMX conflicts with the daemon and with the Acer driver. It returns with the last of them.
+DAMX=damx-daemon.service
+begin_damx() {
+  begin "$1"
+  unit "$DAMX" installed enabled active
+  mkdir -p "$POWERCHORD_TEST_ROOT/sys/class/dmi/id" "$POWERCHORD_TEST_ROOT/sys/module/linuwu_sense" \
+    "$POWERCHORD_TEST_ROOT/run/systemd/system"
+  echo Acer >"$POWERCHORD_TEST_ROOT/sys/class/dmi/id/sys_vendor"
+}
+for installed_first in run_install run_acer; do
+  for removed_first in daemon driver; do
+    begin_damx "damx-$installed_first-$removed_first"
+    "$installed_first" || fail "first install"
+    run_install || fail "install"
+    run_acer || fail "driver install"
+    expect "$DAMX" "installed enabled masked"
+    if [[ $removed_first == daemon ]]; then
+      run_uninstall || fail "uninstall"
+      grep -q "$DAMX" "$tmp/output" || fail "does not say that DAMX stays off"
+      expect "$PPD" "installed enabled active"
+      expect "$DAMX" "installed enabled masked"
+      run_uninstall --purge || fail "second uninstall"
+      expect "$DAMX" "installed enabled masked"
+      run_acer --rollback || fail "driver rollback"
+    else
+      run_acer --rollback || fail "driver rollback"
+      expect "$DAMX" "installed enabled masked"
+      run_uninstall || fail "uninstall"
+    fi
+    expect "$DAMX" "installed enabled active"
+    expect "$PPD" "installed enabled active"
+    expect_clean
+  done
+done
+
+begin_damx damx-with-a-driver-from-the-first-release
+run_install || fail "install"
+mkdir -p "$POWERCHORD_TEST_ROOT/etc/modprobe.d"
+touch "$POWERCHORD_TEST_ROOT/etc/modprobe.d/powerchord-acer.conf"
+run_uninstall || fail "uninstall"
+expect "$DAMX" "installed enabled masked"
+run_acer --rollback || fail "driver rollback"
+expect "$DAMX" "installed enabled active"
+expect_clean
+
+begin_damx damx-and-files-installed-without-systemd
+run_acer || fail "driver install"
+run_install --no-init || fail "install"
+run_acer --rollback || fail "driver rollback"
+expect "$DAMX" "installed enabled masked"
+run_uninstall || fail "uninstall"
+expect "$DAMX" "installed enabled active"
 expect_clean
 
 echo "Installer scenarios passed."

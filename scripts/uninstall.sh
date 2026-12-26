@@ -52,17 +52,28 @@ remove_file() {
 }
 powerchord_files remove_file
 
+# state and damx are set by services.sh.
+# shellcheck disable=SC2154
+keep=$state/services.keep
+rm -f -- "${keep:?}"
 if ((init)); then
   reload_managers
-  if ! restore_services_except /dev/null; then
+  if acer_driver_present && is_recorded "$damx"; then
+    grep -F -- "$damx " "$state/services" >"$keep"
+  fi
+  if ! restore_services_except "$keep"; then
+    rm -f -- "${keep:?}"
     warn "Some services were not restored. Fix the cause and run $0 again."
     exit 1
   fi
 fi
-# state is set by services.sh.
-# shellcheck disable=SC2154
-rm -rf -- "${state:?}/services" "${state:?}/services.tmp" \
-  "${state:?}/previous" "${state:?}/previous.tmp"
+if [[ -e $keep ]]; then
+  mv -f -- "$keep" "$state/services"
+  echo "$damx stays off, because the Acer driver replaces it as well."
+else
+  rm -f -- "${state:?}/services"
+fi
+rm -rf -- "${state:?}/services.tmp" "${state:?}/previous" "${state:?}/previous.tmp"
 rmdir --ignore-fail-on-non-empty "$state" 2>/dev/null || true
 
 config=$root/etc/powerchord
@@ -71,7 +82,7 @@ if ((purge)); then
 elif [[ -d $config ]]; then
   echo "Kept the system configuration in $config (use --purge to delete it)."
 fi
-if [[ -e $root/etc/modprobe.d/powerchord-acer.conf ]]; then
+if acer_driver_present; then
   echo "The Acer kernel driver is still installed. Remove it with scripts/install-acer-driver.sh --rollback."
 fi
 echo "Per-user settings in ~/.config/powerchord are never touched."
