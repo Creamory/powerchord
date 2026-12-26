@@ -27,6 +27,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::cooling::FanControlStatus;
+use crate::public_names::{
+    public_device_path, public_driver_name, public_label, public_zone_type,
+};
 
 /// How long the last good value of an unreadable channel is still shown, marked stale.
 pub const STALE_RETENTION: Duration = Duration::from_secs(10);
@@ -76,7 +79,7 @@ pub enum SensorClass {
     Unassigned,
 }
 
-/// One discovered channel. All strings are redacted and safe to share.
+/// One discovered channel. All strings are allowlisted (see `public_names`) and safe to share.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SensorReading {
     /// Stable identity: `driver@device/channel`.
@@ -242,12 +245,13 @@ impl SensorChannel {
     }
 
     /// Whether this can be the temperature of the discrete GPU at `bdf`: either a sensor on that
-    /// very device, or one of an embedded controller, which only knows the discrete GPU.
+    /// very device, or one that a vendor provider documents as such. A thermal zone or label that
+    /// merely says "GPU" may well mean the integrated one.
     fn may_measure_gpu(&self, bdf: Option<&str>) -> bool {
         self.reading.class == SensorClass::Gpu
             && match &self.owner_pci {
                 Some(owner) => Some(owner.as_str()) == bdf,
-                None => self.evidence > Evidence::NativeCore,
+                None => self.evidence == Evidence::VendorMap,
             }
     }
 }
@@ -304,6 +308,18 @@ pub struct SensorTracker {
     /// Labels and fan maxima do not change while a device exists.
     labels: HashMap<String, String>,
     max_rpm: HashMap<String, u32>,
+    /// Published identity per device. Kept after removal, so an id never moves to another device.
+    identities: HashMap<String, PublicIdentity>,
+    devices: Vec<String>,
+    devices_changed: bool,
+}
+
+/// Allowlisted names of a device, safe to share.
+#[derive(Debug, Clone)]
+struct PublicIdentity {
+    id: String,
+    driver: String,
+    device: String,
 }
 
 /// A classified channel that has not been read yet.
@@ -361,10 +377,7 @@ impl SensorTracker {
                 let mut channel = p.channel;
                 let outcome = if p.suspended {
                     Outcome::Suspended
-                } else if p
-                    .fault
-                    .is_some_and(|path| read_text(&path).is_ok_and(|fault| fault == "1"))
-                {
+                } else if p.fault.is_some_and(|path| has_fault(&path)) {
                     Outcome::Invalid
                 } else {
                     read_channel(&p.input, channel.reading.quantity)
@@ -405,6 +418,7 @@ impl SensorTracker {
 
         let mut seen: HashMap<String, u32> = HashMap::new();
         let mut pending = Vec::new();
+        let mut keys = Vec::new();
         for hwmon in &devices {
             let device_id = format!("{}@{}", hwmon.driver, hwmon.device_key);
             let twin = seen.entry(device_id.clone()).or_insert(0);
@@ -414,9 +428,31 @@ impl SensorTracker {
                 n => format!("{device_id}#{n}"),
             };
             self.discover_hwmon(&root, hwmon, &key, &mut pending);
+            keys.push(key);
         }
-        discover_thermal_zones(&root, &devices, &mut pending);
+        self.discover_thermal_zones(&root, &devices, &mut pending);
+        self.devices_changed |= self.devices != keys;
+        self.devices = keys;
         pending
+    }
+
+    /// Whether hwmon devices appeared or disappeared since the last call.
+    pub fn take_device_change(&mut self) -> bool {
+        std::mem::take(&mut self.devices_changed)
+    }
+
+    fn publish(&mut self, key: &str, driver: String, device: String) -> PublicIdentity {
+        if let Some(known) = self.identities.get(key) {
+            return known.clone();
+        }
+        let base = format!("{driver}@{device}");
+        let id = std::iter::once(base.clone())
+            .chain((2..).map(|n| format!("{base}#{n}")))
+            .find(|id| self.identities.values().all(|other| &other.id != id))
+            .unwrap_or(base);
+        let identity = PublicIdentity { id, driver, device };
+        self.identities.insert(key.to_string(), identity.clone());
+        identity
     }
 
     fn discover_hwmon(
@@ -429,6 +465,14 @@ impl SensorTracker {
         // Must precede every attribute read except `name`, which the hwmon core answers itself.
         let suspended = is_runtime_suspended(root, &hwmon.device);
         let owner_pci = pci_ancestor(&hwmon.device).map(|(_, bdf)| bdf);
+        let identity = match self.identities.get(device_key) {
+            Some(known) => known.clone(),
+            None => self.publish(
+                device_key,
+                public_driver_name(root, &hwmon.device, &hwmon.driver),
+                public_device_path(&hwmon.device_key),
+            ),
+        };
 
         let mut found: Vec<(SensorQuantity, u32)> = list_dir(&hwmon.dir)
             .iter()
@@ -461,13 +505,13 @@ impl SensorTracker {
             }
             let label = self.labels.get(&key).map(String::as_str);
             let (class, evidence) = classify_hwmon(&hwmon.driver, quantity, index, label);
-            let mut reading = unread(&key, &hwmon.driver, &hwmon.device_key, quantity, class);
-            reading.label = label.map(redact);
+            let mut reading = unread(&identity, &channel, quantity, class);
+            reading.label = label.map(public_label);
             reading.max_rpm = self.max_rpm.get(&key).copied();
             let (input, fault) = (attr("input"), attr("fault"));
             out.push(Pending {
                 channel: SensorChannel {
-                    reading: SensorReading { channel, ..reading },
+                    reading,
                     evidence,
                     index,
                     owner_pci: owner_pci.clone(),
@@ -476,6 +520,54 @@ impl SensorTracker {
                 fault: Some(fault),
                 suspended,
                 key,
+            });
+        }
+    }
+
+    fn discover_thermal_zones(
+        &mut self,
+        root: &Path,
+        hwmon: &[HwmonDevice],
+        out: &mut Vec<Pending>,
+    ) {
+        let mut zones: Vec<(u32, String, PathBuf)> = list_dir(&root.join("class/thermal"))
+            .into_iter()
+            .filter(|p| file_name(p).starts_with("thermal_zone"))
+            .filter_map(|p| {
+                let kind = read_text(&p.join("type")).ok()?;
+                let dir = fs::canonicalize(&p).unwrap_or(p);
+                Some((numeric_suffix(&dir), kind, dir))
+            })
+            // A zone mirrored to hwmon is already listed there.
+            .filter(|(_, _, dir)| !hwmon.iter().any(|h| &h.device == dir))
+            // Policy zone without a sensor behind it.
+            .filter(|(_, kind, _)| kind != "INT3400 Thermal")
+            .collect();
+        zones.sort();
+
+        let mut seen: HashMap<String, u32> = HashMap::new();
+        for (_, kind, dir) in zones {
+            let twin = seen.entry(kind.clone()).or_insert(0);
+            *twin += 1;
+            let index = *twin;
+            let device_key = match index {
+                1 => format!("{kind}@thermal"),
+                n => format!("{kind}@thermal#{n}"),
+            };
+            let name = public_zone_type(&kind).to_string();
+            let identity = self.publish(&device_key, name, "thermal".to_string());
+            let (class, evidence) = classify_zone(&kind);
+            out.push(Pending {
+                channel: SensorChannel {
+                    reading: unread(&identity, "temp", SensorQuantity::Temperature, class),
+                    evidence,
+                    index,
+                    owner_pci: None,
+                },
+                input: dir.join("temp"),
+                fault: None,
+                suspended: false,
+                key: format!("{device_key}/temp"),
             });
         }
     }
@@ -507,59 +599,17 @@ impl SensorTracker {
     }
 }
 
-fn discover_thermal_zones(root: &Path, hwmon: &[HwmonDevice], out: &mut Vec<Pending>) {
-    let mut zones: Vec<(u32, String, PathBuf)> = list_dir(&root.join("class/thermal"))
-        .into_iter()
-        .filter(|p| file_name(p).starts_with("thermal_zone"))
-        .filter_map(|p| {
-            let kind = read_text(&p.join("type")).ok()?;
-            let dir = fs::canonicalize(&p).unwrap_or(p);
-            Some((numeric_suffix(&dir), kind, dir))
-        })
-        // A zone mirrored to hwmon is already listed there.
-        .filter(|(_, _, dir)| !hwmon.iter().any(|h| &h.device == dir))
-        // Policy zone without a sensor behind it.
-        .filter(|(_, kind, _)| kind != "INT3400 Thermal")
-        .collect();
-    zones.sort();
-
-    let mut seen: HashMap<String, u32> = HashMap::new();
-    for (_, kind, dir) in zones {
-        let twin = seen.entry(kind.clone()).or_insert(0);
-        *twin += 1;
-        let index = *twin;
-        let key = match index {
-            1 => format!("{kind}@thermal/temp"),
-            n => format!("{kind}@thermal#{n}/temp"),
-        };
-        let (class, evidence) = classify_zone(&kind);
-        out.push(Pending {
-            channel: SensorChannel {
-                reading: unread(&key, &kind, "thermal", SensorQuantity::Temperature, class),
-                evidence,
-                index,
-                owner_pci: None,
-            },
-            input: dir.join("temp"),
-            fault: None,
-            suspended: false,
-            key,
-        });
-    }
-}
-
 fn unread(
-    key: &str,
-    driver: &str,
-    device: &str,
+    identity: &PublicIdentity,
+    channel: &str,
     quantity: SensorQuantity,
     class: SensorClass,
 ) -> SensorReading {
     SensorReading {
-        id: redact(key),
-        driver: redact(driver),
-        device: redact(device),
-        channel: "temp".to_string(),
+        id: format!("{}/{channel}", identity.id),
+        driver: identity.driver.clone(),
+        device: identity.device.clone(),
+        channel: channel.to_string(),
         label: None,
         quantity,
         class,
@@ -590,6 +640,14 @@ pub(crate) fn read_text(path: &Path) -> io::Result<String> {
     String::from_utf8(buf)
         .map(|s| s.trim().to_string())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
+}
+
+/// Only an absent flag or a clean 0 vouches for the reading.
+fn has_fault(path: &Path) -> bool {
+    match read_text(path) {
+        Ok(flag) => flag != "0",
+        Err(err) => err.kind() != io::ErrorKind::NotFound,
+    }
 }
 
 fn read_channel(path: &Path, quantity: SensorQuantity) -> Outcome {
@@ -671,7 +729,7 @@ fn relative_to(root: &Path, path: &Path) -> String {
 }
 
 /// `dddd:bb:dd.f`, with the wider domains of some hybrid graphics setups allowed.
-fn is_pci_address(name: &str) -> bool {
+pub(crate) fn is_pci_address(name: &str) -> bool {
     let mut parts = name.split([':', '.']);
     let hex = |part: Option<&str>, lens: std::ops::RangeInclusive<usize>| {
         part.is_some_and(|p| lens.contains(&p.len()) && p.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -825,7 +883,6 @@ pub fn select_cpu_temp(channels: &[SensorChannel]) -> SensorSample {
         .iter()
         .filter(|c| c.is_cpu_temp() && c.evidence == best)
         .collect();
-    let first = &group[0].reading;
     let mut sample = match group.iter().find(|c| c.reading.status != SampleStatus::Valid) {
         Some(broken) => SensorSample::from_reading(&broken.reading),
         None => group
@@ -834,12 +891,12 @@ pub fn select_cpu_temp(channels: &[SensorChannel]) -> SensorSample {
             .max_by(|a, b| a.value.unwrap_or(0.0).total_cmp(&b.value.unwrap_or(0.0)))
             .unwrap_or_default(),
     };
-    // Name the group, not its currently hottest member, so the source stays stable.
-    sample.source = Some(if group.len() == 1 {
-        first.id.clone()
-    } else {
-        format!("{}@{} (max)", first.driver, first.device)
-    });
+    // Name all members: the source must not change with the hottest one, but losing a member can
+    // hide the hottest spot and has to count as a different source.
+    if group.len() > 1 {
+        let members: Vec<&str> = group.iter().map(|c| c.reading.id.as_str()).collect();
+        sample.source = Some(format!("max({})", members.join(", ")));
+    }
     sample
 }
 
@@ -879,55 +936,13 @@ pub fn select_fan(channels: &[SensorChannel], class: SensorClass) -> SensorSampl
         .unwrap_or_default()
 }
 
-/// Marks embedded controller GPU temperatures as suspended while the GPU itself is off. The
+/// Marks vendor-provided GPU temperatures as suspended while the GPU itself is off. The
 /// controller stays readable then, but what it returns describes no running GPU.
 pub fn mark_gpu_suspended(channels: &mut [SensorChannel]) {
     for channel in channels {
-        if channel.reading.class == SensorClass::Gpu && channel.owner_pci.is_none() {
+        if channel.reading.class == SensorClass::Gpu && channel.evidence == Evidence::VendorMap {
             channel.reading.value = None;
             channel.reading.status = SampleStatus::Suspended;
         }
     }
-}
-
-/// Removes identifiers of wireless peripherals (`hid-aa:bb:...-battery`, MAC addresses), which the
-/// kernel places in driver and device names.
-pub fn redact(text: &str) -> String {
-    text.split('/')
-        .map(|part| {
-            let lower = part.to_ascii_lowercase();
-            if lower.starts_with("hid") && lower.ends_with("battery") {
-                "hid-redacted-battery".to_string()
-            } else {
-                redact_mac(part)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-fn redact_mac(text: &str) -> String {
-    const LEN: usize = 17;
-    let is_mac = |window: &[char]| {
-        window.iter().enumerate().all(|(i, c)| {
-            if i % 3 == 2 {
-                *c == window[2] && matches!(c, ':' | '-' | '_')
-            } else {
-                c.is_ascii_hexdigit()
-            }
-        })
-    };
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars.len() - i >= LEN && is_mac(&chars[i..i + LEN]) {
-            out.push_str("redacted");
-            i += LEN;
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
-    }
-    out
 }

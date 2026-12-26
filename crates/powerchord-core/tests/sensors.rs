@@ -4,7 +4,7 @@ mod common;
 
 use common::{Tree, DGPU, K10TEMP};
 use powerchord_core::sensors::{
-    redact, select_cpu_temp, select_fan, select_gpu_temp, GpuPower, SampleScope, SensorTracker,
+    select_cpu_temp, select_fan, select_gpu_temp, GpuPower, SampleScope, SensorTracker,
     STALE_RETENTION,
 };
 use powerchord_core::{HardwareBackend, SampleStatus, SensorClass, SensorReading};
@@ -258,10 +258,23 @@ fn fan_readings_distinguish_stopped_from_broken() {
         tree.hwmon(0, "acer", "devices/platform/acer-wmi", &[("fan1_input", raw)]);
         assert_eq!(readings(&tree)[0].status, status, "reading {raw}");
     }
-    let tree = Tree::new();
-    let attrs = [("fan1_input", "1200"), ("fan1_fault", "1")];
-    tree.hwmon(0, "acer", "devices/platform/acer-wmi", &attrs);
-    assert_eq!(readings(&tree)[0].status, SampleStatus::Invalid, "driver reports a fault");
+    for (fault, status) in [
+        ("0", SampleStatus::Valid),
+        ("1", SampleStatus::Invalid),
+        ("2", SampleStatus::Invalid),
+        ("", SampleStatus::Invalid),
+        ("ok", SampleStatus::Invalid),
+    ] {
+        let tree = Tree::new();
+        let attrs = [("fan1_input", "1200"), ("fan1_fault", fault)];
+        tree.hwmon(0, "acer", "devices/platform/acer-wmi", &attrs);
+        assert_eq!(readings(&tree)[0].status, status, "fault {fault:?}");
+        // Exists but cannot be read.
+        let path = tree.path("devices/platform/acer-wmi/hwmon/hwmon0/fan1_fault");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(readings(&tree)[0].status, SampleStatus::Invalid);
+    }
 }
 
 #[test]
@@ -359,16 +372,55 @@ fn a_suspended_device_is_not_read() {
 }
 
 #[test]
-fn peripheral_identifiers_are_redacted() {
+fn identifiers_in_names_paths_and_labels_are_not_published() {
     let tree = Tree::new();
-    let device = "devices/virtual/misc/uhid/0005:046D:B342.0004/power_supply/hid-dc:2c:26:aa:bb:cc-battery";
-    tree.hwmon(0, "hid_dc_2c_26_aa_bb_cc_battery", device, &[("temp1_input", "30000")]);
-    let json = serde_json::to_string(&readings(&tree)).unwrap();
-    assert!(!json.contains("26") && !json.contains("aa"), "{json}");
-    assert_eq!(redact("dev_AA:BB:CC:DD:EE:FF/x"), "dev_redacted/x");
-    for clean in ["pci0000:00/0000:00:18.3", "platform/PNP0C14:03/DC2A8805-3A8C-41BA-A6F7-092E0089CD3B-9"] {
-        assert_eq!(redact(clean), clean);
+    // Names from the power supply class carry the peripheral's address or serial number.
+    tree.write(
+        "devices/virtual/misc/uhid/0005:046D:B342.0004/power_supply/x/hwmon/hwmon0/name",
+        "hid_dc_2c_26_aa_bb_cc_battery\n",
+    );
+    let uhid = "devices/virtual/misc/uhid/0005:046D:B342.0004/power_supply/x/hwmon/hwmon0";
+    tree.write(&format!("{uhid}/temp1_input"), "30000");
+    tree.link(uhid, "class/hwmon/hwmon0");
+    let labels = [
+        ("temp1_input", "50000"),
+        ("temp1_label", "alice-laptop CPU"),
+        ("temp2_input", "50000"),
+        ("temp2_label", "SN12345678"),
+        ("temp3_input", "50000"),
+        ("temp3_label", "Core 12"),
+    ];
+    for (n, serial) in [(1, "SER1ALA"), (2, "SER1ALB")] {
+        let device = format!("devices/platform/ec-{serial}/usb1/1-2/{serial}");
+        tree.hwmon(n, "corsairpsu", &device, &labels);
     }
+    tree.write("class/thermal/thermal_zone0/type", "alice-zone\n");
+    tree.write("class/thermal/thermal_zone0/temp", "30000\n");
+    let found = readings(&tree);
+    assert_eq!(found.len(), 8);
+    let json = serde_json::to_string(&found).unwrap().to_lowercase();
+    for secret in ["ser1al", "alice", "12345", "2c_26", "046d", "battery"] {
+        assert!(!json.contains(secret), "{secret} in {json}");
+    }
+    assert!(json.contains("core 12") && json.contains("corsairpsu"));
+    let ids: std::collections::BTreeSet<_> = found.iter().map(|r| &r.id).collect();
+    assert_eq!(ids.len(), found.len(), "ids stay unique");
+}
+
+#[test]
+fn a_public_id_is_never_passed_on_to_another_device() {
+    let tree = Tree::new();
+    let device = |s: &str| format!("devices/platform/serial-{s}");
+    tree.hwmon(1, "corsairpsu", &device("a"), &[("temp1_input", "50000")]);
+    tree.hwmon(2, "corsairpsu", &device("b"), &[("temp1_input", "50000")]);
+    let mut tracker = SensorTracker::new();
+    let mut ids = || -> Vec<String> {
+        let sampled = tracker.sample(&tree.sys(), SampleScope::All, NOW);
+        sampled.into_iter().map(|c| c.reading.id).collect()
+    };
+    let before = ids();
+    tree.remove_hwmon(1, &device("a"));
+    assert_eq!(ids(), before[1..]);
 }
 
 #[test]

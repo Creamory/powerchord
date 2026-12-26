@@ -79,6 +79,8 @@ impl Tree {
         for (attr, value) in attrs {
             self.write(&format!("{dir}/{attr}"), &format!("{value}\n"));
         }
+        // Real drivers show up here, which is what makes their name safe to publish.
+        fs::create_dir_all(self.path(&format!("module/{driver}"))).unwrap();
         self.link(device, &format!("{dir}/device"));
         self.link(&dir, &format!("class/hwmon/hwmon{n}"));
     }
@@ -126,6 +128,20 @@ impl Tree {
 impl Drop for Tree {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(Path::new(&self.0));
+    }
+}
+
+/// Runs `hook` with the number of the current `boottime` read, then adds the returned seconds.
+pub struct HookClock<F>(pub AtomicU64, pub AtomicU64, pub F);
+
+impl<F: Fn(u64) -> u64 + Send> Clock for HookClock<F> {
+    fn monotonic(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn boottime(&self) -> Duration {
+        let read = self.0.fetch_add(1, Ordering::Relaxed);
+        let step = (self.2)(read);
+        Duration::from_secs(self.1.fetch_add(step, Ordering::Relaxed) + step)
     }
 }
 

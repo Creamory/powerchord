@@ -498,7 +498,7 @@ impl LinuxStandardBackend {
         &self.power.battery
     }
 
-    fn refresh_charge_limit(&mut self) {
+    pub(super) fn refresh_charge_limit(&mut self) {
         self.power.charge_limit = self.vendor.as_ref().and_then(|v| v.charge_limit_info());
     }
 

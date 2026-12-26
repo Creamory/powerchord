@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::backend::CoreError;
@@ -34,6 +35,10 @@ pub trait VendorExtension: Send {
     /// Whether a writable fan interface with a known protocol was found.
     fn has_fan_control(&self) -> bool {
         false
+    }
+    /// Whether that interface still exists. The driver can be unloaded at any time.
+    fn fan_interface_present(&self) -> bool {
+        self.has_fan_control()
     }
     /// The setting currently reported by the driver, for diagnostics.
     fn read_fan_command(&self) -> Option<FanCommand> {
@@ -130,6 +135,11 @@ pub struct AcerNitroExtension {
     /// Last `(cpu_pct, gpu_pct)` written to `fan_speed` and confirmed by readback, to avoid
     /// redundant WMI/EC calls. `None` when the hardware state is unknown.
     last_fan_pair: Option<(u8, u8)>,
+    /// Inode of the attribute that was written. It changes when the driver is reloaded, which
+    /// resets what the driver reports but not necessarily the hardware.
+    fan_inode: Option<u64>,
+    /// Replaced by tests to simulate a driver that ignores a write.
+    write_fan: fn(&Path, &str) -> std::io::Result<()>,
 }
 
 impl AcerNitroExtension {
@@ -176,6 +186,8 @@ impl AcerNitroExtension {
             battery_limit,
             fan_path,
             last_fan_pair: None,
+            fan_inode: None,
+            write_fan: |path, value| fs::write(path, value),
         })
     }
 
@@ -229,14 +241,22 @@ impl AcerNitroExtension {
         let read_back = || -> std::io::Result<Option<(u8, u8)>> {
             fs::read_to_string(path).map(|text| parse_fan_pair(&text))
         };
-        if self.last_fan_pair == Some(pair) && matches!(read_back(), Ok(Some(p)) if p == pair) {
+        let confirmed = self.last_fan_pair.take();
+        let inode = fs::metadata(path)?.ino();
+        let reloaded = self.fan_inode.replace(inode) != Some(inode);
+        let current = read_back();
+        if confirmed == Some(pair) && !reloaded && matches!(current, Ok(Some(p)) if p == pair) {
+            self.last_fan_pair = confirmed;
             return Ok(());
         }
-        self.last_fan_pair = None;
-        if !path.exists() {
-            return Err(CoreError::Io(std::io::ErrorKind::NotFound.into()));
+        // Another driver may have taken over the path. An I/O error alone must not prevent a
+        // return to automatic control.
+        if matches!(current, Ok(None)) {
+            return Err(CoreError::InvalidParameter(
+                "fan_speed bilinmeyen bir biçimde, yazılmadı".to_string(),
+            ));
         }
-        Self::write_sysfs(path, &format!("{},{}", pair.0, pair.1), false)?;
+        (self.write_fan)(path, &format!("{},{}", pair.0, pair.1))?;
         let actual = read_back()?;
         if actual != Some(pair) {
             return Err(CoreError::InvalidParameter(format!(
@@ -318,6 +338,10 @@ impl VendorExtension for AcerNitroExtension {
 
     fn has_fan_control(&self) -> bool {
         self.fan_path.is_some()
+    }
+
+    fn fan_interface_present(&self) -> bool {
+        self.fan_path.as_ref().is_some_and(|path| path.exists())
     }
 
     fn read_fan_command(&self) -> Option<FanCommand> {
@@ -567,6 +591,23 @@ mod tests {
     }
 
     #[test]
+    fn a_write_the_driver_ignores_is_an_error() {
+        let (base, sysfs) = make_fake_acer_sysfs("fan-ignored");
+        let mut ext = AcerNitroExtension::probe(&sysfs).unwrap();
+        ext.write_fan = |_, _| Ok(());
+        let command = FanCommand {
+            cpu: Some(50),
+            gpu: None,
+        };
+        // Also on repetition: a mismatch must not be remembered as success.
+        for _ in 0..2 {
+            assert!(ext.apply_fan_command(command, false).is_err());
+        }
+        assert!(ext.apply_fan_command(FanCommand::FIRMWARE, false).is_ok(), "already 0,0");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn an_unknown_fan_protocol_is_never_written() {
         let (base, sysfs) = make_fake_acer_sysfs("fan-proto");
         let fan_path = sysfs.join("devices/platform/acer-wmi/nitro_sense/fan_speed");
@@ -574,6 +615,13 @@ mod tests {
         let mut ext = AcerNitroExtension::probe(&sysfs).unwrap();
         assert!(!ext.has_fan_control());
         ext.apply_fan_command(FanCommand::FIRMWARE, false).unwrap();
+        assert_eq!(fs::read_to_string(&fan_path).unwrap(), "auto");
+
+        // The same if another driver takes over the path later.
+        fs::write(&fan_path, "0,0").unwrap();
+        let mut ext = AcerNitroExtension::probe(&sysfs).unwrap();
+        fs::write(&fan_path, "auto").unwrap();
+        assert!(ext.apply_fan_command(FanCommand::FIRMWARE, false).is_err());
         assert_eq!(fs::read_to_string(&fan_path).unwrap(), "auto");
         let _ = fs::remove_dir_all(&base);
     }
