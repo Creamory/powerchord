@@ -5,7 +5,6 @@
 //! them wakes nothing.
 
 use super::*;
-use crate::gpu::pci_identity;
 use crate::gpu_power::{NativeLimits, PowerLimitError};
 
 pub(super) enum PortError {

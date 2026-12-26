@@ -12,12 +12,13 @@ use crate::control::{
 };
 use crate::cpu::{self, CpuPowerMonitor};
 use crate::gpu::{
-    enumerate_gpus, pci_dir, read_connectors, topology_fingerprint, GpuDevice, VENDOR_AMD,
+    enumerate_gpus, pci_dir, pci_identity, read_connectors, topology_fingerprint, GpuDevice, VENDOR_AMD,
     VENDOR_NVIDIA,
 };
 use crate::gpu_power::{
     GpuPowerController, GpuPowerRequest, HwmonPort, NvmlPort, PowerLimitPort,
 };
+use crate::gpu_usage::ensure_unused;
 use crate::platform::{
     self, finish_write, run_command, validate_brightness, CommandRunner, DeepPowerSave,
 };
@@ -293,18 +294,38 @@ impl LinuxStandardBackend {
                 let control = pci_dir(&self.sysfs_root, audio).join("power/control");
                 let _ = write_verified(&control, "auto", read_trimmed);
             }
-            // Opt-in only. Never detach a GPU that drives any screen, muxed panels included.
-            let drives_screen = self
-                .power
-                .selected
-                .as_ref()
-                .is_none_or(|g| g.boot_vga || g.connectors.iter().any(|c| c.connected));
-            if self.config.allow_pcie_remove
-                && !drives_screen
-                && self.scan_proc_nvidia_processes().is_empty()
-                && self.read_dgpu_runtime_status().as_deref() != Some("suspended")
-            {
-                let _ = sysfs_write(&dir.join("remove"), "1");
+            if self.config.allow_pcie_remove {
+                self.remove_unused_gpu(&dir);
+            }
+        }
+    }
+
+    /// Opt-in only. Refuses unless it is certain that nothing uses this GPU, and says why.
+    fn remove_unused_gpu(&mut self, dir: &Path) {
+        if self.read_dgpu_runtime_status().as_deref() == Some("suspended") {
+            return;
+        }
+        self.refresh_gpu_facts();
+        let result = match &self.power.selected {
+            None => Err("GPU bulunamadı".to_string()),
+            Some(gpu) if pci_identity(&self.sysfs_root, &gpu.bdf) != Some(gpu.identity()) => {
+                Err("bu adreste artık başka bir aygıt var".to_string())
+            }
+            // Muxed internal panels included.
+            Some(gpu) if gpu.boot_vga || gpu.connectors.iter().any(|c| c.connected) => {
+                Err("GPU bir ekranı sürüyor".to_string())
+            }
+            Some(gpu) => ensure_unused(&self.sysfs_root, &self.proc_root, gpu),
+        }
+        .and_then(|()| sysfs_write(&dir.join("remove"), "1").map_err(|err| err.to_string()));
+        if let Err(why) = result {
+            let states = &mut self.power.states;
+            for state in states.iter_mut().filter(|s| s.id == control_id::GPU_RUNTIME_PM) {
+                let note = format!("GPU PCI veri yolundan kaldırılmadı: {why}");
+                state.reason = Some(match state.reason.take() {
+                    Some(reason) => format!("{reason}; {note}"),
+                    None => note,
+                });
             }
         }
     }

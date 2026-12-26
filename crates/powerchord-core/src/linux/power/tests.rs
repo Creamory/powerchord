@@ -438,6 +438,8 @@ fn muxed_panel_is_not_an_external_output_and_blocks_pci_removal() {
     let (t, pci) = nvidia_tree("e2e-mux", "active");
     write_file(&t.sys.join("class/drm/card1-eDP-2/status"), "connected");
     write_file(&pci.join("remove"), "");
+    fs::create_dir_all(pci.join("drm/card1")).unwrap();
+    fs::create_dir_all(t.proc.join("50/fd")).unwrap();
     let path = save_config(&t, |c| c.allow_pcie_remove = true);
     let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
     let mut b = backend(&t, &driver, Some(path), false);
@@ -784,4 +786,37 @@ fn capability_probe_does_not_disturb_an_idle_gpu_meant_to_sleep() {
     b.set_chord(ChordId::Max).unwrap();
     assert_eq!(driver.writes(), [(GPU.to_string(), 80_000)]);
     assert!(b.snapshot().capabilities.has_dgpu_tgp_control);
+}
+
+#[test]
+fn pci_removal_is_refused_while_a_drm_node_is_open_or_usage_is_unknown() {
+    for (label, setup) in [
+        ("drm", Some("/dev/dri/renderD129")),
+        ("unknown", None),
+    ] {
+        let t = TempTree::new("e2e-remove");
+        let dgpu = add_card(&t.sys, "card1", "0000:03:00.0", VENDOR_AMD, &[]);
+        write_file(&dgpu.join("removable"), "removable");
+        write_file(&dgpu.join("power/runtime_status"), "active");
+        write_file(&dgpu.join("power/control"), "auto");
+        write_file(&dgpu.join("remove"), "");
+        for node in ["card1", "renderD129"] {
+            fs::create_dir_all(dgpu.join("drm").join(node)).unwrap();
+        }
+        write_file(&t.proc.join("50/comm"), "app");
+        if let Some(node) = setup {
+            fs::create_dir_all(t.proc.join("50/fd")).unwrap();
+            std::os::unix::fs::symlink(node, t.proc.join("50/fd/3")).unwrap();
+        } else {
+            // A process whose descriptors cannot be listed.
+            write_file(&t.proc.join("50/fd"), "");
+        }
+        let path = save_config(&t, |c| c.allow_pcie_remove = true);
+        let mut b = backend(&t, &FakeDriver::default(), Some(path), false);
+        b.set_chord(ChordId::Low).unwrap();
+        assert!(fault::writes("remove").is_empty(), "{label}");
+        let state = control(&b, control_id::GPU_RUNTIME_PM);
+        assert_eq!(state.status, ControlStatus::Applied, "{label}");
+        assert!(state.reason.unwrap().contains("PID 50"), "{label}");
+    }
 }
