@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use powerchord_core::{ChordId, HardwareBackend};
+use powerchord_core::ChordId;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 use zbus::connection::Builder as ConnectionBuilder;
@@ -9,7 +9,8 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedValue, Value};
 use zbus::interface;
 
-type SharedBackend = Arc<Mutex<Box<dyn HardwareBackend>>>;
+use crate::server::SharedBackend;
+
 
 fn chord_to_ppd_name(chord: ChordId) -> &'static str {
     match chord {

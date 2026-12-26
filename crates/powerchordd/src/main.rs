@@ -1,20 +1,25 @@
+mod auth;
 mod dbus_bridge;
+mod server;
+mod socket;
+#[cfg(test)]
+mod test_bus;
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use powerchord_core::{
-    HardwareBackend, LinuxStandardBackend, MockNitro16Backend, PowerChordConfig,
+    CoreError, HardwareBackend, LinuxStandardBackend, MockNitro16Backend, PowerChordConfig,
 };
 use powerchord_ipc::{default_daemon_socket_path, IpcRequest, IpcResponse};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Mutex;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
+
+use crate::auth::{Authorizer, SystemSessions};
+use crate::server::{Daemon, Limits};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum BackendArg {
@@ -55,8 +60,6 @@ struct Args {
     config: Option<PathBuf>,
 }
 
-type SharedBackend = Arc<Mutex<Box<dyn HardwareBackend>>>;
-
 fn current_uid() -> u32 {
     fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000)
 }
@@ -89,6 +92,10 @@ fn apply_request(backend: &mut dyn HardwareBackend, request: IpcRequest) -> IpcR
         IpcRequest::SetSimWorkload { workload } => backend.set_sim_workload(workload),
     };
 
+    respond(backend, result)
+}
+
+fn respond(backend: &dyn HardwareBackend, result: Result<(), CoreError>) -> IpcResponse {
     match result {
         Ok(()) => IpcResponse::Ok {
             snapshot: Box::new(backend.snapshot()),
@@ -96,73 +103,6 @@ fn apply_request(backend: &mut dyn HardwareBackend, request: IpcRequest) -> IpcR
         Err(err) => IpcResponse::Error {
             message: err.to_string(),
         },
-    }
-}
-
-fn is_authorized_peer(peer_uid: Option<u32>, daemon_uid: u32) -> bool {
-    match peer_uid {
-        Some(uid) => uid == 0 || uid == daemon_uid || (uid >= 1000 && uid != 65534),
-        None => false,
-    }
-}
-
-async fn handle_client(stream: UnixStream, backend: SharedBackend, daemon_uid: u32) {
-    let peer_uid = stream.peer_cred().ok().map(|c| c.uid());
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        match reader.read_line(&mut line).await {
-            Ok(0) => break,
-            Ok(_) => {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let response = match serde_json::from_str::<IpcRequest>(trimmed) {
-                    Ok(req) => {
-                        if !matches!(req, IpcRequest::GetSnapshot)
-                            && !is_authorized_peer(peer_uid, daemon_uid)
-                        {
-                            IpcResponse::Error {
-                                message: format!(
-                                    "yetkisiz IPC istemcisi (uid={peer_uid:?}): durum değiştirme reddedildi"
-                                ),
-                            }
-                        } else {
-                            let mut guard = backend.lock().await;
-                            apply_request(guard.as_mut(), req)
-                        }
-                    }
-                    Err(err) => IpcResponse::Error {
-                        message: format!("invalid JSON request: {err}"),
-                    },
-                };
-                match serde_json::to_string(&response) {
-                    Ok(mut json) => {
-                        json.push('\n');
-                        if let Err(err) = write_half.write_all(json.as_bytes()).await {
-                            warn!("failed to write response: {err}");
-                            break;
-                        }
-                        if let Err(err) = write_half.flush().await {
-                            warn!("failed to flush response: {err}");
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        error!("failed to serialize response: {err}");
-                        break;
-                    }
-                }
-            }
-            Err(err) => {
-                warn!("client read error: {err}");
-                break;
-            }
-        }
     }
 }
 
@@ -202,16 +142,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .config
         .unwrap_or_else(PowerChordConfig::default_config_path);
 
-    if let Some(parent) = socket_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    if socket_path.exists() {
-        fs::remove_file(&socket_path)?;
-    }
-
     let uid = current_uid();
+    // Before the backend, which applies the saved profile to the hardware on creation.
+    // Every desktop user may connect to the root daemon; `auth` decides what they may do.
+    let socket_mode = if uid == 0 { 0o666 } else { 0o600 };
+    let (listener, _socket_guard) = socket::bind(&socket_path, socket_mode)?;
+    let listener = tokio::net::UnixListener::from_std(listener)?;
     let selected_backend = if args.mock {
         BackendArg::Mock
     } else {
@@ -257,12 +193,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let backend: SharedBackend = Arc::new(Mutex::new(backend_box));
-    let listener = UnixListener::bind(&socket_path)?;
-    if uid == 0 {
-        // Allow desktop user clients to reach the root daemon socket.
-        let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666));
-    }
+    let sessions = Box::new(SystemSessions::new());
+    let daemon = Daemon::new(backend_box, Authorizer::new(uid, sessions), Limits::default());
 
     info!(
         backend = mode_label,
@@ -274,7 +206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Keep the D-Bus connection alive for the lifetime of the daemon if enabled.
     let _dbus_conn = if !args.no_dbus && (uid == 0 || args.dbus_session) {
-        dbus_bridge::start_dbus_bridge(Arc::clone(&backend), args.dbus_session).await
+        dbus_bridge::start_dbus_bridge(Arc::clone(&daemon.backend), args.dbus_session).await
     } else {
         if !args.no_dbus {
             info!("root olmadığı için System D-Bus köprüsü atlandı (--dbus-session ile test edilebilir)");
@@ -282,41 +214,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    let ticker_backend = Arc::clone(&backend);
+    let ticker_daemon = Arc::clone(&daemon);
     let ticker = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
             interval.tick().await;
-            let mut guard = ticker_backend.lock().await;
-            guard.tick();
+            ticker_daemon.tick().await;
         }
     });
 
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
-
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => {
-                info!("shutdown signal received, stopping powerchordd");
-                break;
-            }
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, _)) => {
-                        let client_backend = Arc::clone(&backend);
-                        tokio::spawn(handle_client(stream, client_backend, uid));
-                    }
-                    Err(err) => {
-                        error!("accept error: {err}");
-                    }
-                }
-            }
-        }
+    tokio::select! {
+        () = shutdown_signal() => info!("shutdown signal received, stopping powerchordd"),
+        () = daemon.serve(listener) => {}
     }
 
     ticker.abort();
-    let _ = fs::remove_file(&socket_path);
     info!("powerchordd exited cleanly");
     Ok(())
 }
