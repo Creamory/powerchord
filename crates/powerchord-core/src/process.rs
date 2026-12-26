@@ -42,6 +42,8 @@ pub(crate) enum TerminateError {
     /// The listed process has exited, or its PID now belongs to another one.
     Gone,
     NotOwner,
+    /// The kernel or a sandbox offers no process descriptors.
+    NoPidfd(io::Error),
     Io(io::Error),
 }
 
@@ -66,9 +68,32 @@ pub(crate) fn not_owned(pid: u32) -> CoreError {
     ))
 }
 
+fn open_pidfd(pid: libc::pid_t) -> io::Result<OwnedFd> {
+    // SAFETY: plain syscall without pointers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel just returned this descriptor and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
 /// Sends SIGTERM only if `pid` still is the expected process and, with an `owner`, runs entirely as
 /// that user.
+///
+/// Without a process descriptor nothing is sent: a signal to a bare PID could reach a process that
+/// got the number after the last check.
 pub(crate) fn terminate_verified(
+    proc_root: &Path,
+    pid: u32,
+    expected: &ProcessIdentity,
+    owner: Option<u32>,
+) -> Result<(), TerminateError> {
+    terminate_with(open_pidfd, proc_root, pid, expected, owner)
+}
+
+fn terminate_with(
+    open_pidfd: impl Fn(libc::pid_t) -> io::Result<OwnedFd>,
     proc_root: &Path,
     pid: u32,
     expected: &ProcessIdentity,
@@ -88,32 +113,22 @@ pub(crate) fn terminate_verified(
     let raw = libc::pid_t::try_from(pid).ok().filter(|p| *p > 1).ok_or(TerminateError::Gone)?;
     check()?;
 
-    // SAFETY: plain syscall without pointers.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw, 0) };
-    let rc = if fd >= 0 {
-        // SAFETY: the kernel just returned this descriptor and nothing else owns it.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-        // The descriptor pins one process. If the identity still matches now, it is that one.
-        check()?;
-        // SAFETY: valid descriptor, null siginfo as documented for pidfd_send_signal(2).
-        unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                fd.as_raw_fd(),
-                libc::SIGTERM,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        }
-    } else {
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::ESRCH) => return Err(TerminateError::Gone),
-            // Kernel or sandbox without pidfd: the check above is the best available.
-            // SAFETY: plain syscall without pointers.
-            Some(libc::ENOSYS | libc::EPERM) => unsafe { libc::kill(raw, libc::SIGTERM).into() },
-            _ => return Err(TerminateError::Io(err)),
-        }
+    let fd = open_pidfd(raw).map_err(|err| match err.raw_os_error() {
+        Some(libc::ESRCH) => TerminateError::Gone,
+        Some(libc::ENOSYS | libc::EPERM) => TerminateError::NoPidfd(err),
+        _ => TerminateError::Io(err),
+    })?;
+    // The descriptor pins one process. If the identity still matches now, it is that one.
+    check()?;
+    // SAFETY: valid descriptor, null siginfo as documented for pidfd_send_signal(2).
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGTERM,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
     };
     if rc == 0 {
         return Ok(());
@@ -169,6 +184,16 @@ mod tests {
         let result = terminate_verified(proc_root, child.id(), &expected, Some(uid + 1));
         assert!(matches!(result, Err(TerminateError::NotOwner)));
         assert!(child.try_wait().unwrap().is_none(), "must still be running");
+
+        // An old kernel (ENOSYS) or a sandbox (EPERM): refuse instead of signalling the number.
+        for errno in [libc::ENOSYS, libc::EPERM] {
+            let unavailable = |_| Err(io::Error::from_raw_os_error(errno));
+            for owner in [None, Some(uid)] {
+                let result = terminate_with(unavailable, proc_root, child.id(), &expected, owner);
+                assert!(matches!(result, Err(TerminateError::NoPidfd(_))), "{result:?}");
+                assert!(child.try_wait().unwrap().is_none(), "must still be running");
+            }
+        }
 
         terminate_verified(proc_root, child.id(), &expected, Some(uid)).unwrap();
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));

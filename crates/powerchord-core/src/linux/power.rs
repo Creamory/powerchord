@@ -608,6 +608,10 @@ impl LinuxStandardBackend {
         terminate_verified(&self.proc_root, pid, expected, owner).map_err(|err| match err {
             TerminateError::Gone => CoreError::ProcessNotFound(pid),
             TerminateError::NotOwner => not_owned(pid),
+            TerminateError::NoPidfd(err) => CoreError::InvalidParameter(format!(
+                "PID {pid} güvenle sonlandırılamıyor: çekirdek veya sistem kısıtlamaları pidfd \
+                 kullanımına izin vermiyor ({err}); süreci kendiniz kapatın"
+            )),
             TerminateError::Io(err) => CoreError::Io(err),
         })
     }
