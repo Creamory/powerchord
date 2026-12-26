@@ -30,11 +30,19 @@ require_root
 
 if ((init)); then
   require_systemd
+  query_unit powerchordd.service
   import_legacy_markers
   # Stopping lets the daemon hand the fans back to the firmware.
-  if ! unit_missing powerchordd.service; then
+  # load is set by query_unit.
+  # shellcheck disable=SC2154
+  if [[ $load != not-found ]]; then
     systemctl disable --now powerchordd.service
   fi
+elif has_managed_state || [[ -e $root/usr/lib/systemd/system/powerchordd.service ]]; then
+  # Only systemd can give the masked services back. Without the records they stay masked.
+  warn "This installation manages systemd services. Nothing was removed."
+  warn "Run $0 without --no-init on the running system."
+  exit 1
 fi
 
 remove_file() {

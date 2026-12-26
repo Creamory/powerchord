@@ -113,6 +113,8 @@ NOTE
   exit 0
 fi
 
+# Both abort here, before any change, when systemd does not report a clear state.
+plan_services "${POWERCHORD_CONFLICTS[@]}"
 begin_transaction
 on_exit() {
   local code=$?
@@ -128,15 +130,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-record_services "${POWERCHORD_CONFLICTS[@]}"
+record_services
 powerchord_files replace_file
 reload_managers
 replace_services "${POWERCHORD_CONFLICTS[@]}"
 systemctl enable powerchordd.service
 # A restart loads the new binary and claims both D-Bus names.
 systemctl restart powerchordd.service
-sleep "${POWERCHORD_SETTLE_SECONDS:-2}"
-if [[ $(unit_active powerchordd.service) != active ]]; then
+if ! daemon_stays_running; then
   echo "powerchordd did not stay running. See: journalctl -u powerchordd" >&2
   exit 1
 fi

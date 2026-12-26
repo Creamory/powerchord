@@ -3,7 +3,8 @@
 #
 # $state/services holds one "unit enabled-state active-state" line per service, captured before
 # PowerChord first touched it. Later installs never overwrite an existing line, so the original
-# state survives upgrades, reinstalls and interrupted runs.
+# state survives upgrades, reinstalls and interrupted runs. The state "unknown" only comes from
+# the marker files of the first release. If systemd cannot tell us a state, nothing is changed.
 #
 # $state/previous exists only while an install is in progress. It is a complete snapshot made
 # before the first change, so a rollback also works after a crash.
@@ -60,17 +61,37 @@ write_atomic() {
   mv -f -- "$target.tmp" "$target"
 }
 
-# is-enabled and is-active print the state and fail for everything but "enabled" and "active".
-unit_enabled() {
-  systemctl is-enabled "$1" 2>/dev/null || true
+# Sets load, enabled and active, which callers declare local, or fails without a clear answer.
+# Uses one "show" call because is-enabled and is-active also fail for perfectly normal states.
+query_unit() {
+  local output='' key value
+  load='' enabled='' active=''
+  output=$(systemctl show -p LoadState -p UnitFileState -p ActiveState "$1") || output=''
+  while IFS='=' read -r key value; do
+    case $key in
+      LoadState) load=$value ;;
+      UnitFileState) enabled=$value ;;
+      ActiveState) active=$value ;;
+    esac
+  done <<<"$output"
+  if [[ $load == not-found && -n $active ]]; then
+    enabled=none
+  fi
+  if [[ -z $load || -z $enabled || -z $active ]]; then
+    warn "Cannot determine the state of $1."
+    return 1
+  fi
 }
 
-unit_active() {
-  systemctl is-active "$1" 2>/dev/null || true
+# Type=simple services count as started before they have had a chance to fail.
+daemon_stays_running() {
+  local load enabled active
+  sleep "${POWERCHORD_SETTLE_SECONDS:-2}"
+  query_unit powerchordd.service && [[ $active == active ]]
 }
 
-unit_missing() {
-  [[ $(systemctl show -p LoadState --value "$1") == not-found ]]
+has_managed_state() {
+  [[ -e $state/services || -d $state/previous ]] || compgen -G "$state/*.masked" >/dev/null
 }
 
 is_recorded() {
@@ -102,19 +123,22 @@ import_legacy_markers() {
   done
 }
 
-# Records the given units unless an earlier run already did.
-record_services() {
-  local unit enabled active lines=()
+# Collects what record_services will write. Changes nothing, so it can still abort safely.
+plan_services() {
+  local unit load enabled active
+  planned_services=()
   for unit; do
-    # Services that are not installed need no mask. A later reinstall picks up new ones.
-    if is_recorded "$unit" || unit_missing "$unit"; then
+    if is_recorded "$unit" || [[ -e $state/$unit.masked ]]; then
       continue
     fi
-    enabled=$(unit_enabled "$unit")
-    active=$(unit_active "$unit")
-    lines+=("$unit ${enabled:-unknown} ${active:-unknown}")
+    query_unit "$unit" || return 1
+    # Services that are not installed need no mask. A later reinstall picks up new ones.
+    [[ $load == not-found ]] || planned_services+=("$unit $enabled $active")
   done
-  append_services "${lines[@]}"
+}
+
+record_services() {
+  append_services "${planned_services[@]}"
 }
 
 # Units that were already masked belong to the administrator and stay that way.
@@ -139,18 +163,19 @@ replace_services() {
 }
 
 restore_service() {
-  local unit=$1 enabled=$2 active=$3
-  was_masked "$enabled" && return 0
+  local unit=$1 old_enabled=$2 old_active=$3 load enabled active
+  was_masked "$old_enabled" && return 0
   systemctl unmask "$unit" || return 1
+  query_unit "$unit" || return 1
   # The service may have been uninstalled in the meantime. Only our mask was left.
-  unit_missing "$unit" && return 0
-  if [[ $enabled == enabled && $(unit_enabled "$unit") != enabled ]]; then
+  [[ $load == not-found ]] && return 0
+  if [[ $old_enabled == enabled && $enabled != enabled ]]; then
     systemctl enable "$unit" || return 1
   fi
-  if [[ $active == unknown && $(unit_enabled "$unit") == enabled ]]; then
-    active=active
+  if [[ $old_active == unknown && $enabled == enabled ]]; then
+    old_active=active
   fi
-  case $active in
+  case $old_active in
     active | activating | reloading) systemctl start "$unit" || return 1 ;;
   esac
 }
@@ -173,6 +198,8 @@ restore_services_except() {
 
 # Snapshot of installed files and recorded services, made visible in one step.
 begin_transaction() {
+  local load enabled active
+  query_unit powerchordd.service || return 1
   install -d -m755 "$state"
   import_legacy_markers
   if [[ -d $state/previous ]]; then
@@ -190,8 +217,7 @@ begin_transaction() {
   if [[ -f $state/services ]]; then
     cp -a -- "$state/services" "$state/previous.tmp/services"
   fi
-  echo "$(unit_enabled powerchordd.service) $(unit_active powerchordd.service)" \
-    >"$state/previous.tmp/daemon"
+  echo "$enabled $active" >"$state/previous.tmp/daemon"
   sync
   mv -- "$state/previous.tmp" "$state/previous"
 }
@@ -203,11 +229,15 @@ commit_transaction() {
 }
 
 rollback_transaction() {
-  local enabled='' active='' failed=0
-  read -r enabled active <"$state/previous/daemon" || true
-  systemctl stop powerchordd.service 2>/dev/null || true
-  if [[ $enabled != enabled ]]; then
-    systemctl disable powerchordd.service 2>/dev/null || true
+  local old_enabled='' old_active='' load enabled active failed=0
+  read -r old_enabled old_active <"$state/previous/daemon" || failed=1
+  if ! query_unit powerchordd.service; then
+    failed=1
+  elif [[ $load != not-found ]]; then
+    systemctl stop powerchordd.service || failed=1
+    if [[ $old_enabled != enabled ]]; then
+      systemctl disable powerchordd.service || failed=1
+    fi
   fi
   restore_previous() {
     local saved=$state/previous/files$3
@@ -220,6 +250,12 @@ rollback_transaction() {
   powerchord_files restore_previous
   reload_managers >/dev/null || failed=1
   restore_services_except "$state/previous/services" || failed=1
+  if [[ $old_active == active ]]; then
+    if ! systemctl start powerchordd.service || ! daemon_stays_running; then
+      warn "The previous powerchordd is not running."
+      failed=1
+    fi
+  fi
   if ((failed)); then
     warn "Rollback is incomplete. State is kept in $state. Run install.sh or uninstall.sh again."
     return 1
@@ -228,9 +264,6 @@ rollback_transaction() {
     write_atomic "$state/services" <"$state/previous/services"
   else
     rm -f -- "${state:?}/services"
-  fi
-  if [[ $active == active ]]; then
-    systemctl start powerchordd.service || warn "powerchordd could not be started again"
   fi
   commit_transaction
   rmdir --ignore-fail-on-non-empty "$state" 2>/dev/null || true

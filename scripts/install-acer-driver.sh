@@ -74,7 +74,9 @@ load_original_modules() {
 restore_damx() {
   has_systemd && is_recorded "$damx" || return 0
   # While PowerChord is installed it replaces DAMX as well, and uninstall.sh restores it.
-  unit_missing powerchordd.service || return 0
+  local load enabled active
+  query_unit powerchordd.service || return 1
+  [[ $load == not-found ]] || return 0
   restore_service "$damx" "$(recorded_enabled "$damx")" \
     "$(awk -v unit="$damx" '$1 == unit { print $3; exit }' "$state/services")" || return 1
   grep -vF -- "$damx " "$state/services" >"$state/services.tmp" || true
@@ -162,7 +164,8 @@ trap 'exit 129' HUP
 
 # DAMX drives linuwu_sense, which this driver replaces.
 if has_systemd; then
-  record_services "$damx"
+  plan_services "$damx"
+  record_services
   replace_services "$damx"
 fi
 

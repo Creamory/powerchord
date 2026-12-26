@@ -36,9 +36,15 @@ installed() {
 case $command in
   daemon-reload) ;;
   show)
-    if [[ -e $dir/masked ]]; then echo masked
-    elif installed; then echo loaded
-    else echo not-found; fi
+    active=inactive enabled=disabled
+    [[ -e $dir/active ]] && active=active
+    [[ -e $dir/enabled ]] && enabled=enabled
+    if [[ -e $dir/masked ]]; then load=masked enabled=masked
+    elif installed; then load=loaded
+    else load=not-found enabled=; fi
+    # Like the real command, print bare values with --value and pairs otherwise.
+    if [[ " $* " == *" --value "* ]]; then echo "$load"
+    else printf '%s\n' "LoadState=$load" "UnitFileState=$enabled" "ActiveState=$active"; fi
     ;;
   is-enabled)
     if [[ -e $dir/masked ]]; then echo masked; exit 1; fi
@@ -236,6 +242,100 @@ run_install || fail "install"
 rm -f "$FAKE/$PPD/installed" "$FAKE/$PPD/enabled"
 run_uninstall || fail "uninstall"
 expect "$PPD" ""
+
+begin unknown-service-state-aborts-before-any-change
+unit "$TLP" installed enabled masked
+for query in "show*$TLP" "show*$PPD" "show*powerchordd.service" "show*" "is-*"; do
+  : >"$FAKE/log"
+  # Failing is-enabled or is-active calls alone must not matter.
+  if FAIL_ON=$query run_install; then
+    [[ $query == "is-*" ]] || fail "installed despite failing: $query"
+    run_uninstall || fail "uninstall"
+  elif grep -qE "systemctl (stop|start|restart|mask|unmask|enable|disable)" "$FAKE/log"; then
+    fail "changed services although this failed: $query"
+  fi
+  expect "$TLP" "installed enabled masked"
+  expect "$PPD" "installed enabled active"
+  expect_clean
+done
+
+begin uninstall-without-init-keeps-managed-state
+run_install || fail "install"
+run_uninstall --no-init && fail "dropped the state of masked services"
+[[ $(installed_version) == 1 ]] || fail "files were removed"
+run_uninstall || fail "uninstall"
+expect "$PPD" "installed enabled active"
+KILL_ON="stop $PPD" run_install 2>/dev/null && fail "survived"
+run_uninstall --no-init && fail "dropped an interrupted transaction"
+run_uninstall || fail "uninstall"
+expect_clean
+
+begin rollback-verifies-the-old-daemon
+run_install || fail "install"
+version 2
+unit "$TLP" installed active
+snapshot=$POWERCHORD_TEST_ROOT/var/lib/powerchord/previous
+# Both the new and the restored daemon fail: first to start, then right after starting.
+FAIL_ON="*start powerchordd.service" run_install && fail "upgrade succeeded"
+[[ -d $snapshot ]] || fail "transaction dropped although the old daemon did not start"
+[[ $(installed_version) == 1 ]] || fail "old version not restored"
+expect "$TLP" "installed active"
+CRASHING=powerchordd.service run_install && fail "upgrade succeeded"
+[[ -d $snapshot ]] || fail "transaction dropped although the old daemon crashed"
+run_install || fail "retry"
+[[ ! -d $snapshot && $(installed_version) == 2 ]] || fail "retry did not complete"
+run_uninstall || fail "uninstall"
+expect "$PPD" "installed enabled active"
+expect "$TLP" "installed active"
+expect_clean
+
+# State left by the first release: it masked units even when they were not installed, marked
+# only those it had masked itself, and knew nothing about TLP.
+original_release() {
+  unit "$PPD" installed enabled masked
+  rm -f "$FAKE/$PPD/active"
+  unit damx-daemon.service masked
+  unit "$TLP" installed enabled active
+  local path
+  for path in usr/bin usr/lib/systemd/system var/lib/powerchord etc/powerchord; do
+    mkdir -p "$POWERCHORD_TEST_ROOT/$path"
+  done
+  echo original >"$POWERCHORD_TEST_ROOT/usr/bin/powerchordd"
+  echo original >"$POWERCHORD_TEST_ROOT/usr/lib/systemd/system/powerchordd.service"
+  echo settings >"$POWERCHORD_TEST_ROOT/etc/powerchord/config.toml"
+  touch "$POWERCHORD_TEST_ROOT/var/lib/powerchord/"{"$PPD",damx-daemon.service}.masked
+  unit powerchordd.service enabled active
+}
+expect_config() {
+  [[ $(cat "$POWERCHORD_TEST_ROOT/etc/powerchord/config.toml") == settings ]] || fail "config changed"
+}
+
+begin upgrade-from-the-first-release
+original_release
+FAIL_ON="enable powerchordd.service" run_install && fail "succeeded"
+[[ $(installed_version) == original ]] || fail "original not restored"
+expect powerchordd.service "enabled active"
+expect "$PPD" "installed enabled masked"
+expect damx-daemon.service "masked"
+expect "$TLP" "installed enabled active"
+expect_config
+run_install || fail "upgrade"
+expect powerchordd.service "enabled active"
+expect_config
+run_uninstall || fail "uninstall"
+expect "$PPD" "installed enabled active"
+expect damx-daemon.service ""
+expect "$TLP" "installed enabled active"
+expect_config
+rm -r "$POWERCHORD_TEST_ROOT/etc/powerchord"
+expect_clean
+
+begin first-release-kept-an-administrators-mask
+original_release
+rm "$POWERCHORD_TEST_ROOT/var/lib/powerchord/$PPD.masked"
+run_install || fail "upgrade"
+run_uninstall || fail "uninstall"
+expect "$PPD" "installed enabled masked"
 
 begin staging
 stage="$tmp/staging/pkg"

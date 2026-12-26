@@ -27,10 +27,14 @@ fi
 case $command in
   "modprobe -r "*) rmdir "$modules/$2" ;;
   "modprobe "*) mkdir -p "$modules/$1" ;;
-  "systemctl show"*damx*) if [[ -n ${DAMX:-} ]]; then echo loaded; else echo not-found; fi ;;
-  "systemctl show"*) echo not-found ;;
-  "systemctl is-enabled"*) echo enabled ;;
-  "systemctl is-active"*) echo active ;;
+  "systemctl show"*damx*)
+    if [[ -n ${DAMX:-} ]]; then
+      printf '%s\n' LoadState=loaded UnitFileState=enabled ActiveState=active
+    else
+      printf '%s\n' LoadState=not-found UnitFileState= ActiveState=inactive
+    fi
+    ;;
+  "systemctl show"*) printf '%s\n' LoadState=not-found UnitFileState= ActiveState=inactive ;;
 esac
 exit 0
 FAKE
