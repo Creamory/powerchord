@@ -180,6 +180,12 @@ fn backend(
     )
 }
 
+/// A fan driver that a curve can be written to.
+fn add_fan_interface(t: &TempTree, b: &mut LinuxStandardBackend) {
+    write_file(&t.sys.join("devices/platform/acer-wmi/nitro_sense/fan_speed"), "0,0");
+    b.vendor = probe_vendor(&t.sys);
+}
+
 fn control(b: &LinuxStandardBackend, id: &str) -> ControlState {
     b.snapshot().controls.control(id).cloned().unwrap_or_else(|| panic!("no {id} state"))
 }
@@ -794,7 +800,7 @@ fn idle_gpu_is_polled_less_often_unless_something_needs_it() {
 
     // No client, but a custom fan curve depends on the temperature.
     fs::remove_dir_all(t.proc.join("4000001")).unwrap();
-    b.capabilities.has_custom_fan_curve = true;
+    add_fan_interface(&t, &mut b);
     b.config.active_profile_mut().fan_mode = FanMode::Custom;
     b.tick();
     let start = polls(&driver);
@@ -843,7 +849,7 @@ fn a_cached_gpu_temperature_is_stale_until_a_custom_curve_needs_it() {
     assert_eq!(status(&b), SampleStatus::Stale);
     assert_eq!(b.telemetry.gpu_temp_c, 41.0);
 
-    b.capabilities.has_custom_fan_curve = true;
+    add_fan_interface(&t, &mut b);
     b.config.active_profile_mut().fan_mode = FanMode::Custom;
     b.tick();
     assert_eq!(status(&b), SampleStatus::Valid);
@@ -964,7 +970,7 @@ fn an_idle_gpu_is_left_alone_when_nothing_can_be_written_anyway() {
         let _ = b.set_dgpu_tgp_limit(50);
         if read_only {
             // The daemon does not drive the fans, so its curve needs no temperature.
-            b.capabilities.has_custom_fan_curve = true;
+            add_fan_interface(&t, &mut b);
             b.config.active_profile_mut().fan_mode = FanMode::Custom;
         }
         b.tick();

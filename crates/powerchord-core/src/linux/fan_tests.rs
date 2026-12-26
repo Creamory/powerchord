@@ -189,7 +189,72 @@ fn an_interface_that_refuses_writes_is_not_a_capability_but_still_retried() {
     }
     fans.state().refuses_writes = false;
     b.tick();
+    assert!(!b.capabilities().has_custom_fan_curve, "only the firmware mode is known to work");
+    b.set_fan_mode(FanMode::Max).unwrap();
     assert!(b.capabilities().has_custom_fan_curve && b.capabilities().has_independent_fans);
+}
+
+#[test]
+fn fan_control_is_not_offered_after_a_refused_speed_until_one_is_accepted() {
+    let t = cpu_tree("refused-capability");
+    write_file(&t.sys.join("class/power_supply/AC/type"), "Mains");
+    let online = t.sys.join("class/power_supply/AC/online");
+    write_file(&online, "1");
+    let (mut b, fans) = with_fans(&t);
+    b.config.automation.auto_low_on_battery = false;
+    let offered = |b: &LinuxStandardBackend| {
+        let caps = b.capabilities();
+        assert_eq!(caps.has_custom_fan_curve, caps.has_independent_fans);
+        caps.has_custom_fan_curve
+    };
+    b.tick();
+    assert!(offered(&b));
+    fans.state().refuses_manual_speeds = true;
+    b.set_fan_mode(FanMode::Custom).unwrap_err();
+    for _ in 0..20 {
+        assert!(!offered(&b));
+        b.tick();
+        assert_eq!(fans.state().current, Some(FanCommand::FIRMWARE));
+    }
+    // The speed is tried again every few ticks. Once taken, the interface works.
+    fans.state().refuses_manual_speeds = false;
+    for _ in 0..crate::cooling::RECOVERY_TICKS {
+        b.tick();
+    }
+    assert_ne!(fans.state().current, Some(FanCommand::FIRMWARE));
+    assert!(offered(&b));
+
+    // Nothing is tried in firmware mode, so the refusal stands until the power source changes.
+    fans.state().refuses_manual_speeds = true;
+    b.set_fan_mode(FanMode::Max).unwrap_err();
+    b.set_fan_mode(FanMode::Auto).unwrap();
+    b.tick();
+    assert!(!offered(&b));
+    write_file(&online, "0");
+    b.tick();
+    assert!(offered(&b));
+}
+
+#[test]
+fn a_refused_speed_is_retried_with_the_gpu_temperature_it_needs() {
+    let t = cpu_tree("refused-gpu-curve");
+    let pci = add_card(&t.sys, "card1", GPU, VENDOR_NVIDIA, &[]);
+    write_file(&pci.join("power/runtime_status"), "active");
+    let (mut b, fans) = with_fans(&t);
+    b.enable_nvml = true;
+    let sensor = Arc::new(Mutex::new(70.0));
+    b.nvml_loader =
+        Box::new(move || Some(Box::new(Thermometer(sensor.clone())) as Box<dyn NvmlApi>));
+    b.close_nvml();
+    b.config.active_profile_mut().dgpu_policy = DgpuPolicy::OnDemand;
+    fans.state().refuses_manual_speeds = true;
+    b.set_fan_mode(FanMode::Custom).unwrap_err();
+    fans.state().refuses_manual_speeds = false;
+    for _ in 0..crate::cooling::RECOVERY_TICKS {
+        b.tick();
+    }
+    let speeds = fans.state().current.unwrap();
+    assert!(speeds.cpu.is_some() && speeds.gpu.is_some(), "{speeds:?}");
 }
 
 #[test]

@@ -585,7 +585,7 @@ impl LinuxStandardBackend {
             return Ok(());
         }
         if self.sample_age() > MAX_COMMAND_AGE {
-            self.cooling.power_event();
+            self.cooling.distrust_record();
             self.refresh_telemetry();
         }
         let too_old = self.sample_age() > MAX_COMMAND_AGE;
@@ -617,10 +617,15 @@ impl LinuxStandardBackend {
     /// can be unloaded and loaded again at any time. Attempts to restore the firmware mode do not
     /// depend on this.
     fn refresh_fan_capabilities(&mut self) {
-        let works = self.cooling.is_working()
-            && self.vendor.as_ref().is_some_and(|ext| ext.read_fan_command().is_some());
+        let works = self.fan_interface_answers() && !self.cooling.refuses_speeds();
         self.capabilities.has_custom_fan_curve = works;
         self.capabilities.has_independent_fans = works;
+    }
+
+    /// Whether the last write was confirmed and the setting can be read.
+    fn fan_interface_answers(&self) -> bool {
+        self.cooling.is_working()
+            && self.vendor.as_ref().is_some_and(|ext| ext.read_fan_command().is_some())
     }
 
     fn sample_sensors(&mut self, nvml_temp: Option<(f32, Duration)>) -> SensorTelemetry {

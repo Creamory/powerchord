@@ -141,6 +141,9 @@ pub struct CoolingController {
     /// Last command confirmed by the provider.
     applied: Option<FanCommand>,
     write_error: Option<String>,
+    /// The interface did not take the last speed it was given. Returning to the firmware, which
+    /// may well work, says nothing about that.
+    refuses_speeds: bool,
     reassert_ticks: u32,
     /// Ticks since a manual speed was last rewritten.
     manual_ticks: u32,
@@ -164,12 +167,20 @@ impl CoolingController {
         if self.stopped || read_only || !vendor.has_fan_control() {
             return;
         }
+        self.refuses_speeds = false;
         let result = restore_with_retry(vendor);
         let _ = self.record(FanCommand::FIRMWARE, result);
     }
 
     /// Call after resume or an AC change, when the firmware or driver may have changed the fans.
     pub fn power_event(&mut self) {
+        // Firmware may refuse speeds on battery only.
+        self.refuses_speeds = false;
+        self.distrust_record();
+    }
+
+    /// Rewrites the setting for a few ticks and starts the curves over.
+    pub fn distrust_record(&mut self) {
         self.reassert_ticks = REASSERT_TICKS;
         self.reset_curves();
     }
@@ -352,6 +363,11 @@ impl CoolingController {
         self.write_error.is_none()
     }
 
+    /// Whether the interface refused the last speed it was given, whatever happened since.
+    pub fn refuses_speeds(&self) -> bool {
+        self.refuses_speeds
+    }
+
     pub fn status(
         &self,
         requested: FanMode,
@@ -494,6 +510,9 @@ impl CoolingController {
         let result = result.map_err(|err| err.to_string());
         self.applied = result.is_ok().then_some(command);
         self.left_max |= result.is_ok() && command != FanCommand::MAX;
+        if command != FanCommand::FIRMWARE {
+            self.refuses_speeds = result.is_err();
+        }
         self.write_error = result.clone().err();
         result
     }

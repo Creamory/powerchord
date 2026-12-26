@@ -56,13 +56,17 @@ impl LinuxStandardBackend {
                 .any(|p| p.releasable && !p.name.starts_with("nvidia-"))
     }
 
+    /// Whether a fan curve is to be followed. One that cannot be written needs no temperature. An
+    /// interface that refused a speed is tried again and does need it.
+    fn curve_needs_temperature(&self) -> bool {
+        !self.read_only
+            && self.config.active_profile().fan_mode == FanMode::Custom
+            && self.fan_interface_answers()
+    }
+
     /// Telemetry of the awake GPU. Returns the previous sample while backing off.
     pub(in crate::linux) fn poll_gpu_telemetry(&mut self) -> Option<NvmlTelemetry> {
-        // A curve that cannot be written needs no temperature.
-        let curve_needs_temperature = !self.read_only
-            && self.capabilities.has_custom_fan_curve
-            && self.config.active_profile().fan_mode == FanMode::Custom;
-        let wanted = curve_needs_temperature || self.gpu_is_needed();
+        let wanted = self.curve_needs_temperature() || self.gpu_is_needed();
         self.power.gpu_poll.advance(wanted);
         if self.power.gpu_poll.due {
             self.power.gpu_poll.sampled_at = self.sampled_at;
