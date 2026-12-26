@@ -12,6 +12,7 @@ use crate::control::{
 };
 
 const READ_ONLY: &str = "salt-okunur mod: yazılmadı";
+const UNKNOWN_ORIGINAL: &str = "şu anki değer okunamıyor; geri alınamayacağı için değiştirilmedi";
 
 /// Acceptable choices, best first. Substitution goes towards less power; a request is never
 /// answered with a mode above it, except that a machine offering nothing quieter gets `balanced`.
@@ -126,8 +127,8 @@ pub(crate) fn run_command(program: &str, args: &[&str]) -> Result<String, String
     }
 }
 
-/// Deep power saving. Original settings are remembered when it is switched on and only those are
-/// put back when it is switched off; settings PowerChord never touched are left alone.
+/// Deep power saving. A setting's original is remembered only once switching this on has really
+/// changed it, and only those are put back; everything else is left alone.
 #[derive(Debug, Default)]
 pub(crate) struct DeepPowerSave {
     originals: BTreeMap<String, String>,
@@ -153,12 +154,7 @@ impl DeepPowerSave {
                 ControlState::new(control_id::PCIE_ASPM, "pcie", "choice", "pcie_aspm:policy");
             state.choices = choices;
             let read = |p: &Path| read_trimmed(p).as_deref().and_then(bracketed_choice);
-            // Already saving power when first seen: possibly left by a crashed run, so fall back
-            // to the kernel default instead of treating it as the user's own setting.
-            let fallback = state.choices.iter().any(|c| c == "default").then_some("default");
-            states.push(self.toggle(
-                state, &aspm, enabled, read_only, target, fallback, read,
-            ));
+            states.push(self.toggle(state, &aspm, enabled, read_only, target, read));
         }
 
         let audio = root.join("module/snd_hda_intel/parameters/power_save");
@@ -169,9 +165,8 @@ impl DeepPowerSave {
                 "s",
                 "snd_hda_intel:power_save",
             );
-            states.push(self.toggle(
-                state, &audio, enabled, read_only, Some("1"), None, read_trimmed,
-            ));
+            let read = |p: &Path| read_trimmed(p).filter(|v| !v.is_empty());
+            states.push(self.toggle(state, &audio, enabled, read_only, Some("1"), read));
         }
 
         if let Some(run) = runner.filter(|_| !read_only) {
@@ -182,7 +177,6 @@ impl DeepPowerSave {
         states
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn toggle(
         &mut self,
         mut state: ControlState,
@@ -190,7 +184,6 @@ impl DeepPowerSave {
         enabled: bool,
         read_only: bool,
         target: Option<&str>,
-        fallback: Option<&str>,
         read: impl Fn(&Path) -> Option<String>,
     ) -> ControlState {
         let key = state.id.clone();
@@ -227,21 +220,32 @@ impl DeepPowerSave {
                 Some("ayar yazılabilir değil".to_string()),
             );
         }
-        if enabled && !self.originals.contains_key(&key) {
-            let original = match current {
-                Some(c) if c != value => Some(c),
-                _ => fallback.map(str::to_string),
-            };
-            if let Some(original) = original {
-                self.originals.insert(key.clone(), original);
-            }
+        if enabled && current.is_none() {
+            return state.finish(ControlStatus::Unsupported, Some(UNKNOWN_ORIGINAL.to_string()));
         }
         let result = write_verified(path, &value, &read);
-        state.observed = read(path).map(Into::into);
-        if !enabled && result == WriteResult::Confirmed {
+        let now = read(path);
+        self.remember(key, enabled, current, now.as_ref(), &result);
+        state.observed = now.map(Into::into);
+        finish_write(state, result)
+    }
+
+    /// Keeps the original for as long as our change is in force.
+    fn remember(
+        &mut self,
+        key: String,
+        enabled: bool,
+        before: Option<String>,
+        now: Option<&String>,
+        result: &WriteResult,
+    ) {
+        if enabled {
+            if let Some(before) = before.filter(|b| Some(b) != now) {
+                self.originals.entry(key).or_insert(before);
+            }
+        } else if *result == WriteResult::Confirmed {
             self.originals.remove(&key);
         }
-        finish_write(state, result)
     }
 
     fn toggle_wifi(
@@ -269,26 +273,25 @@ impl DeepPowerSave {
             Ok(c) => c,
             Err(err) => return Some(state.finish(ControlStatus::Unsupported, Some(err))),
         };
-        if enabled && current != "on" {
-            self.originals.entry(key.clone()).or_insert_with(|| current.clone());
+        if !["on", "off"].contains(&current.as_str()) {
+            return Some(
+                state.finish(ControlStatus::Unsupported, Some(UNKNOWN_ORIGINAL.to_string())),
+            );
         }
+        let mut now = Some(current.clone());
         let result = if current == value {
             WriteResult::Confirmed
         } else {
-            match run("iw", &["dev", iface, "set", "power_save", &value]) {
+            let written = run("iw", &["dev", iface, "set", "power_save", &value]);
+            now = read().ok();
+            match written {
                 Err(err) => WriteResult::Failed(err),
-                Ok(_) => match read() {
-                    Ok(now) if now == value => WriteResult::Confirmed,
-                    now => WriteResult::Mismatch(now.ok()),
-                },
+                Ok(_) if now.as_ref() == Some(&value) => WriteResult::Confirmed,
+                Ok(_) => WriteResult::Mismatch(now.clone()),
             }
         };
-        if result == WriteResult::Confirmed {
-            state.observed = Some(value.as_str().into());
-            if !enabled {
-                self.originals.remove(&key);
-            }
-        }
+        self.remember(key, enabled, Some(current), now.as_ref(), &result);
+        state.observed = now.map(Into::into);
         Some(finish_write(state, result))
     }
 }
@@ -488,5 +491,26 @@ mod tests {
         assert_eq!(state.observed, Some(ControlValue::Number(50)));
         fault::inject(&bl.join("brightness"), Fault::Ignore);
         assert_eq!(apply_brightness(&t.sys, 80, false).status, ControlStatus::Mismatch);
+    }
+
+    #[test]
+    fn deep_power_save_does_not_claim_settings_that_were_already_there() {
+        let t = TempTree::new("deep-preset");
+        let aspm = t.sys.join("module/pcie_aspm/parameters/policy");
+        let audio = t.sys.join("module/snd_hda_intel/parameters/power_save");
+        write_file(&aspm, "default performance powersave [powersupersave]");
+        write_file(&audio, "10");
+        fault::inject(&audio, Fault::Errno(libc::EIO));
+        let mut deep = DeepPowerSave::default();
+        deep.apply(&t.sys, true, false, None);
+        let attempts = fault::write_count();
+        deep.apply(&t.sys, false, false, None);
+        assert_eq!(fault::write_count(), attempts, "neither setting was changed by us");
+
+        // Without a known original there would be no way back.
+        write_file(&aspm, "default performance powersave powersupersave");
+        write_file(&audio, "");
+        deep.apply(&t.sys, true, false, None);
+        assert_eq!(fault::write_count(), attempts);
     }
 }
