@@ -4,6 +4,7 @@ pub mod chord;
 pub mod config;
 pub mod device;
 pub mod display;
+pub mod display_legacy;
 pub mod fan;
 pub mod linux;
 pub mod mock;
@@ -17,12 +18,8 @@ pub use config::{
     AutomationConfig, KeyboardConfig, PowerChordConfig, RgbEffect, ThemeId, UsbOffCharging,
 };
 pub use device::{DeviceCapabilities, DeviceInfo};
-pub use display::{
-    is_internal_panel_name, parse_hyprland_monitors_json, parse_kscreen_json,
-    parse_sway_outputs_json, parse_xrandr_output, plan_hyprland_hz, plan_kscreen_hz,
-    plan_sway_hz, plan_xrandr_hz, DisplayBackendKind, DisplayCommandPlan, DisplayManager,
-    DisplayModeInfo, InternalPanelInfo,
-};
+pub use display::is_internal_panel_name;
+pub use display_legacy::DisplayManager;
 pub use fan::{FanCurve, FanCurveState, FanPoint};
 pub use linux::LinuxStandardBackend;
 pub use mock::{MockNitro16Backend, MAX_USER_TGP_W, MIN_USER_TGP_W};

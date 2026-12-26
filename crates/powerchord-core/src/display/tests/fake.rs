@@ -1,0 +1,385 @@
+//! A simulated desktop that speaks the four tools' formats and obeys their switch commands.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::display::{CommandOutput, CommandRunner, CommandSpec, DisplayBackendKind};
+
+pub const ALL_BACKENDS: [DisplayBackendKind; 4] = [
+    DisplayBackendKind::KdeKscreen,
+    DisplayBackendKind::Hyprland,
+    DisplayBackendKind::Sway,
+    DisplayBackendKind::X11Xrandr,
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FakeOutput {
+    pub name: &'static str,
+    pub connected: bool,
+    pub enabled: bool,
+    /// (width, height, mHz)
+    pub modes: Vec<(u32, u32, u32)>,
+    pub current: usize,
+    pub x: i32,
+    pub scale: f64,
+    pub rotated: bool,
+}
+
+pub fn output(name: &'static str, modes: &[(u32, u32, u32)], current: usize) -> FakeOutput {
+    FakeOutput {
+        name,
+        connected: true,
+        enabled: true,
+        modes: modes.to_vec(),
+        current,
+        x: 0,
+        scale: 1.0,
+        rotated: false,
+    }
+}
+
+/// How the desktop reacts to a switch command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reaction {
+    Obey,
+    /// Exit code 0, but nothing happens.
+    Ignore,
+    /// The tool reports an error the way it really does.
+    Reject,
+    /// Takes effect only after this many further queries.
+    Delay(u32),
+    /// Applies the mode and moves another output. Undoing works.
+    MoveOther,
+    /// Applies the mode at the first listed (lower) resolution instead.
+    ChangeResolution,
+    /// A cable is pulled while the mode is being set.
+    Unplug,
+}
+
+#[derive(Debug)]
+pub struct State {
+    pub outputs: Vec<FakeOutput>,
+    pub reaction: Reaction,
+    pub commands: Vec<String>,
+    pub switches: u32,
+    pub queries: u32,
+    pub broken: bool,
+    pending: Option<(u32, usize, usize)>,
+}
+
+#[derive(Clone)]
+pub struct FakeDesktop {
+    pub kind: DisplayBackendKind,
+    pub state: Arc<Mutex<State>>,
+}
+
+impl FakeDesktop {
+    pub fn new(kind: DisplayBackendKind, outputs: Vec<FakeOutput>) -> Self {
+        Self {
+            kind,
+            state: Arc::new(Mutex::new(State {
+                outputs,
+                reaction: Reaction::Obey,
+                commands: Vec::new(),
+                switches: 0,
+                queries: 0,
+                broken: false,
+                pending: None,
+            })),
+        }
+    }
+
+    pub fn reacting(self, reaction: Reaction) -> Self {
+        self.edit(|s| s.reaction = reaction);
+        self
+    }
+
+    pub fn edit<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
+        change(&mut self.state.lock().unwrap())
+    }
+
+    pub fn outputs(&self) -> Vec<FakeOutput> {
+        self.edit(|s| s.outputs.clone())
+    }
+
+    pub fn mhz(&self, name: &str) -> u32 {
+        self.edit(|s| {
+            let o = s.outputs.iter().find(|o| o.name == name).unwrap();
+            o.modes[o.current].2
+        })
+    }
+
+    pub fn switches(&self) -> u32 {
+        self.edit(|s| s.switches)
+    }
+
+    fn mode_id(&self, index: usize, (w, h, mhz): (u32, u32, u32)) -> String {
+        match self.kind {
+            DisplayBackendKind::KdeKscreen => format!("{}", index + 1),
+            DisplayBackendKind::Hyprland => format!("{w}x{h}@{:.2}Hz", mhz as f64 / 1000.0),
+            DisplayBackendKind::Sway => format!("{w}x{h}@{:.3}Hz", mhz as f64 / 1000.0),
+            _ => format!("0x{:x}", 0x40 + index),
+        }
+    }
+
+    fn render(&self, outputs: &[FakeOutput]) -> String {
+        match self.kind {
+            DisplayBackendKind::KdeKscreen => self.render_kde(outputs),
+            DisplayBackendKind::Hyprland => self.render_hyprland(outputs),
+            DisplayBackendKind::Sway => self.render_sway(outputs),
+            _ => self.render_xrandr(outputs),
+        }
+    }
+
+    fn render_kde(&self, outputs: &[FakeOutput]) -> String {
+        let outputs: Vec<_> = outputs
+            .iter()
+            .enumerate()
+            .map(|(id, o)| {
+                let modes: Vec<_> = o
+                    .modes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(w, h, mhz))| {
+                        serde_json::json!({
+                            "id": self.mode_id(i, (w, h, mhz)),
+                            "name": format!("{w}x{h}@{}", (mhz + 500) / 1000),
+                            // KWin hands out f32 values widened to f64.
+                            "refreshRate": f64::from(mhz as f32 / 1000.0),
+                            "size": {"width": w, "height": h},
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "id": id + 1, "name": o.name, "connected": o.connected,
+                    "enabled": o.enabled, "currentModeId": self.mode_id(o.current, (0, 0, 0)),
+                    "preferredModes": ["1"], "modes": modes, "pos": {"x": o.x, "y": 0},
+                    "scale": o.scale, "rotation": if o.rotated { 2 } else { 1 },
+                    "clones": [], "replicationSource": 0, "vrrPolicy": 2, "priority": id + 1,
+                    "hdr": false, "wcg": false, "brightness": 0.8,
+                })
+            })
+            .collect();
+        serde_json::json!({"outputs": outputs, "screen": {"id": 0}}).to_string()
+    }
+
+    fn render_hyprland(&self, outputs: &[FakeOutput]) -> String {
+        let monitors: Vec<_> = outputs
+            .iter()
+            .filter(|o| o.connected)
+            .enumerate()
+            .map(|(id, o)| {
+                let (w, h, mhz) = o.modes[o.current];
+                let modes: Vec<_> = o.modes.iter().map(|&m| self.mode_id(0, m)).collect();
+                serde_json::json!({
+                    "id": id, "name": o.name, "width": w, "height": h,
+                    "refreshRate": mhz as f64 / 1000.0, "x": o.x, "y": 0,
+                    "scale": (o.scale * 100.0).round() / 100.0,
+                    "transform": if o.rotated { 1 } else { 0 }, "dpmsStatus": true, "vrr": false,
+                    "disabled": !o.enabled, "currentFormat": "XRGB8888", "mirrorOf": "none",
+                    "availableModes": modes, "colorManagementPreset": "srgb",
+                    "sdrBrightness": 1.0, "sdrSaturation": 1.0, "sdrMinLuminance": 0.2,
+                    "sdrMaxLuminance": 80,
+                })
+            })
+            .collect();
+        serde_json::Value::from(monitors).to_string()
+    }
+
+    fn render_sway(&self, outputs: &[FakeOutput]) -> String {
+        let outputs: Vec<_> = outputs
+            .iter()
+            .filter(|o| o.connected)
+            .map(|o| {
+                let mode = |&(w, h, mhz): &(u32, u32, u32)| {
+                    serde_json::json!({"width": w, "height": h, "refresh": mhz,
+                        "picture_aspect_ratio": "none"})
+                };
+                let mut json = serde_json::json!({"name": o.name, "active": o.enabled,
+                    "rect": {"x": o.x, "y": 0, "width": 0, "height": 0},
+                    "modes": o.modes.iter().map(mode).collect::<Vec<_>>()});
+                if o.enabled {
+                    json["scale"] = o.scale.into();
+                    json["transform"] = if o.rotated { "90" } else { "normal" }.into();
+                    json["adaptive_sync_status"] = "disabled".into();
+                    json["current_mode"] = mode(&o.modes[o.current]);
+                }
+                json
+            })
+            .collect();
+        serde_json::Value::from(outputs).to_string()
+    }
+
+    fn render_xrandr(&self, outputs: &[FakeOutput]) -> String {
+        let mut text = "Screen 0: minimum 320 x 200, current 4480 x 1440, maximum 16384 x 16384\n"
+            .to_string();
+        for o in outputs {
+            text.push_str(o.name);
+            text.push_str(if o.connected { " connected" } else { " disconnected" });
+            if o.connected && o.enabled {
+                let (mut w, mut h, _) = o.modes[o.current];
+                if o.rotated {
+                    std::mem::swap(&mut w, &mut h);
+                }
+                let turn = if o.rotated { "left" } else { "normal" };
+                let id = self.mode_id(o.current, (0, 0, 0));
+                text.push_str(&format!(" {w}x{h}+{}+0 ({id}) {turn}", o.x));
+            }
+            text.push_str(" (normal left inverted right x axis y axis) 344mm x 215mm\n");
+            text.push_str("\tIdentifier: 0x42\n\tPanning:    0x0+0+0\n");
+            text.push_str(&format!("\tTransform:  {:.6} 0.000000 0.000000\n", o.scale));
+            text.push_str(&format!("\t            0.000000 {:.6} 0.000000\n", o.scale));
+            text.push_str("\t            0.000000 0.000000 1.000000\n\t           filter: \n");
+            if !o.connected {
+                continue;
+            }
+            for (i, &(w, h, mhz)) in o.modes.iter().enumerate() {
+                // 1000 x 1000 total pixels make the clock in MHz equal the rate in Hz.
+                let clock = mhz as f64 / 1000.0;
+                let current = if o.enabled && i == o.current { " *current" } else { "" };
+                let preferred = if i == 0 { " +preferred" } else { "" };
+                text.push_str(&format!(
+                    "  {w}x{h} ({}) {clock:6.3}MHz +HSync -VSync{current}{preferred}\n",
+                    self.mode_id(i, (0, 0, 0))
+                ));
+                text.push_str(&format!(
+                    "        h: width  {w:4} start    0 end    0 total 1000 skew    0 clock  60.00KHz\n"
+                ));
+                text.push_str(&format!(
+                    "        v: height {h:4} start    0 end    0 total 1000           clock {clock:6.2}Hz\n"
+                ));
+            }
+        }
+        text
+    }
+
+    /// Resolves a switch command to (output, mode) the way each tool does.
+    fn parse_switch(&self, state: &State, command: &CommandSpec) -> (usize, usize) {
+        let args: Vec<&str> = command.args.iter().map(String::as_str).collect();
+        let (name, id) = match (self.kind, args.as_slice()) {
+            (DisplayBackendKind::KdeKscreen, [setting]) => {
+                let (name, id) = setting
+                    .strip_prefix("output.")
+                    .and_then(|s| s.split_once(".mode."))
+                    .unwrap();
+                (name.to_string(), id.to_string())
+            }
+            (DisplayBackendKind::Hyprland, ["keyword", "monitor", rule]) => {
+                let fields: Vec<&str> = rule.split(',').collect();
+                (fields[0].to_string(), fields[1].to_string())
+            }
+            (DisplayBackendKind::Sway, ["-r", "output", name, "mode", id])
+            | (DisplayBackendKind::X11Xrandr, ["--output", name, "--mode", id]) => {
+                (name.to_string(), id.to_string())
+            }
+            other => panic!("unexpected command: {other:?}"),
+        };
+        let at = state.outputs.iter().position(|o| o.name == name).unwrap();
+        let modes = &state.outputs[at].modes;
+        let mode = (0..modes.len()).find(|&i| self.mode_id(i, modes[i]) == id);
+        (at, mode.unwrap_or_else(|| panic!("mode {id} is not advertised")))
+    }
+
+    fn set_mode(state: &mut State, at: usize, mode: usize) {
+        state.outputs[at].current = mode;
+    }
+}
+
+impl CommandRunner for FakeDesktop {
+    fn run(&self, command: &CommandSpec) -> Result<CommandOutput, String> {
+        let mut state = self.state.lock().unwrap();
+        state.commands.push(command.command_line());
+        let expected = match self.kind {
+            DisplayBackendKind::KdeKscreen => "kscreen-doctor",
+            DisplayBackendKind::Hyprland => "hyprctl",
+            DisplayBackendKind::Sway => "swaymsg",
+            _ => "xrandr",
+        };
+        assert_eq!(command.program, expected, "probed a foreign tool");
+        if state.broken {
+            return Err(format!("{expected} zaman aşımına uğradı"));
+        }
+        let ok = |stdout: &str| {
+            Ok(CommandOutput {
+                success: true,
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        };
+        let line = command.args.join(" ");
+        if line.contains("getoption") {
+            return ok(r#"{"option": "misc:vrr", "int": 0, "set": false }"#);
+        }
+        if ["-j", "-j monitors all", "-r -t get_outputs", "--current --verbose"]
+            .contains(&line.as_str())
+        {
+            state.queries += 1;
+            if let Some((left, at, mode)) = state.pending.take() {
+                if left == 0 {
+                    Self::set_mode(&mut state, at, mode);
+                } else {
+                    state.pending = Some((left - 1, at, mode));
+                }
+            }
+            return ok(&self.render(&state.outputs));
+        }
+
+        let (at, mode) = self.parse_switch(&state, command);
+        state.switches += 1;
+        match state.reaction {
+            Reaction::Obey => Self::set_mode(&mut state, at, mode),
+            Reaction::Ignore => {}
+            Reaction::Reject => {
+                return Ok(match self.kind {
+                    DisplayBackendKind::Hyprland => CommandOutput {
+                        success: true,
+                        stdout: "keyword can't work with non-legacy parsers. Use eval.".into(),
+                        stderr: String::new(),
+                    },
+                    DisplayBackendKind::Sway => CommandOutput {
+                        success: false,
+                        stdout: r#"[{"success": false, "error": "rejected"}]"#.into(),
+                        stderr: String::new(),
+                    },
+                    _ => CommandOutput {
+                        success: false,
+                        stdout: String::new(),
+                        stderr: "Configure crtc 0 failed\n".into(),
+                    },
+                });
+            }
+            Reaction::Delay(queries) => state.pending = Some((queries, at, mode)),
+            Reaction::MoveOther => {
+                Self::set_mode(&mut state, at, mode);
+                let moved = state.switches == 1;
+                for (i, o) in state.outputs.iter_mut().enumerate() {
+                    if i != at {
+                        o.x += if moved { 100 } else { -100 };
+                    }
+                }
+            }
+            Reaction::ChangeResolution => {
+                if state.switches == 1 {
+                    Self::set_mode(&mut state, at, 0);
+                } else {
+                    Self::set_mode(&mut state, at, mode);
+                }
+            }
+            Reaction::Unplug => {
+                for (i, o) in state.outputs.iter_mut().enumerate() {
+                    if i != at {
+                        o.connected = false;
+                        o.enabled = false;
+                    }
+                }
+            }
+        }
+        ok(match self.kind {
+            DisplayBackendKind::Hyprland => "ok",
+            DisplayBackendKind::Sway => r#"[{"success": true}]"#,
+            _ => "",
+        })
+    }
+
+    fn pause(&self, _: Duration) {}
+}
