@@ -50,6 +50,7 @@ pub struct MockNitro16Backend {
     warnings: Vec<String>,
     display_report: DisplayReportSlot,
     tick_count: u64,
+    stopping: bool,
 }
 
 impl MockNitro16Backend {
@@ -86,6 +87,7 @@ impl MockNitro16Backend {
             warnings: Vec::new(),
             display_report: DisplayReportSlot::default(),
             tick_count: 0,
+            stopping: false,
         };
         backend.recompute_derived_instant();
         backend
@@ -435,6 +437,13 @@ impl MockNitro16Backend {
         self.gpu_fan_rpm = (gpu_pct as f32 / 100.0) * MAX_FAN_RPM;
     }
 
+    fn ensure_running(&self) -> Result<(), CoreError> {
+        if self.stopping {
+            return Err(CoreError::ShuttingDown);
+        }
+        Ok(())
+    }
+
     fn estimate_hours(&self) -> Option<f32> {
         if self.sim.on_ac_power || self.battery_power_w <= 0.1 {
             return None;
@@ -531,7 +540,15 @@ impl HardwareBackend for MockNitro16Backend {
         }
     }
 
+    fn shutdown(&mut self) -> Result<(), CoreError> {
+        self.stopping = true;
+        Ok(())
+    }
+
     fn tick(&mut self) {
+        if self.stopping {
+            return;
+        }
         self.tick_count += 1;
 
         let (processes, reasons, dgpu_awake) = self.compute_dgpu_processes_and_reasons();
@@ -595,12 +612,14 @@ impl HardwareBackend for MockNitro16Backend {
     }
 
     fn set_chord(&mut self, chord: ChordId) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.config.cancel_hold();
         self.switch_chord(chord);
         Ok(())
     }
 
     fn set_chord_hold(&mut self, chord: Option<ChordId>) -> Result<(), CoreError> {
+        self.ensure_running()?;
         if let Some(target) = self.config.apply_hold(chord) {
             self.switch_chord(target);
         }
@@ -612,6 +631,7 @@ impl HardwareBackend for MockNitro16Backend {
     }
 
     fn set_fan_mode(&mut self, mode: FanMode) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.config.active_profile_mut().fan_mode = mode;
         self.cpu_curve_state.reset();
         self.gpu_curve_state.reset();
@@ -623,6 +643,7 @@ impl HardwareBackend for MockNitro16Backend {
     }
 
     fn set_dgpu_tgp_limit(&mut self, watts: u16) -> Result<(), CoreError> {
+        self.ensure_running()?;
         if !(MIN_USER_TGP_W..=MAX_USER_TGP_W).contains(&watts) {
             return Err(CoreError::InvalidParameter(format!(
                 "TGP limit must be between {MIN_USER_TGP_W}W and {MAX_USER_TGP_W}W"
@@ -636,6 +657,7 @@ impl HardwareBackend for MockNitro16Backend {
     }
 
     fn update_chord_profile(&mut self, mut profile: ChordProfile) -> Result<(), CoreError> {
+        self.ensure_running()?;
         profile.dgpu_tgp_limit_w = profile
             .dgpu_tgp_limit_w
             .clamp(MIN_USER_TGP_W, MAX_USER_TGP_W);
@@ -654,6 +676,7 @@ impl HardwareBackend for MockNitro16Backend {
         cpu_curve: FanCurve,
         gpu_curve: FanCurve,
     ) -> Result<(), CoreError> {
+        self.ensure_running()?;
         let profile = self.config.profile_mut(chord);
         profile.cpu_fan_curve = cpu_curve.normalized();
         profile.gpu_fan_curve = gpu_curve.normalized();
@@ -666,18 +689,21 @@ impl HardwareBackend for MockNitro16Backend {
     }
 
     fn set_battery_charge_limit_80(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.config.battery_charge_limit_80 = enabled;
         self.persist_config();
         Ok(())
     }
 
     fn set_automation(&mut self, automation: AutomationConfig) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.config.automation = automation;
         self.persist_config();
         Ok(())
     }
 
     fn set_keyboard(&mut self, keyboard: KeyboardConfig) -> Result<(), CoreError> {
+        self.ensure_running()?;
         let mut kb = keyboard;
         kb.brightness = kb.brightness.min(100);
         self.config.keyboard = kb;
@@ -686,12 +712,14 @@ impl HardwareBackend for MockNitro16Backend {
     }
 
     fn set_usb_off_charging(&mut self, mode: UsbOffCharging) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.config.usb_off_charging = mode;
         self.persist_config();
         Ok(())
     }
 
     fn set_lcd_overdrive(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.config.lcd_overdrive = enabled;
         self.config.active_profile_mut().lcd_overdrive = enabled;
         self.persist_config();
@@ -699,23 +727,27 @@ impl HardwareBackend for MockNitro16Backend {
     }
 
     fn set_boot_sound(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.config.boot_sound = enabled;
         self.persist_config();
         Ok(())
     }
 
     fn set_theme(&mut self, theme: ThemeId) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.config.theme = theme;
         self.persist_config();
         Ok(())
     }
 
     fn release_dgpu_process_for(&mut self, pid: u32, _caller_uid: u32) -> Result<(), CoreError> {
+        self.ensure_running()?;
         // Simulated processes have no owner.
         self.release_dgpu_process(pid)
     }
 
     fn release_dgpu_process(&mut self, pid: u32) -> Result<(), CoreError> {
+        self.ensure_running()?;
         if pid == DISCORD_PID && self.sim.discord_gpu_hog {
             self.sim.discord_gpu_hog = false;
             self.recompute_derived_instant();
@@ -725,22 +757,26 @@ impl HardwareBackend for MockNitro16Backend {
     }
 
     fn report_display(&mut self, report: DisplayReport) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.display_report.store(report, Instant::now())
     }
 
     fn set_sim_hdmi(&mut self, connected: bool) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.sim.hdmi_connected = connected;
         self.recompute_derived_instant();
         Ok(())
     }
 
     fn set_sim_discord_hog(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.sim.discord_gpu_hog = enabled;
         self.recompute_derived_instant();
         Ok(())
     }
 
     fn set_sim_ac_power(&mut self, on_ac: bool) -> Result<(), CoreError> {
+        self.ensure_running()?;
         let was_ac = self.sim.on_ac_power;
         self.sim.on_ac_power = on_ac;
         if was_ac && !on_ac {
@@ -751,6 +787,7 @@ impl HardwareBackend for MockNitro16Backend {
     }
 
     fn set_sim_workload(&mut self, workload: MockWorkload) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.sim.workload = workload;
         self.apply_automation_for_workload(workload);
         self.recompute_derived_instant();

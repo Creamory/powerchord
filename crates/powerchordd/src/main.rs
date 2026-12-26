@@ -5,6 +5,7 @@ mod server;
 mod socket;
 #[cfg(test)]
 mod test_bus;
+mod watchdog;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -23,6 +24,7 @@ use tracing::{error, info, warn};
 
 use crate::auth::{Authorizer, SystemSessions};
 use crate::server::{Daemon, Limits, SharedBackend};
+use crate::watchdog::{control_loop, Watchdog};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum BackendArg {
@@ -269,6 +271,9 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         "powerchordd started"
     );
 
+    // Before D-Bus, which can take long to answer. The fans and the watchdog do not wait for it.
+    let mut ticker = tokio::spawn(control_loop(Arc::clone(&daemon), Watchdog::from_env()));
+
     // Keep the D-Bus connection alive for the lifetime of the daemon if enabled.
     let _dbus_conn = if !args.no_dbus && (uid == 0 || args.dbus_session) {
         dbus_bridge::start_dbus_bridge(Arc::clone(&daemon), args.dbus_session).await
@@ -278,15 +283,6 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         None
     };
-
-    let ticker_daemon = Arc::clone(&daemon);
-    let mut ticker = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-        loop {
-            interval.tick().await;
-            ticker_daemon.tick().await;
-        }
-    });
 
     let mut exit_code = ExitCode::SUCCESS;
     tokio::select! {
@@ -330,5 +326,8 @@ mod tests {
     fn the_unit_restores_fans_after_the_daemon_died() {
         let unit = include_str!("../../../packaging/systemd/powerchordd.service");
         assert!(unit.contains("\nExecStopPost=/usr/bin/powerchordd --restore-firmware-fans\n"));
+        // A stuck one is ended first. Only the main process sends the signs of life.
+        assert!(unit.contains("\nWatchdogSec=30\n"));
+        assert!(unit.contains("\nNotifyAccess=main\n"));
     }
 }
