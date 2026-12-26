@@ -14,6 +14,7 @@ pub mod policy;
 pub mod report;
 pub mod runner;
 mod sway;
+pub mod sync;
 mod xrandr;
 
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub use report::{
     DisplayReport, DisplayReportSlot, DisplaySyncStatus, DisplayTelemetry, ObservedMode,
 };
 pub use runner::{CommandOutput, CommandRunner, CommandSpec, SystemRunner};
+pub use sync::{SessionSync, SyncRequest, TopologySource, WriterLock};
 
 /// Tool used to talk to the running desktop session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

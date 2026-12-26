@@ -85,6 +85,22 @@ fn linux_backend_reports_observed_not_requested_rate() {
 }
 
 #[test]
+fn sync_target_comes_from_the_profile_and_simulation_is_ignored() {
+    let mut mock = MockNitro16Backend::in_memory();
+    mock.set_chord(ChordId::Low).unwrap();
+    let mut snapshot = mock.snapshot();
+    assert_eq!(snapshot.telemetry.active_refresh_hz, 60);
+    assert_eq!(SyncRequest::from_snapshot(&snapshot), None);
+
+    snapshot.is_mock = false;
+    snapshot.telemetry.active_refresh_hz = 0;
+    let request = SyncRequest::from_snapshot(&snapshot).unwrap();
+    assert_eq!((request.target_hz, request.may_switch), (60, true));
+    snapshot.read_only = true;
+    assert!(!SyncRequest::from_snapshot(&snapshot).unwrap().may_switch);
+}
+
+#[test]
 fn old_snapshots_and_old_configuration_stay_readable() {
     let snapshot = MockNitro16Backend::in_memory().snapshot();
     let mut json = serde_json::to_value(&snapshot).unwrap();

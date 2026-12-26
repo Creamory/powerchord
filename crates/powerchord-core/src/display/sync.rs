@@ -1,0 +1,486 @@
+//! Session-side state machine shared by the desktop app and `powerchord session-agent`.
+//!
+//! The requested rate is applied when a writer starts, when the request changes and after the
+//! screen topology changes (docking, lid, hotplug, resume). Between those events the desktop is
+//! only observed.
+//!
+//! *Manual changes win.* When the panel's mode changes without a topology change, the user (or
+//! a compositor reload) did it. That mode is kept, across docking and resume too, until the
+//! requested rate changes, e.g. by switching to a profile with another rate.
+//!
+//! A rejected switch is not repeated before the request or the topology changes. Only failures
+//! to *read* the desktop are retried, with exponential backoff.
+
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use super::{
+    apply_refresh, internal_panel, matches_nominal, query_outputs, ApplyOutcome, CommandRunner, DesktopSession,
+    DisplayBackendKind, DisplayConfig, DisplayOutput, DisplayReport, DisplaySyncStatus,
+};
+use crate::telemetry::SystemSnapshot;
+
+/// How often the real mode is read again while nothing changes. One short process each time.
+pub const OBSERVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Quiet time after a topology change, so that the compositor finishes its own setup first.
+const SETTLE: Duration = Duration::from_millis(1500);
+/// Second look after a topology change, in case the compositor took longer than `SETTLE`.
+const RECHECK: Duration = Duration::from_secs(5);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
+
+/// Cheap fingerprint of everything that requires the display to be looked at again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Topology {
+    /// `card1-eDP-1` with its connection and enable state.
+    pub connectors: Vec<(String, String)>,
+    /// Total time spent in suspend; grows on resume.
+    pub suspended: Duration,
+}
+
+impl Topology {
+    fn differs(&self, other: &Self) -> bool {
+        self.connectors != other.connectors
+            || self.suspended.abs_diff(other.suspended) > Duration::from_millis(500)
+    }
+}
+
+pub trait TopologySource {
+    fn read(&mut self) -> Topology;
+}
+
+/// Reads cached connector state from sysfs. This neither probes displays nor wakes a GPU.
+pub struct DrmTopology {
+    drm_dir: PathBuf,
+}
+
+impl DrmTopology {
+    pub fn new(sysfs_root: &Path) -> Self {
+        Self {
+            drm_dir: sysfs_root.join("class/drm"),
+        }
+    }
+}
+
+fn clock(id: libc::clockid_t) -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a valid, exclusively borrowed timespec for the whole call.
+    if unsafe { libc::clock_gettime(id, &mut time) } != 0 {
+        return Duration::ZERO;
+    }
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+impl TopologySource for DrmTopology {
+    fn read(&mut self) -> Topology {
+        let mut connectors: Vec<(String, String)> = fs::read_dir(&self.drm_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let read = |file| fs::read_to_string(entry.path().join(file)).ok();
+                let status = read("status")?;
+                let enabled = read("enabled").unwrap_or_default();
+                Some((name, format!("{} {}", status.trim(), enabled.trim())))
+            })
+            .collect();
+        connectors.sort();
+        let monotonic = clock(libc::CLOCK_MONOTONIC);
+        Topology {
+            connectors,
+            suspended: clock(libc::CLOCK_BOOTTIME).saturating_sub(monotonic),
+        }
+    }
+}
+
+/// Exclusive right to change and report displays, one holder per user.
+///
+/// This is an advisory `flock`: the kernel drops it when the holder exits or crashes, so a
+/// leftover file never blocks anyone. The other client keeps polling and takes over.
+pub struct WriterLock {
+    dir: Option<PathBuf>,
+    held: Option<File>,
+}
+
+const LOCK_FILE: &str = "powerchord-display.lock";
+
+impl WriterLock {
+    pub fn for_current_user() -> Self {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        Self {
+            dir: lock_dir(
+                std::env::var_os("XDG_RUNTIME_DIR"),
+                Path::new("/run/user"),
+                &std::env::temp_dir(),
+                uid,
+            ),
+            held: None,
+        }
+    }
+
+    pub fn in_dir(dir: &Path) -> Self {
+        Self {
+            dir: Some(dir.to_path_buf()),
+            held: None,
+        }
+    }
+
+    /// Acquires or re-validates the lock without blocking.
+    pub fn hold(&mut self) -> bool {
+        let Some(path) = self.dir.as_ref().map(|dir| dir.join(LOCK_FILE)) else {
+            return false;
+        };
+        if let Some(file) = &self.held {
+            if is_same_file(file, &path) {
+                return true;
+            }
+            // The file was removed; somebody else may have locked its replacement.
+            self.held = None;
+        }
+        let Ok(file) = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        else {
+            return false;
+        };
+        // SAFETY: the descriptor is owned by `file`, which outlives the call.
+        let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        if locked && is_same_file(&file, &path) {
+            self.held = Some(file);
+        }
+        self.held.is_some()
+    }
+}
+
+fn is_same_file(file: &File, path: &Path) -> bool {
+    match (file.metadata(), fs::symlink_metadata(path)) {
+        (Ok(open), Ok(named)) => (open.dev(), open.ino()) == (named.dev(), named.ino()),
+        _ => false,
+    }
+}
+
+/// A real directory that only `uid` can modify.
+fn is_private_dir(dir: &Path, uid: u32) -> bool {
+    dir.is_absolute()
+        && fs::symlink_metadata(dir)
+            .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0)
+}
+
+pub(super) fn lock_dir(
+    runtime_dir: Option<OsString>,
+    run_user: &Path,
+    temp_dir: &Path,
+    uid: u32,
+) -> Option<PathBuf> {
+    let logind = run_user.join(uid.to_string());
+    if let Some(dir) = runtime_dir
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([logind])
+        .find(|dir| is_private_dir(dir, uid))
+    {
+        return Some(dir);
+    }
+    let dir = temp_dir.join(format!("powerchord-{uid}"));
+    let _ = DirBuilder::new().mode(0o700).create(&dir);
+    is_private_dir(&dir, uid).then_some(dir)
+}
+
+/// What the daemon asks this session to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncRequest {
+    pub target_hz: u16,
+    pub config: DisplayConfig,
+    /// `false` turns the session into a pure observer.
+    pub may_switch: bool,
+}
+
+impl SyncRequest {
+    /// The target is the active profile's request. `telemetry.active_refresh_hz` is what a
+    /// session observed and must never be fed back as a target.
+    pub fn from_snapshot(snapshot: &SystemSnapshot) -> Option<Self> {
+        if snapshot.is_mock {
+            return None;
+        }
+        Some(Self {
+            target_hz: snapshot.config.active_profile().display_refresh_hz,
+            config: snapshot.config.display.clone(),
+            may_switch: !snapshot.read_only,
+        })
+    }
+}
+
+fn wants_switch(request: &SyncRequest) -> bool {
+    request.may_switch && request.target_hz > 0
+}
+
+type ConnectedOutputs = Vec<(String, bool)>;
+
+fn connected_outputs(outputs: &[DisplayOutput]) -> ConnectedOutputs {
+    let mut list: ConnectedOutputs = outputs
+        .iter()
+        .filter(|o| o.connected)
+        .map(|o| (o.name.clone(), o.enabled))
+        .collect();
+    list.sort();
+    list
+}
+
+/// Panel mode at the previous look, to notice changes made by somebody else.
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    outputs: ConnectedOutputs,
+    panel: Option<DisplayOutput>,
+}
+
+pub struct SessionSync {
+    session: DesktopSession,
+    runner: Box<dyn CommandRunner + Send>,
+    topology: Box<dyn TopologySource + Send>,
+    lock: WriterLock,
+    request: Option<SyncRequest>,
+    last_topology: Option<Topology>,
+    apply_at: Option<Instant>,
+    observe_at: Option<Instant>,
+    recheck: bool,
+    failures: u32,
+    user_override: bool,
+    seen: Option<Seen>,
+    /// Outcome of the last attempt; stays valid while the mode does not change.
+    last: Option<ApplyOutcome>,
+}
+
+impl SessionSync {
+    pub fn new(
+        session: DesktopSession,
+        runner: Box<dyn CommandRunner + Send>,
+        topology: Box<dyn TopologySource + Send>,
+        lock: WriterLock,
+    ) -> Self {
+        Self {
+            session,
+            runner,
+            topology,
+            lock,
+            request: None,
+            last_topology: None,
+            apply_at: None,
+            observe_at: None,
+            recheck: false,
+            failures: 0,
+            user_override: false,
+            seen: None,
+            last: None,
+        }
+    }
+
+    /// Asks for a fresh observation, e.g. because a restarted daemon has lost the last one.
+    pub fn observe_soon(&mut self) {
+        self.observe_at = None;
+    }
+
+    /// One cheap step; call it every second or two. Returns a report whenever the desktop was
+    /// looked at, and `None` when there was nothing to do or another client is the writer.
+    pub fn poll(&mut self, now: Instant, request: &SyncRequest) -> Option<DisplayReport> {
+        if !self.lock.hold() {
+            // Start over if the lock becomes available: the state below would be outdated.
+            self.request = None;
+            self.last_topology = None;
+            return None;
+        }
+        self.note_changes(now, request);
+
+        if self.apply_at.is_some_and(|at| now < at) {
+            return None;
+        }
+        let apply = self.apply_at.take().is_some();
+        if !apply && self.observe_at.is_some_and(|at| now < at) {
+            return None;
+        }
+
+        let DesktopSession::Supported(backend) = self.session else {
+            self.observe_at = Some(now + OBSERVE_INTERVAL);
+            return Some(self.unsupported_report(request));
+        };
+        let result = if apply && wants_switch(request) && !self.user_override {
+            self.apply(backend, request)
+        } else {
+            self.observe(backend, now, request)
+        };
+        match result {
+            Ok(report) => {
+                self.failures = 0;
+                let recheck = std::mem::take(&mut self.recheck);
+                self.observe_at = Some(now + if recheck { RECHECK } else { OBSERVE_INTERVAL });
+                Some(report)
+            }
+            Err(reason) => {
+                let delay = Duration::from_secs(5 << self.failures.min(6)).min(MAX_RETRY_DELAY);
+                self.failures += 1;
+                self.observe_at = Some(now + delay);
+                if apply {
+                    self.apply_at = Some(now + delay);
+                }
+                Some(DisplayReport::new(
+                    backend,
+                    request.target_hz,
+                    DisplaySyncStatus::Failed,
+                    Some(&reason),
+                ))
+            }
+        }
+    }
+
+    fn note_changes(&mut self, now: Instant, request: &SyncRequest) {
+        if self.request.as_ref() != Some(request) {
+            self.request = Some(request.clone());
+            self.user_override = false;
+            self.failures = 0;
+            self.apply_at = Some(now);
+        }
+        let topology = self.topology.read();
+        if self
+            .last_topology
+            .as_ref()
+            .is_some_and(|last| last.differs(&topology))
+        {
+            self.apply_at = Some(now + SETTLE);
+            self.recheck = true;
+            self.failures = 0;
+            // The compositor may pick another mode by itself now; that is not a manual change.
+            self.seen = None;
+        }
+        self.last_topology = Some(topology);
+    }
+
+    fn apply(
+        &mut self,
+        backend: DisplayBackendKind,
+        request: &SyncRequest,
+    ) -> Result<DisplayReport, String> {
+        let mut outcome = apply_refresh(
+            backend,
+            self.runner.as_ref(),
+            request.target_hz,
+            &request.config,
+        )?;
+        for (name, status, reason) in &outcome.external {
+            if let Some(reason) = reason.as_ref().filter(|_| {
+                !matches!(
+                    status,
+                    DisplaySyncStatus::Applied | DisplaySyncStatus::AlreadyActive
+                )
+            }) {
+                let text = outcome.reason.get_or_insert_with(String::new);
+                if !text.is_empty() {
+                    text.push_str("; ");
+                }
+                text.push_str(&format!("{name}: {reason}"));
+            }
+        }
+        let mut report = DisplayReport::from_outcome(backend, request.target_hz, &outcome);
+        self.seen = None;
+        if !outcome.outputs.is_empty() {
+            let panel = internal_panel(&outcome.outputs).ok().cloned();
+            if let Some(panel) = &panel {
+                report = report.with_panel(panel);
+            }
+            self.seen = Some(Seen {
+                outputs: connected_outputs(&outcome.outputs),
+                panel,
+            });
+        }
+        self.last = Some(outcome);
+        Ok(report)
+    }
+
+    fn observe(
+        &mut self,
+        backend: DisplayBackendKind,
+        now: Instant,
+        request: &SyncRequest,
+    ) -> Result<DisplayReport, String> {
+        let outputs = query_outputs(backend, self.runner.as_ref())?;
+        let panel = internal_panel(&outputs);
+        let seen = Seen {
+            outputs: connected_outputs(&outputs),
+            panel: panel.as_ref().ok().map(|p| (*p).clone()),
+        };
+        if let Some(before) = self.seen.replace(seen.clone()) {
+            if before.outputs != seen.outputs {
+                // Not visible in sysfs, or the compositor finished after the settle time.
+                self.apply_at = Some(now + SETTLE);
+            } else if wants_switch(request) && panel_mode_changed(&before, &seen) {
+                self.user_override = true;
+            }
+        }
+        let running_target = seen
+            .panel
+            .as_ref()
+            .and_then(|p| p.current.as_ref())
+            .is_some_and(|mode| matches_nominal(mode.refresh_mhz, request.target_hz));
+
+        let new = |status, reason: Option<&str>| {
+            DisplayReport::new(backend, request.target_hz, status, reason)
+        };
+        let panel = match panel {
+            Ok(panel) => panel,
+            Err(reason) => return Ok(new(DisplaySyncStatus::Kept, Some(&reason.to_string()))),
+        };
+        let report = if !request.may_switch {
+            new(
+                DisplaySyncStatus::ObservedOnly,
+                Some("servis salt-okunur; ekran modu değiştirilmez"),
+            )
+        } else if request.target_hz == 0 {
+            new(
+                DisplaySyncStatus::ObservedOnly,
+                Some("profil bir ekran hızı istemiyor"),
+            )
+        } else if running_target {
+            self.user_override = false;
+            new(DisplaySyncStatus::AlreadyActive, None)
+        } else if self.user_override {
+            new(
+                DisplaySyncStatus::UserOverride,
+                Some("elle seçilen mod korunuyor; profilin ekran hızı değişince yeniden uygulanır"),
+            )
+        } else if let Some(last) = &self.last {
+            DisplayReport::from_outcome(backend, request.target_hz, last)
+        } else {
+            new(DisplaySyncStatus::ObservedOnly, None)
+        };
+        Ok(report.with_panel(panel))
+    }
+
+    fn unsupported_report(&self, request: &SyncRequest) -> DisplayReport {
+        DisplayReport::new(
+            DisplayBackendKind::Unknown,
+            request.target_hz,
+            DisplaySyncStatus::Unsupported,
+            Some(&self.session.unsupported_reason()),
+        )
+    }
+}
+
+fn panel_mode_changed(before: &Seen, after: &Seen) -> bool {
+    match (&before.panel, &after.panel) {
+        (Some(old), Some(new)) if old.name == new.name => match (&old.current, &new.current) {
+            (Some(old), Some(new)) => !old.same_timing(new),
+            _ => false,
+        },
+        _ => false,
+    }
+}

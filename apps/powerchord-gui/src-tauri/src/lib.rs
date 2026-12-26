@@ -1,13 +1,14 @@
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use powerchord_core::{
-    AutomationConfig, ChordId, ChordProfile, DisplayManager, FanCurve, FanMode, HardwareBackend,
+    AutomationConfig, ChordId, ChordProfile, FanCurve, FanMode, HardwareBackend,
     KeyboardConfig, MockNitro16Backend, MockWorkload, PowerChordConfig, SystemSnapshot, ThemeId,
     UsbOffCharging,
 };
+use powerchord_ipc::session::{DisplaySessionClient, POLL_INTERVAL};
 use powerchord_ipc::{resolve_client_socket_path, send_request, IpcRequest, IpcResponse};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -27,7 +28,27 @@ pub struct AppState {
     window_open: Arc<AtomicBool>,
     daemon_connected: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
-    last_applied_hz: Arc<AtomicU16>,
+    /// Wakes the display session thread so that a profile switch is applied without delay.
+    display_nudge: Mutex<mpsc::Sender<()>>,
+}
+
+/// Keeps the internal panel in sync while the app runs, including when only the tray is open.
+fn spawn_display_session() -> mpsc::Sender<()> {
+    let (nudge, wake) = mpsc::channel();
+    thread::spawn(move || {
+        let mut client = DisplaySessionClient::for_desktop(|request| {
+            send_request(&resolve_client_socket_path(), request)
+        });
+        loop {
+            client.step();
+            match wake.recv_timeout(POLL_INTERVAL) {
+                Ok(()) => while wake.try_recv().is_ok() {},
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+    nudge
 }
 
 impl AppState {
@@ -37,7 +58,7 @@ impl AppState {
         let window_open = Arc::new(AtomicBool::new(initially_open));
         let daemon_connected = Arc::new(AtomicBool::new(false));
         let quitting = Arc::new(AtomicBool::new(false));
-        let last_applied_hz = Arc::new(AtomicU16::new(0));
+        let display_nudge = Mutex::new(spawn_display_session());
 
         let ticker = Arc::clone(&embedded);
         let ticker_win = Arc::clone(&window_open);
@@ -58,20 +79,7 @@ impl AppState {
             window_open,
             daemon_connected,
             quitting,
-            last_applied_hz,
-        }
-    }
-
-    fn sync_display_hz_if_needed(&self, snapshot: &SystemSnapshot) {
-        if snapshot.is_mock {
-            return;
-        }
-        let target_hz = snapshot.config.active_profile().display_refresh_hz;
-        let prev = self.last_applied_hz.swap(target_hz, Ordering::Relaxed);
-        if prev != target_hz && target_hz > 0 {
-            thread::spawn(move || {
-                let _ = DisplayManager::apply_refresh_rate(target_hz, false);
-            });
+            display_nudge,
         }
     }
 
@@ -115,10 +123,15 @@ impl AppState {
 
     fn dispatch(&self, request: IpcRequest) -> Result<GuiStateResponse, String> {
         let socket = resolve_client_socket_path();
+        let changes_state = !matches!(request, IpcRequest::GetSnapshot);
         match send_request(&socket, &request) {
             Ok(IpcResponse::Ok { snapshot }) => {
                 self.daemon_connected.store(true, Ordering::Relaxed);
-                self.sync_display_hz_if_needed(&snapshot);
+                if changes_state {
+                    if let Ok(nudge) = self.display_nudge.lock() {
+                        let _ = nudge.send(());
+                    }
+                }
                 Ok(GuiStateResponse {
                     snapshot: *snapshot,
                     connection: "daemon",

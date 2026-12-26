@@ -4,7 +4,6 @@ pub mod chord;
 pub mod config;
 pub mod device;
 pub mod display;
-pub mod display_legacy;
 pub mod fan;
 pub mod linux;
 pub mod mock;
@@ -19,10 +18,9 @@ pub use config::{
 };
 pub use device::{DeviceCapabilities, DeviceInfo};
 pub use display::{
-    is_internal_panel_name, DisplayReport, DisplayReportSlot, DisplaySyncStatus, DisplayTelemetry,
-    ObservedMode,
+    is_internal_panel_name, DesktopSession, DisplayBackendKind, DisplayConfig, DisplayReport,
+    DisplayReportSlot, DisplaySyncStatus, DisplayTelemetry, ObservedMode, SessionSync, SyncRequest,
 };
-pub use display_legacy::DisplayManager;
 pub use fan::{FanCurve, FanCurveState, FanPoint};
 pub use linux::LinuxStandardBackend;
 pub use mock::{MockNitro16Backend, MAX_USER_TGP_W, MIN_USER_TGP_W};
