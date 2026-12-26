@@ -5,6 +5,7 @@ pub mod clock;
 pub mod config;
 pub mod cooling;
 pub mod device;
+pub mod diagnostics;
 pub mod display;
 pub mod fan;
 pub mod linux;
@@ -22,6 +23,7 @@ pub use config::{
 };
 pub use cooling::{restore_firmware_fans, FanControlState, FanControlStatus, FanRestoreOutcome};
 pub use device::{DeviceCapabilities, DeviceInfo};
+pub use diagnostics::{DiagnosticsReport, FanInterfaceReport, GpuReport};
 pub use display::{
     is_internal_panel_name, parse_hyprland_monitors_json, parse_kscreen_json,
     parse_sway_outputs_json, parse_xrandr_output, plan_hyprland_hz, plan_kscreen_hz,

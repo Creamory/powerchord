@@ -393,7 +393,7 @@ pub enum FanRestoreOutcome {
 }
 
 /// Finds the provider of a writable fan interface. Add new vendors here.
-fn probe_fan_provider(sysfs_root: &Path) -> Option<Box<dyn VendorExtension>> {
+pub(crate) fn probe_fan_provider(sysfs_root: &Path) -> Option<Box<dyn VendorExtension>> {
     AcerNitroExtension::probe(sysfs_root)
         .map(|ext| Box::new(ext) as Box<dyn VendorExtension>)
         .filter(|ext| ext.has_fan_control())

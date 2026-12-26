@@ -27,6 +27,10 @@ pub trait VendorExtension: Send {
     fn has_fan_control(&self) -> bool {
         false
     }
+    /// The setting currently reported by the driver, for diagnostics.
+    fn read_fan_command(&self) -> Option<FanCommand> {
+        None
+    }
     /// Applies `command` and confirms it by readback. Does nothing if it is already in effect.
     /// After an error the fan state is unknown and the next call must write again.
     fn apply_fan_command(&mut self, _: FanCommand, _: bool) -> Result<(), CoreError> {
@@ -321,6 +325,15 @@ impl VendorExtension for AcerNitroExtension {
 
     fn has_fan_control(&self) -> bool {
         self.fan_path.is_some()
+    }
+
+    fn read_fan_command(&self) -> Option<FanCommand> {
+        let (cpu, gpu) = parse_fan_pair(&fs::read_to_string(self.fan_path.as_ref()?).ok()?)?;
+        let duty = |raw: u8| (raw > 0).then_some(raw);
+        Some(FanCommand {
+            cpu: duty(cpu),
+            gpu: duty(gpu),
+        })
     }
 
     fn apply_fan_command(

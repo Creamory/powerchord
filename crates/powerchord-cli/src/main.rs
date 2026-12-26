@@ -1,3 +1,5 @@
+mod diagnostics;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
@@ -26,6 +28,12 @@ enum Command {
     /// Show current system telemetry, mode, and dGPU guard status.
     Status {
         /// Output raw JSON snapshot.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read all temperature and fan sensors once, without the daemon and without writing anything.
+    Diagnostics {
+        /// Output the report as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -336,6 +344,7 @@ fn main() -> ExitCode {
                 thread::sleep(Duration::from_millis(1500));
             }
         }
+        Command::Diagnostics { json } => return diagnostics::run(json),
         Command::Status { json } => (IpcRequest::GetSnapshot, json),
         Command::Mode { mode } => (
             IpcRequest::SetChord {
