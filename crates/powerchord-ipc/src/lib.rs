@@ -1,0 +1,197 @@
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use powerchord_core::{
+    AutomationConfig, ChordId, ChordProfile, FanCurve, FanMode, KeyboardConfig, MockWorkload,
+    SystemSnapshot, ThemeId, UsbOffCharging,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// IPC transport and protocol errors.
+#[derive(Debug, Error)]
+pub enum IpcError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("empty response from daemon")]
+    EmptyResponse,
+    #[error("daemon returned error: {0}")]
+    Remote(String),
+}
+
+/// Requests sent from `powerchord-cli` or `powerchord-gui` to `powerchordd`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum IpcRequest {
+    GetSnapshot,
+    SetChord {
+        chord: ChordId,
+    },
+    SetFanMode {
+        mode: FanMode,
+    },
+    SetDgpuTgpLimit {
+        watts: u16,
+    },
+    UpdateChordProfile {
+        profile: ChordProfile,
+    },
+    SetFanCurves {
+        chord: ChordId,
+        cpu_curve: FanCurve,
+        gpu_curve: FanCurve,
+    },
+    SetBatteryChargeLimit80 {
+        enabled: bool,
+    },
+    SetAutomation {
+        automation: AutomationConfig,
+    },
+    SetKeyboard {
+        keyboard: KeyboardConfig,
+    },
+    SetUsbOffCharging {
+        mode: UsbOffCharging,
+    },
+    SetLcdOverdrive {
+        enabled: bool,
+    },
+    SetBootSound {
+        enabled: bool,
+    },
+    SetTheme {
+        theme: ThemeId,
+    },
+    ReleaseDgpuProcess {
+        pid: u32,
+    },
+    SetSimHdmi {
+        connected: bool,
+    },
+    SetSimDiscordHog {
+        enabled: bool,
+    },
+    SetSimAcPower {
+        on_ac: bool,
+    },
+    SetSimWorkload {
+        workload: MockWorkload,
+    },
+}
+
+/// Responses returned by `powerchordd` as single-line NDJSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum IpcResponse {
+    Ok { snapshot: Box<SystemSnapshot> },
+    Error { message: String },
+}
+
+/// Resolves the default Unix Domain Socket path:
+/// `$XDG_RUNTIME_DIR/powerchord.sock`, or `/tmp/powerchord-$UID.sock` if unset.
+pub fn default_socket_path() -> PathBuf {
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        if !runtime_dir.is_empty() {
+            return PathBuf::from(runtime_dir).join("powerchord.sock");
+        }
+    }
+    let uid = std::fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .unwrap_or(0);
+    PathBuf::from(format!("/tmp/powerchord-{uid}.sock"))
+}
+
+/// Sends a single NDJSON request over a Unix Domain Socket and waits for one response line.
+pub fn send_request(socket_path: &Path, request: &IpcRequest) -> Result<IpcResponse, IpcError> {
+    let mut stream = UnixStream::connect(socket_path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+
+    let mut payload = serde_json::to_string(request)?;
+    payload.push('\n');
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let bytes = reader.read_line(&mut line)?;
+    if bytes == 0 {
+        return Err(IpcError::EmptyResponse);
+    }
+    let response: IpcResponse = serde_json::from_str(&line)?;
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use powerchord_core::{HardwareBackend, MockNitro16Backend};
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn ndjson_round_trip_over_unix_socket() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let socket_path = std::env::temp_dir().join(format!("powerchord-ipc-test-{nanos}.sock"));
+        let _ = std::fs::remove_file(&socket_path);
+
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let mut backend = MockNitro16Backend::in_memory();
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let req: IpcRequest = serde_json::from_str(&line).unwrap();
+                let resp = match req {
+                    IpcRequest::SetChord { chord } => match backend.set_chord(chord) {
+                        Ok(()) => IpcResponse::Ok {
+                            snapshot: Box::new(backend.snapshot()),
+                        },
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    },
+                    _ => IpcResponse::Ok {
+                        snapshot: Box::new(backend.snapshot()),
+                    },
+                };
+                let mut out = serde_json::to_string(&resp).unwrap();
+                out.push('\n');
+                stream.write_all(out.as_bytes()).unwrap();
+            }
+        });
+
+        let resp1 = send_request(
+            &socket_path,
+            &IpcRequest::SetChord {
+                chord: ChordId::MaxLlm,
+            },
+        )
+        .unwrap();
+        match resp1 {
+            IpcResponse::Ok { snapshot } => assert_eq!(snapshot.active_chord, ChordId::MaxLlm),
+            IpcResponse::Error { message } => panic!("unexpected error: {message}"),
+        }
+
+        let resp2 = send_request(&socket_path, &IpcRequest::GetSnapshot).unwrap();
+        match resp2 {
+            IpcResponse::Ok { snapshot } => assert_eq!(snapshot.active_chord, ChordId::MaxLlm),
+            IpcResponse::Error { message } => panic!("unexpected error: {message}"),
+        }
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&socket_path);
+    }
+}

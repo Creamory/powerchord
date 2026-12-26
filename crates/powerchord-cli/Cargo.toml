@@ -1,0 +1,15 @@
+[package]
+name = "powerchord-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "powerchord"
+path = "src/main.rs"
+
+[dependencies]
+powerchord-core.workspace = true
+powerchord-ipc.workspace = true
+clap.workspace = true
+serde_json.workspace = true

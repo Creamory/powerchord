@@ -1,0 +1,10 @@
+target/
+node_modules/
+dist/
+.svelte-kit/
+*.log
+.smoke-*
+.smoke.sock
+apps/powerchord-gui/src-tauri/target/
+apps/powerchord-gui/src-tauri/gen/
+.DS_Store
