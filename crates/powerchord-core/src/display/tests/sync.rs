@@ -210,12 +210,106 @@ fn a_rejected_mode_is_not_retried_until_something_changes() {
     assert_eq!(rig.desktop.switches(), 2);
 }
 
-#[test]
-fn lasting_layout_damage_is_not_repeated() {
+/// Panel next to an external monitor.
+fn docked() -> Vec<FakeOutput> {
     let mut outputs = panel();
     outputs.push(output("HDMI-A-1", &[(2560, 1440, 143_856)], 0));
     outputs[1].x = 1920;
-    let mut rig = Rig::new(outputs);
+    outputs
+}
+
+/// The desktop stops answering right after setter number `after`.
+fn silent_rig(reaction: Reaction, after: u32) -> Rig {
+    let mut rig = Rig::new(docked());
+    rig.desktop.edit(|s| (s.reaction, s.break_after) = (reaction, Some(after)));
+    let report = rig.poll().unwrap();
+    assert_eq!((report.status, &report.observed), (DisplaySyncStatus::Failed, &None));
+    rig
+}
+
+#[test]
+fn an_unverified_switch_is_settled_when_the_desktop_answers_again() {
+    for (reaction, after, status, setters) in [
+        (Reaction::Obey, 1, DisplaySyncStatus::Applied, 1),
+        (Reaction::Ignore, 1, DisplaySyncStatus::Failed, 1),
+        (Reaction::DisplaceOther, 1, DisplaySyncStatus::Reverted, 2),
+        (Reaction::Disable, 1, DisplaySyncStatus::Reverted, 2),
+    ] {
+        let mut rig = silent_rig(reaction, after);
+        let before = rig.desktop.edit(|s| s.commands.len());
+        rig.run(600);
+        let attempts = rig.desktop.edit(|s| s.commands.len()) - before;
+        assert!((3..=30).contains(&attempts), "backoff: {attempts}");
+
+        rig.desktop.edit(|s| s.break_after = None);
+        let report = rig.run(400).unwrap();
+        let first = if status == DisplaySyncStatus::Applied {
+            DisplaySyncStatus::AlreadyActive // reported again 30 s later
+        } else {
+            status
+        };
+        assert_eq!(report.status, first, "{reaction:?} {:?}", report.reason);
+        assert_eq!(rig.desktop.switches(), setters, "{reaction:?}");
+        let mut expected = docked();
+        if status == DisplaySyncStatus::Applied {
+            expected[0].current = 1;
+        }
+        assert_eq!(rig.desktop.outputs(), expected, "{reaction:?}");
+    }
+}
+
+#[test]
+fn an_undo_is_not_sent_twice() {
+    let mut rig = silent_rig(Reaction::PinOther, 2);
+    rig.desktop.edit(|s| s.break_after = None);
+    let report = rig.run(60).unwrap();
+    assert_eq!(report.status, DisplaySyncStatus::Failed);
+    assert!(report.reason.unwrap().contains("HDMI-A-1: konum"));
+    assert_eq!(rig.desktop.switches(), 2);
+}
+
+#[test]
+fn an_unverified_switch_is_dropped_when_the_connections_changed() {
+    let mut rig = silent_rig(Reaction::DisplaceOther, 1);
+    rig.desktop.edit(|s| {
+        s.break_after = None;
+        s.outputs.truncate(1);
+    });
+    let report = rig.run(10).unwrap();
+    assert!(report.reason.unwrap().contains("bağlantıları değişti"));
+    assert_eq!(rig.desktop.switches(), 1);
+}
+
+#[test]
+fn an_unverified_external_switch_is_settled_too() {
+    let mut rig = Rig::new(docked());
+    rig.request.config.external_connectors = vec!["HDMI-A-1".to_string()];
+    rig.desktop.edit(|s| {
+        s.outputs[1].modes.push((2560, 1440, 60_000));
+        (s.outputs[0].current, s.reaction, s.break_after) = (1, Reaction::Disable, Some(1));
+    });
+    rig.poll();
+    rig.desktop.edit(|s| s.break_after = None);
+    let report = rig.run(10).unwrap();
+    assert_eq!(report.status, DisplaySyncStatus::AlreadyActive);
+    assert!(report.reason.unwrap().contains("HDMI-A-1: "));
+    assert!(rig.desktop.outputs()[1].enabled);
+    assert_eq!(rig.desktop.mhz("HDMI-A-1"), 143_856);
+}
+
+#[test]
+fn an_unverified_switch_is_settled_without_the_daemon() {
+    let mut rig = silent_rig(Reaction::Disable, 1);
+    rig.desktop.edit(|s| s.break_after = None);
+    rig.sync.finish_pending(rig.now + Duration::from_secs(1));
+    assert_eq!(rig.desktop.switches(), 1, "backoff ignored");
+    rig.sync.finish_pending(rig.now + Duration::from_secs(10));
+    assert_eq!(rig.desktop.outputs(), docked());
+}
+
+#[test]
+fn lasting_layout_damage_is_not_repeated() {
+    let mut rig = Rig::new(docked());
     rig.desktop.edit(|s| s.reaction = Reaction::PinOther);
     let report = rig.poll().unwrap();
     assert_eq!(report.status, DisplaySyncStatus::Failed);

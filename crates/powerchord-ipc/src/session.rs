@@ -55,6 +55,7 @@ impl DisplaySessionClient {
 
     pub fn step_at(&mut self, now: Instant) -> Option<DisplayReport> {
         let Ok(IpcResponse::Ok { snapshot }) = (self.send)(&IpcRequest::GetSnapshot) else {
+            self.sync.finish_pending(now);
             return None;
         };
         if snapshot.tick_count < self.last_tick {
@@ -64,7 +65,10 @@ impl DisplaySessionClient {
         }
         self.last_tick = snapshot.tick_count;
 
-        let request = SyncRequest::from_snapshot(&snapshot)?;
+        let Some(request) = SyncRequest::from_snapshot(&snapshot) else {
+            self.sync.finish_pending(now);
+            return None;
+        };
         let report = self.sync.poll(now, &request)?;
         if self.daemon_accepts_reports {
             let message = IpcRequest::ReportDisplay {
@@ -218,6 +222,60 @@ mod tests {
             assert!(client.step_at(start + Duration::from_secs(60 * minute)).is_some());
         }
         assert_eq!(daemon.lock().unwrap().reports, 1, "kept sending a rejected request");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Panel that turns off when its mode is set, while the tool stops answering.
+    #[derive(Clone)]
+    struct Fragile(Arc<Mutex<(bool, bool)>>);
+
+    impl CommandRunner for Fragile {
+        fn run(&self, command: &CommandSpec) -> Result<CommandOutput, String> {
+            let mut state = self.0.lock().unwrap();
+            let (on, silent) = &mut *state;
+            if *silent {
+                return Err("timeout".to_string());
+            }
+            if command.args.iter().any(|arg| arg == "mode") {
+                *on = command.args.iter().any(|arg| arg == "enable");
+                *silent = !*on;
+            }
+            Panel(Arc::new(Mutex::new(165_000)))
+                .run(&CommandSpec::new("swaymsg", ["-t"]))
+                .map(|mut output| {
+                    output.stdout = output.stdout.replace("true", &on.to_string());
+                    output
+                })
+        }
+        fn pause(&self, _: Duration) {}
+    }
+
+    #[test]
+    fn an_open_switch_is_undone_although_the_daemon_is_gone() {
+        let dir = std::env::temp_dir().join(format!("powerchord-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(Mutex::new((true, false)));
+        let sync = SessionSync::new(
+            DesktopSession::Supported(DisplayBackendKind::Sway),
+            Box::new(Fragile(Arc::clone(&state))),
+            Box::new(Still),
+            WriterLock::in_dir(&dir),
+        );
+        let mut daemon = Some(Daemon::new(true));
+        let mut client = DisplaySessionClient::new(sync, move |request| {
+            let answer = daemon.as_mut().map(|d| d.answer(request));
+            if matches!(request, IpcRequest::ReportDisplay { .. }) {
+                daemon = None;
+            }
+            answer.ok_or_else(|| std::io::Error::other("gone").into())
+        });
+        let start = Instant::now();
+        client.step_at(start).unwrap();
+        assert_eq!(*state.lock().unwrap(), (false, true));
+
+        state.lock().unwrap().1 = false;
+        assert_eq!(client.step_at(start + Duration::from_secs(10)), None);
+        assert!(state.lock().unwrap().0, "the panel stays off");
         let _ = std::fs::remove_dir_all(dir);
     }
 

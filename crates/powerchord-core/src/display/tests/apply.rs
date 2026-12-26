@@ -269,3 +269,28 @@ fn external_connectors_change_only_when_named() {
         assert_eq!(desktop.switches(), 2);
     }
 }
+
+#[test]
+fn an_old_answer_does_not_settle_a_switch() {
+    /// Answers one query after the switch, which still shows the old mode, and then hangs.
+    struct Fading(FakeDesktop);
+    impl CommandRunner for Fading {
+        fn run(&self, command: &CommandSpec) -> Result<CommandOutput, String> {
+            let result = self.0.run(command);
+            self.0.edit(|s| s.broken = s.queries == 2);
+            result
+        }
+        fn pause(&self, _: std::time::Duration) {}
+    }
+    for kind in ALL_BACKENDS {
+        let runner = Fading(FakeDesktop::new(kind, dual()).reacting(Reaction::Delay(1)));
+        let outcome = apply_refresh(kind, &runner, 165, &DisplayConfig::default()).unwrap();
+        assert_eq!(outcome.status, DisplaySyncStatus::Failed);
+        let pending = outcome.pending.expect("the mode may still change");
+
+        runner.0.edit(|s| s.broken = false);
+        let outcome = settle_switch(kind, &runner.0, pending);
+        assert_eq!(outcome.status, DisplaySyncStatus::Applied, "{kind:?}");
+        assert_eq!(runner.0.switches(), 1);
+    }
+}

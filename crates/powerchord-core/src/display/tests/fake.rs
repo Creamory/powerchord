@@ -112,6 +112,8 @@ pub struct State {
     pub switches: u32,
     pub queries: u32,
     pub broken: bool,
+    /// The tool stops answering after this many setters.
+    pub break_after: Option<u32>,
     pub lid_closed: bool,
     pending: Option<(u32, usize, usize)>,
 }
@@ -133,6 +135,7 @@ impl FakeDesktop {
                 switches: 0,
                 queries: 0,
                 broken: false,
+                break_after: None,
                 lid_closed: false,
                 pending: None,
             })),
@@ -440,7 +443,7 @@ impl CommandRunner for FakeDesktop {
             _ => "xrandr",
         };
         assert_eq!(command.program, expected, "probed a foreign tool");
-        if state.broken {
+        if state.broken || state.break_after.is_some_and(|n| state.switches >= n) {
             return Err(format!("{expected} zaman aşımına uğradı"));
         }
         let ok = |stdout: &str| {

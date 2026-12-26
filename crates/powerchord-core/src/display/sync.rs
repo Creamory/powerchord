@@ -9,7 +9,8 @@
 //! requested rate changes, e.g. by switching to a profile with another rate.
 //!
 //! A rejected switch is not repeated before the request or the topology changes. Only failures
-//! to *read* the desktop are retried, with exponential backoff.
+//! to *read* the desktop are retried, with exponential backoff. If the desktop stops answering
+//! right after a switch, that switch is confirmed or undone before anything else happens.
 
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -19,8 +20,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{
-    apply_refresh, internal_panel, matches_nominal, query_outputs, ApplyOutcome, CommandRunner,
-    DesktopSession, DisplayBackendKind, DisplayConfig, DisplayOutput, DisplayReport, DisplaySyncStatus,
+    apply_refresh, internal_panel, is_internal_panel_name, matches_nominal, query_outputs,
+    settle_switch, ApplyOutcome, CommandRunner, DesktopSession, DisplayBackendKind, DisplayConfig,
+    DisplayOutput, DisplayReport, DisplaySyncStatus, PendingSwitch,
 };
 use crate::telemetry::SystemSnapshot;
 
@@ -260,6 +262,10 @@ pub struct SessionSync {
     seen: Option<Seen>,
     /// Outcome of the last attempt; stays valid while the mode does not change.
     last: Option<ApplyOutcome>,
+    /// Rate `last` was about.
+    last_target: u16,
+    /// Switch that still has to be confirmed or undone, and when to try.
+    pending: Option<(PendingSwitch, Instant)>,
 }
 
 impl SessionSync {
@@ -283,6 +289,8 @@ impl SessionSync {
             user_override: false,
             seen: None,
             last: None,
+            last_target: 0,
+            pending: None,
         }
     }
 
@@ -291,16 +299,44 @@ impl SessionSync {
         self.observe_at = None;
     }
 
+    /// Settles an open switch while there is no request, e.g. because the daemon is gone.
+    /// [`Self::poll`] does the same by itself.
+    pub fn finish_pending(&mut self, now: Instant) {
+        if self.pending.is_none() {
+            return;
+        }
+        if !self.lock.hold() {
+            self.start_over();
+        } else if self.settle(now).is_some() {
+            self.observe_at = None;
+        }
+    }
+
+    fn start_over(&mut self) {
+        self.request = None;
+        self.last_topology = None;
+        // The new writer has looked at the desktop since; the old state is not ours to restore.
+        self.pending = None;
+    }
+
+    fn next_retry(&mut self, now: Instant) -> Instant {
+        let delay = Duration::from_secs(5 << self.failures.min(6)).min(MAX_RETRY_DELAY);
+        self.failures += 1;
+        now + delay
+    }
+
     /// One cheap step; call it every second or two. Returns a report whenever the desktop was
     /// looked at, and `None` when there was nothing to do or another client is the writer.
     pub fn poll(&mut self, now: Instant, request: &SyncRequest) -> Option<DisplayReport> {
         if !self.lock.hold() {
             // Start over if the lock becomes available: the state below would be outdated.
-            self.request = None;
-            self.last_topology = None;
+            self.start_over();
             return None;
         }
         self.note_changes(now, request);
+        if self.pending.is_some() {
+            return self.settle(now);
+        }
 
         if self.apply_at.is_some_and(|at| now < at) {
             return None;
@@ -315,11 +351,12 @@ impl SessionSync {
             return Some(self.unsupported_report(request));
         };
         let result = if apply && wants_switch(request) && !self.user_override {
-            self.apply(backend, request)
+            self.apply(backend, now, request)
         } else {
             self.observe(backend, now, request)
         };
         match result {
+            Ok(report) if self.pending.is_some() => Some(report),
             Ok(report) => {
                 self.failures = 0;
                 let recheck = std::mem::take(&mut self.recheck);
@@ -327,11 +364,10 @@ impl SessionSync {
                 Some(report)
             }
             Err(reason) => {
-                let delay = Duration::from_secs(5 << self.failures.min(6)).min(MAX_RETRY_DELAY);
-                self.failures += 1;
-                self.observe_at = Some(now + delay);
+                let retry = self.next_retry(now);
+                self.observe_at = Some(retry);
                 if apply {
-                    self.apply_at = Some(now + delay);
+                    self.apply_at = Some(retry);
                 }
                 Some(DisplayReport::new(
                     backend,
@@ -361,36 +397,65 @@ impl SessionSync {
             self.failures = 0;
             // The compositor may pick another mode by itself now; that is not a manual change.
             self.seen = None;
+            if let Some((_, at)) = &mut self.pending {
+                *at = now + SETTLE;
+            }
         }
         self.last_topology = Some(topology);
+    }
+
+    /// Tries to confirm or undo the open switch, if it is time.
+    fn settle(&mut self, now: Instant) -> Option<DisplayReport> {
+        let backend = self.session.backend();
+        let (switch, _) = self.pending.take_if(|(_, at)| now >= *at)?;
+        let name = switch.name.clone();
+        let mut outcome = settle_switch(backend, self.runner.as_ref(), switch);
+        if let Some(panel) = self.last.as_ref().filter(|_| !is_internal_panel_name(&name)) {
+            // About an external connector; the panel's own result stands.
+            outcome = ApplyOutcome {
+                status: panel.status,
+                reason: panel.reason.clone(),
+                selected: panel.selected.clone(),
+                external: vec![(name, outcome.status, outcome.reason)],
+                ..outcome
+            };
+        }
+        let report = self.conclude(backend, now, outcome);
+        if self.pending.is_none() {
+            self.failures = 0;
+            self.observe_at = Some(now + OBSERVE_INTERVAL);
+        }
+        Some(report)
     }
 
     fn apply(
         &mut self,
         backend: DisplayBackendKind,
+        now: Instant,
         request: &SyncRequest,
     ) -> Result<DisplayReport, String> {
-        let mut outcome = apply_refresh(
+        let outcome = apply_refresh(
             backend,
             self.runner.as_ref(),
             request.target_hz,
             &request.config,
         )?;
-        for (name, status, reason) in &outcome.external {
-            if let Some(reason) = reason.as_ref().filter(|_| {
-                !matches!(
-                    status,
-                    DisplaySyncStatus::Applied | DisplaySyncStatus::AlreadyActive
-                )
-            }) {
-                let text = outcome.reason.get_or_insert_with(String::new);
-                if !text.is_empty() {
-                    text.push_str("; ");
-                }
-                text.push_str(&format!("{name}: {reason}"));
-            }
-        }
-        let mut report = DisplayReport::from_outcome(backend, request.target_hz, &outcome);
+        self.last_target = request.target_hz;
+        Ok(self.conclude(backend, now, outcome))
+    }
+
+    /// Remembers what was done and what is still open, and puts it into a report.
+    fn conclude(
+        &mut self,
+        backend: DisplayBackendKind,
+        now: Instant,
+        mut outcome: ApplyOutcome,
+    ) -> DisplayReport {
+        self.pending = outcome
+            .pending
+            .take()
+            .map(|switch| (switch, self.next_retry(now)));
+        let mut report = DisplayReport::from_outcome(backend, self.last_target, &outcome);
         self.seen = None;
         if !outcome.outputs.is_empty() {
             let panel = internal_panel(&outcome.outputs).ok().cloned();
@@ -403,7 +468,7 @@ impl SessionSync {
             });
         }
         self.last = Some(outcome);
-        Ok(report.reconciled())
+        report.reconciled()
     }
 
     fn observe(

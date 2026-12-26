@@ -13,6 +13,21 @@ use super::{
 /// Compositors apply modes asynchronously; allow about two seconds before giving up.
 const READ_BACK_ATTEMPTS: u32 = 10;
 const READ_BACK_INTERVAL: Duration = Duration::from_millis(200);
+/// Queries in a row that may fail before the desktop counts as unresponsive.
+const MAX_QUERY_ERRORS: u32 = 3;
+
+/// A switch whose effect could not be read because the desktop stopped answering. The state
+/// from before is kept until [`settle_switch`] can confirm the switch or undo it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingSwitch {
+    pub name: String,
+    before: Vec<DisplayOutput>,
+    target: DisplayMode,
+    /// First thing that went wrong.
+    problem: Option<String>,
+    /// Set once the undo was sent: the mode to be read back. It is not sent again.
+    undone_to: Option<DisplayMode>,
+}
 
 /// Result of one attempt to satisfy a requested rate on one output.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +40,8 @@ pub struct ApplyOutcome {
     pub outputs: Vec<DisplayOutput>,
     /// Outcome per opted-in external connector.
     pub external: Vec<(String, DisplaySyncStatus, Option<String>)>,
+    /// Unfinished business; nothing else may be switched before it is settled.
+    pub pending: Option<PendingSwitch>,
 }
 
 type Parser = fn(&str) -> Result<Vec<DisplayOutput>, String>;
@@ -148,6 +165,7 @@ fn read_back(
         outputs: None,
         problem: Some("sonuç geri okunamadı".to_string()),
     };
+    let mut errors = 0;
     for attempt in 0..attempts {
         if attempt > 0 {
             runner.pause(READ_BACK_INTERVAL);
@@ -155,10 +173,17 @@ fn read_back(
         let after = match query_outputs(backend, runner) {
             Ok(after) => after,
             Err(err) => {
+                errors += 1;
+                // An earlier answer may be outdated by now.
+                result.outputs = None;
                 result.problem = Some(format!("sonuç geri okunamadı: {err}"));
+                if errors == MAX_QUERY_ERRORS {
+                    break;
+                }
                 continue;
             }
         };
+        errors = 0;
         let current = find(&after, name).and_then(|o| o.current.as_ref());
         result.problem = if !current.is_some_and(|c| c.same_mode(mode)) {
             Some(match current {
@@ -185,81 +210,139 @@ fn switch_and_verify(
     runner: &dyn CommandRunner,
     before: Vec<DisplayOutput>,
     name: &str,
-    mode: DisplayMode,
+    target: DisplayMode,
 ) -> ApplyOutcome {
-    let outcome = |status, reason, outputs| ApplyOutcome {
+    let not_sent = |status, reason, outputs| ApplyOutcome {
         status,
         reason,
-        selected: Some(mode.clone()),
+        selected: Some(target.clone()),
         outputs,
         external: Vec::new(),
+        pending: None,
     };
-    let Some(old) = find(&before, name).cloned() else {
-        return outcome(DisplaySyncStatus::Failed, None, before);
+    let Some(old) = find(&before, name) else {
+        return not_sent(DisplaySyncStatus::Failed, None, before);
     };
-    let command = match plan_switch(backend, runner, &old, &mode) {
+    let command = match plan_switch(backend, runner, old, &target) {
         Ok(command) => command,
-        Err(reason) => return outcome(DisplaySyncStatus::Kept, Some(reason), before),
+        Err(reason) => return not_sent(DisplaySyncStatus::Kept, Some(reason), before),
     };
 
     // The tool's own verdict is unreliable in both directions, so the state decides.
-    let verdict = run_switch(backend, runner, &command);
-    let attempts = if verdict.is_ok() { READ_BACK_ATTEMPTS } else { 2 };
-    let result = read_back(backend, runner, &before, name, &mode, attempts);
-    let Some(problem) = result.problem else {
-        let outputs = result.outputs.unwrap_or_default();
-        return outcome(DisplaySyncStatus::Applied, None, outputs);
+    let problem = run_switch(backend, runner, &command).err();
+    let attempts = if problem.is_none() { READ_BACK_ATTEMPTS } else { 2 };
+    let switch = PendingSwitch {
+        name: name.to_string(),
+        before,
+        target,
+        problem,
+        undone_to: None,
     };
-    let mut reason = match verdict {
-        Err(err) => err,
-        Ok(()) => problem,
+    verify_or_undo(backend, runner, switch, attempts)
+}
+
+/// Finishes a switch that was left open because the desktop did not answer.
+pub fn settle_switch(
+    backend: DisplayBackendKind,
+    runner: &dyn CommandRunner,
+    switch: PendingSwitch,
+) -> ApplyOutcome {
+    verify_or_undo(backend, runner, switch, MAX_QUERY_ERRORS)
+}
+
+/// Confirms the switch, or undoes it once and confirms that.
+fn verify_or_undo(
+    backend: DisplayBackendKind,
+    runner: &dyn CommandRunner,
+    mut switch: PendingSwitch,
+    mut attempts: u32,
+) -> ApplyOutcome {
+    let outcome = |switch: &PendingSwitch, status, reason, outputs| ApplyOutcome {
+        status,
+        reason,
+        selected: Some(switch.target.clone()),
+        outputs,
+        external: Vec::new(),
+        pending: None,
     };
-    let Some(after) = result.outputs else {
-        return outcome(DisplaySyncStatus::Failed, Some(reason), Vec::new());
+    let unanswered = |switch: PendingSwitch, problem: String| {
+        let reason = format!("{problem}; masaüstü yanıt verince sonuç doğrulanacak");
+        let mut open = outcome(&switch, DisplaySyncStatus::Failed, Some(reason), Vec::new());
+        open.pending = Some(switch);
+        open
     };
-    if !same_connections(&before, &after) {
-        // A cable moved meanwhile. The caller re-evaluates the new topology.
+    // A cable moved meanwhile. The caller re-evaluates the new topology.
+    let rewired = |switch: &PendingSwitch, after| {
         let reason = "değişiklik sırasında ekran bağlantıları değişti".to_string();
-        return outcome(DisplaySyncStatus::Failed, Some(reason), after);
-    }
-    if side_effect(&before, &after, "").is_none() {
-        // Rejected without any effect: nothing to undo.
-        return outcome(DisplaySyncStatus::Failed, Some(reason), after);
-    }
+        outcome(switch, DisplaySyncStatus::Failed, Some(reason), after)
+    };
 
-    if is_internal_panel_name(name)
-        && find(&after, name).is_some_and(|panel| !panel.enabled)
-        && runner.lid_closed()
-    {
-        let reason = KeepReason::PanelDisabled.to_string();
-        return outcome(DisplaySyncStatus::Kept, Some(reason), after);
-    }
+    let mode = match switch.undone_to.clone() {
+        Some(mode) => mode,
+        None => {
+            let PendingSwitch { name, before, target, .. } = &switch;
+            let result = read_back(backend, runner, before, name, target, attempts);
+            let Some(after) = result.outputs else {
+                return unanswered(switch, result.problem.unwrap_or_default());
+            };
+            let Some(problem) = result.problem else {
+                return outcome(&switch, DisplaySyncStatus::Applied, None, after);
+            };
+            if !same_connections(before, &after) {
+                return rewired(&switch, after);
+            }
+            let reason = switch.problem.clone().unwrap_or(problem);
+            if side_effect(before, &after, "").is_none() {
+                // Rejected without any effect: nothing to undo.
+                return outcome(&switch, DisplaySyncStatus::Failed, Some(reason), after);
+            }
+            if is_internal_panel_name(name)
+                && find(&after, name).is_some_and(|panel| !panel.enabled)
+                && runner.lid_closed()
+            {
+                let reason = KeepReason::PanelDisabled.to_string();
+                return outcome(&switch, DisplaySyncStatus::Kept, Some(reason), after);
+            }
 
-    let undo = match plan_undo(backend, runner, &before, &after, name) {
-        Ok(undo) => undo,
-        Err(why) => {
-            reason.push_str(&format!("; {why}"));
-            return outcome(DisplaySyncStatus::Failed, Some(reason), after);
+            let undo = match plan_undo(backend, runner, before, &after, name) {
+                Ok(undo) => undo,
+                Err(why) => {
+                    let reason = Some(format!("{reason}; {why}"));
+                    return outcome(&switch, DisplaySyncStatus::Failed, reason, after);
+                }
+            };
+            attempts = READ_BACK_ATTEMPTS;
+            let mut sent = true;
+            for command in &undo.commands {
+                if run_switch(backend, runner, command).is_err() {
+                    sent = false;
+                    attempts = 2;
+                }
+            }
+            switch.problem = Some(reason);
+            // An undo that failed may be repeated, but only if its effect cannot be read either.
+            switch.undone_to = sent.then(|| undo.mode.clone());
+            undo.mode
         }
     };
-    let mut attempts = READ_BACK_ATTEMPTS;
-    for command in &undo.commands {
-        if run_switch(backend, runner, command).is_err() {
-            attempts = 2;
-        }
+
+    let restored = read_back(backend, runner, &switch.before, &switch.name, &mode, attempts);
+    let reason = switch.problem.clone().unwrap_or_default();
+    let Some(outputs) = restored.outputs else {
+        let problem = format!("{reason}; {}", restored.problem.unwrap_or_default());
+        return unanswered(switch, problem);
+    };
+    if !same_connections(&switch.before, &outputs) {
+        return rewired(&switch, outputs);
     }
-    let restored = read_back(backend, runner, &before, name, &undo.mode, attempts);
-    let outputs = restored.outputs.unwrap_or_default();
-    match restored.problem {
-        None => {
-            reason.push_str("; önceki moda dönüldü");
-            outcome(DisplaySyncStatus::Reverted, Some(reason), outputs)
-        }
-        Some(problem) => {
-            reason.push_str(&format!("; geri alma tamamlanamadı ({problem})"));
-            outcome(DisplaySyncStatus::Failed, Some(reason), outputs)
-        }
-    }
+    let (status, end) = match restored.problem {
+        None => (DisplaySyncStatus::Reverted, "önceki duruma dönüldü".to_string()),
+        Some(problem) => (
+            DisplaySyncStatus::Failed,
+            format!("geri alma tamamlanamadı ({problem})"),
+        ),
+    };
+    outcome(&switch, status, Some(format!("{reason}; {end}")), outputs)
 }
 
 fn apply_to(
@@ -296,6 +379,7 @@ fn kept(
         selected: output.filter(|_| active).and_then(|o| o.current),
         outputs,
         external: Vec::new(),
+        pending: None,
     }
 }
 
@@ -313,12 +397,16 @@ pub fn apply_refresh(
         Err(reason) => kept(reason, None, outputs),
     };
     for name in &config.external_connectors {
+        if outcome.pending.is_some() {
+            break;
+        }
         let eligible =
             find(&outcome.outputs, name).is_some_and(|o| o.is_active() && !o.is_internal());
         if eligible {
             let outputs = std::mem::take(&mut outcome.outputs);
             let result = apply_to(backend, runner, outputs, name, target_hz, config);
             outcome.outputs = result.outputs;
+            outcome.pending = result.pending;
             outcome
                 .external
                 .push((name.clone(), result.status, result.reason));

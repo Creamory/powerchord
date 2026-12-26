@@ -122,12 +122,16 @@ impl DisplayReport {
         requested_hz: u16,
         outcome: &ApplyOutcome,
     ) -> Self {
-        let mut report = Self::new(
-            backend,
-            requested_hz,
-            outcome.status,
-            outcome.reason.as_deref(),
-        );
+        let mut reasons: Vec<String> = outcome.reason.iter().cloned().collect();
+        for (name, status, reason) in &outcome.external {
+            use DisplaySyncStatus::{AlreadyActive, Applied};
+            if let Some(reason) = reason.as_ref().filter(|_| !matches!(status, Applied | AlreadyActive))
+            {
+                reasons.push(format!("{name}: {reason}"));
+            }
+        }
+        let reason = (!reasons.is_empty()).then(|| reasons.join("; "));
+        let mut report = Self::new(backend, requested_hz, outcome.status, reason.as_deref());
         report.selected_mhz = outcome.selected.as_ref().map(|m| m.refresh_mhz);
         report
     }

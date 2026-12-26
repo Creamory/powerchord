@@ -26,7 +26,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-pub use apply::{apply_refresh, plan_switch, query_outputs, ApplyOutcome};
+pub use apply::{
+    apply_refresh, plan_switch, query_outputs, settle_switch, ApplyOutcome, PendingSwitch,
+};
 pub use policy::{decide, internal_panel, matches_nominal, Decision, DisplayConfig, KeepReason};
 pub use report::{
     DisplayReport, DisplayReportSlot, DisplaySyncStatus, DisplayTelemetry, ObservedMode,
