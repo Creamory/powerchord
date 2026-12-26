@@ -619,7 +619,8 @@ fn releasing_a_listed_process_requires_the_same_process() {
     b.tick();
     assert!(b.confirm_dgpu_process(4_000_000, seen).is_err());
     b.confirm_dgpu_process(4_000_000, Some(900)).unwrap();
-    b.confirm_dgpu_process(4_000_000, None).unwrap();
+    // A client that cannot say which process it means.
+    assert!(b.confirm_dgpu_process(4_000_000, None).is_err());
 }
 
 #[test]

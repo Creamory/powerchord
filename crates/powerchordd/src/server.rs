@@ -390,8 +390,9 @@ mod tests {
             let stale = IpcRequest::ReleaseDgpuProcess { pid, start_time: Some(1) };
             assert!(matches!(ask(&daemon, uid, &stale).await, IpcResponse::Error { .. }));
         }
-        let from_old_client = IpcRequest::ReleaseDgpuProcess { pid, start_time: None };
-        let after = snapshot(ask(&daemon, ALICE, &from_old_client).await);
+        // Simulated processes have no start time.
+        let shown = IpcRequest::ReleaseDgpuProcess { pid, start_time: None };
+        let after = snapshot(ask(&daemon, ALICE, &shown).await);
         assert!(after.telemetry.dgpu_processes.is_empty());
     }
 
