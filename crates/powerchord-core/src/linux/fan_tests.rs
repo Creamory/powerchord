@@ -236,6 +236,13 @@ fn the_laptop_gpu_fan_follows_the_built_in_gpu_and_no_other() {
     assert_eq!(gpu_fan(&fans), duty(95.0));
     let shown = b.snapshot().telemetry;
     assert_eq!(shown.gpu_temp_c, 41.0, "the GPU on display stays the selected one");
+    assert!(b.nvml.is_none(), "an open driver keeps GPUs awake");
+    driver.asked.lock().unwrap().clear();
+    for _ in 0..60 {
+        b.tick();
+    }
+    let asked = driver.asked.lock().unwrap().iter().filter(|bdf| *bdf == EXTERNAL).count();
+    assert!((1..=5).contains(&asked), "no curve needs the external one: {asked} looks");
 
     // Its own state counts, not that of the external one.
     write_file(&pci.join("power/runtime_status"), "suspended");
@@ -274,6 +281,26 @@ fn the_laptop_gpu_fan_follows_the_built_in_gpu_and_no_other() {
     driver.asked.lock().unwrap().clear();
     b.tick();
     assert!(!driver.asked.lock().unwrap().iter().any(|bdf| bdf == GPU));
+}
+
+#[test]
+fn the_built_in_gpu_is_read_through_its_own_sensors_as_often_as_a_curve_needs_it() {
+    let t = cpu_tree("built-in-hwmon");
+    plug_in(&t, "card5", EXTERNAL, true);
+    let (mut b, fans) = with_fans(&t);
+    b.config.active_profile_mut().fan_mode = FanMode::Custom;
+    let pci = plug_in(&t, "card1", GPU, false);
+    let hwmon = t.sys.join("class/hwmon/hwmon3");
+    write_file(&hwmon.join("name"), "nouveau");
+    write_file(&hwmon.join("temp1_input"), "95000");
+    std::os::unix::fs::symlink(&pci, hwmon.join("device")).unwrap();
+    b.tick();
+    assert_eq!(b.dgpu_bdf.as_deref(), Some(EXTERNAL));
+    let hot = FanCurveState::default().evaluate(&b.config.active_profile().gpu_fan_curve, 95.0);
+    for _ in 0..20 {
+        b.tick();
+        assert_eq!(fans.state().current.unwrap().gpu, Some(hot));
+    }
 }
 
 #[test]
@@ -562,6 +589,23 @@ fn full_speed_that_could_not_be_put_back_is_retried() {
     fans.state().refuses_manual_speeds = false;
     b.tick();
     assert_eq!(fans.state().current, Some(FanCommand::FIRMWARE));
+    b.set_chord_hold(Some(ChordId::Low)).unwrap();
+    assert_eq!(fans.state().current, Some(FanCommand::FIRMWARE));
+}
+
+#[test]
+fn full_speed_can_be_ended_where_it_was_set_even_if_the_loop_cannot_keep_up() {
+    let t = cpu_tree("turbo-stall");
+    let (mut b, fans) = with_fans(&t);
+    let clock = Seconds::default();
+    b.clock = Box::new(clock.clone());
+    b.tick();
+    fans.state().current = Some(FanCommand::MAX);
+    b.tick();
+    *clock.0.lock().unwrap() += 60;
+    fans.state().current = Some(FanCommand::FIRMWARE);
+    b.run_cooling(None).unwrap();
+    assert_eq!(fans.state().current, Some(FanCommand::FIRMWARE));
 }
 
 #[test]
@@ -756,7 +800,14 @@ fn a_handover_that_fails_is_retried_by_the_guard() {
     fs::remove_dir(&path).unwrap();
     write_file(&path, "40,40\n");
     drop(watch);
-    eventually("the next attempt", || fan_speed(&t) == "0,0" && b.fan_guard.is_idle());
+    let handed_over = || fan_speed(&t) == "0,0" && b.fan_guard.is_idle();
+    eventually("the next attempt", handed_over);
+
+    // The thread has nothing to wait for now, and has to notice the next speed.
+    let watch = b.fan_guard.watch();
+    write_file(&path, "40,40\n");
+    watch.finish(true);
+    eventually("the next lease ends", handed_over);
 }
 
 #[test]

@@ -1267,6 +1267,10 @@ fn the_fan_of_every_idle_gpu_is_read_rarely() {
     let idle = looks(&mut b, 60);
     assert!((1..=2).contains(&idle), "{idle} looks");
 
+    // Any change of the GPUs starts over.
+    add_nvidia(&t, "card5", OTHER, "suspended");
+    assert_eq!(looks(&mut b, 5), 1);
+
     let status = pci.join("power/runtime_status");
     write_file(&status, "suspended");
     assert_eq!(looks(&mut b, 5), 0);

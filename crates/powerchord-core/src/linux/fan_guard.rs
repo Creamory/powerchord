@@ -130,7 +130,7 @@ fn run(shared: &Shared, sysfs_root: &Path) {
             }
             Some(_) => {
                 let result = hand_over_fans(sysfs_root);
-                state.handed_over |= !matches!(result, Ok(HandOver::FullSpeed));
+                state.handed_over = true;
                 state.expires = result.is_err().then(|| Instant::now() + RETRY);
                 match result {
                     Ok(HandOver::Firmware) => {

@@ -222,9 +222,6 @@ impl LinuxStandardBackend {
         let gpus_changed = ids(&gpus) != ids(&self.power.gpus);
         let found = gpus.iter().find(|g| g.selected).cloned();
         self.power.gpus = gpus;
-        if gpus_changed {
-            self.power.other_polls.clear();
-        }
 
         let removed_by_us = found.is_none()
             && self.config.allow_pcie_remove
@@ -236,6 +233,7 @@ impl LinuxStandardBackend {
             if gpus_changed {
                 self.close_nvml();
                 self.power.gpu_poll.reset();
+                self.power.other_polls.clear();
                 self.device.dgpu_model = dgpu_model_label(found.as_ref());
             }
             let fan_gpu = built_in_gpu(&self.power.gpus);
@@ -245,7 +243,6 @@ impl LinuxStandardBackend {
                 // next look.
                 self.fan_gpu_power = GpuPower::Absent;
                 self.gpu_temp_now = SensorSample::default();
-                self.cooling.reset_curves();
             }
             self.power.fan_gpu = fan_gpu;
             self.dgpu_bdf = found.as_ref().map(|g| g.bdf.clone());
