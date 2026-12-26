@@ -1123,6 +1123,7 @@ impl HardwareBackend for LinuxStandardBackend {
         }
         self.tick_count += 1;
         let resumed = self.resume.poll(self.clock.as_ref());
+        self.power.collect_wifi_outcome();
         self.refresh_telemetry();
         let hardware_changed = self.sensor_tracker.take_device_change();
         self.find_late_vendor(resumed || hardware_changed);
@@ -1139,6 +1140,9 @@ impl HardwareBackend for LinuxStandardBackend {
 
     fn shutdown(&mut self) -> Result<(), CoreError> {
         self.stopping = true;
+        if let Some(wifi) = &mut self.power.wifi {
+            wifi.stop();
+        }
         let fans = match self.vendor.as_deref_mut() {
             Some(ext) => self.cooling.shutdown(ext, self.read_only),
             None => Ok(()),

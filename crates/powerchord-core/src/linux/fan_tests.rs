@@ -6,6 +6,8 @@ use crate::fan::{FanCommand, FanCurveState};
 use crate::gpu::VENDOR_NVIDIA;
 use crate::gpu_power::{PowerLimitError, PowerLimits};
 use crate::testutil::{add_card, write_file, TempTree};
+use crate::wifi::WifiPowerSave;
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const GPU: &str = "0000:01:00.0";
@@ -182,4 +184,49 @@ fn an_interface_that_refuses_writes_is_not_a_capability_but_still_retried() {
     fans.state().refuses_writes = false;
     b.tick();
     assert!(b.capabilities().has_custom_fan_curve && b.capabilities().has_independent_fans);
+}
+
+#[test]
+fn a_hanging_wifi_tool_stops_neither_cooling_nor_shutdown() {
+    let t = cpu_tree("hanging-iw");
+    fs::create_dir_all(t.sys.join("class/net/wlan0/wireless")).unwrap();
+    let (mut b, fans) = with_fans(&t);
+    let (started, calls) = channel();
+    let (release, gate) = channel::<()>();
+    let hanging = Mutex::new((started, gate));
+    let iw = move |_: &[&str]| {
+        let tool = hanging.lock().unwrap();
+        tool.0.send(()).unwrap();
+        let _ = tool.1.recv();
+        Err("iw zaman aşımına uğradı".to_string())
+    };
+    b.power.wifi = Some(WifiPowerSave::new(t.sys.clone(), Arc::new(iw)));
+    b.set_chord(ChordId::Low).unwrap();
+    assert!(b.config.active_profile().deep_power_save);
+    calls.recv_timeout(Duration::from_secs(10)).unwrap();
+    b.set_fan_mode(FanMode::Max).unwrap();
+    b.tick();
+    assert_eq!(fans.state().current, Some(FanCommand::MAX));
+    let wifi = |b: &LinuxStandardBackend| {
+        b.snapshot().controls.control(control_id::WIFI_POWER_SAVE).cloned()
+    };
+    assert_eq!(wifi(&b), None);
+
+    // The outcome shows up with a later tick.
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let state = loop {
+        b.tick();
+        if let Some(state) = wifi(&b) {
+            break state;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    };
+    assert!(state.reason.unwrap().contains("zaman aşımı"));
+
+    b.set_chord(ChordId::Low).unwrap();
+    calls.recv_timeout(Duration::from_secs(10)).unwrap();
+    b.shutdown().unwrap();
+    assert_eq!(fans.state().current, Some(FanCommand::FIRMWARE));
 }

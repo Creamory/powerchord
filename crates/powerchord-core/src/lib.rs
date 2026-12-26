@@ -25,6 +25,7 @@ pub mod sensors;
 pub mod telemetry;
 #[cfg(test)]
 mod testutil;
+mod wifi;
 
 pub use acer::{normalize_hex6, AcerNitroExtension, GenericLaptopExtension, VendorExtension};
 pub use backend::{CoreError, HardwareBackend};

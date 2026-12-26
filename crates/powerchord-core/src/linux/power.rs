@@ -3,6 +3,8 @@
 //! Every entry point (CLI, IPC, D-Bus profile switches, automation, revalidation) ends up in the
 //! same functions, so they share one set of validation and readback rules.
 
+use std::sync::Arc;
+
 use super::*;
 use crate::acer::unsupported;
 use crate::battery::{read_battery_summary, BatterySummary, ChargeLimitInfo};
@@ -19,10 +21,9 @@ use crate::gpu_power::{
     GpuPowerController, GpuPowerRequest, HwmonPort, NvmlPort, PowerLimitPort,
 };
 use crate::gpu_usage::ensure_unused;
-use crate::platform::{
-    self, finish_write, run_command, validate_brightness, CommandRunner, DeepPowerSave,
-};
+use crate::platform::{self, finish_write, validate_brightness, DeepPowerSave};
 use crate::process::{not_owned, terminate_verified, ProcessIdentity, TerminateError};
+use crate::wifi::{run_iw, WifiPowerSave};
 use gpu_access::PortError;
 use gpu_poll::GpuPoll;
 
@@ -46,7 +47,7 @@ pub(super) struct PowerRuntime {
     process_ids: BTreeMap<u32, ProcessIdentity>,
     topology: Vec<String>,
     last_ac: Option<bool>,
-    runner: Option<CommandRunner>,
+    pub(super) wifi: Option<WifiPowerSave>,
 }
 
 impl PowerRuntime {
@@ -65,7 +66,8 @@ impl PowerRuntime {
             topology: topology_fingerprint(sysfs_root),
             last_ac: None,
             // Tools such as `iw` act on the live system, so never run them for a fake tree.
-            runner: (sysfs_root == Path::new("/sys")).then_some(run_command as CommandRunner),
+            wifi: (sysfs_root == Path::new("/sys"))
+                .then(|| WifiPowerSave::new(sysfs_root.to_path_buf(), Arc::new(run_iw))),
         };
         runtime.gpu_power.bind(runtime.selected.as_ref().map(GpuDevice::identity));
         runtime.cpu_power.rediscover(sysfs_root);
@@ -79,6 +81,13 @@ impl PowerRuntime {
 
     pub(super) fn is_nvidia(&self) -> bool {
         self.selected.as_ref().is_some_and(|g| g.vendor_id == VENDOR_NVIDIA)
+    }
+
+    /// Publishes what the Wi-Fi thread has done since the last tick.
+    pub(super) fn collect_wifi_outcome(&mut self) {
+        if let Some(states) = self.wifi.as_mut().and_then(WifiPowerSave::take_outcome) {
+            self.publish(states);
+        }
     }
 
     /// Replaces all states with the ids being published.
@@ -206,8 +215,10 @@ impl LinuxStandardBackend {
             root,
             profile.deep_power_save,
             read_only,
-            self.power.runner,
         ));
+        if let Some(wifi) = self.power.wifi.as_mut().filter(|_| !read_only) {
+            wifi.request(profile.deep_power_save);
+        }
         self.power.publish(states);
         self.apply_gpu_controls(profile);
     }
