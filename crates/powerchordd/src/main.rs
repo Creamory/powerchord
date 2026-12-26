@@ -1,5 +1,6 @@
 mod auth;
 mod dbus_bridge;
+mod holds;
 mod server;
 mod socket;
 #[cfg(test)]
@@ -206,7 +207,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Keep the D-Bus connection alive for the lifetime of the daemon if enabled.
     let _dbus_conn = if !args.no_dbus && (uid == 0 || args.dbus_session) {
-        dbus_bridge::start_dbus_bridge(Arc::clone(&daemon.backend), args.dbus_session).await
+        dbus_bridge::start_dbus_bridge(Arc::clone(&daemon), args.dbus_session).await
     } else {
         if !args.no_dbus {
             info!("root olmadığı için System D-Bus köprüsü atlandı (--dbus-session ile test edilebilir)");
