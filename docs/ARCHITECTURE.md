@@ -70,17 +70,17 @@ The watt values stored in the built-in profiles (45, 70, 90 and 140 W) belong to
 - Channels are matched by driver, device path and label, never by `hwmonN` or `cardN`. Fans without a documented CPU or GPU meaning stay unassigned. ACPI zones do not stand in for a CPU sensor.
 - A sample is `valid`, `missing`, `stale`, `invalid` or `suspended`. Zero RPM is a valid speed. Zero degrees is not a valid temperature. The plain fields such as `cpu_temp_c` predate this and are 0 when unknown; `telemetry.sensors` has the status, age and source.
 - `cooling.rs` commands a custom curve only from valid samples. If a needed temperature disappears, both fans return to the firmware in the same tick. The curve resumes after five good ticks. A profile switch evaluates the new curve at once from fresh readings and never repeats an old speed. A GPU that is asleep leaves only its own fan to the firmware.
-- An idle GPU is asked for telemetry every 15 to 60 s, because each driver query delays its suspend. Only a reading taken in the same tick controls a fan. Older ones are for display and become `stale` after two seconds. While a custom curve is active and fans can be written, the GPU is read every tick.
+- An idle GPU is asked for telemetry every 15 to 60 s, because each query delays its suspend. This includes its hwmon sensors. An unreadable runtime status means it is not touched. Only a reading taken in the same tick controls a fan. Older ones are for display and become `stale` after two seconds. While a custom curve is active and fans can be written, the GPU is read every tick.
 - Fan writes are read back, retried when they fail and repeated after resume and AC changes. The daemon returns the fans to the firmware when it stops. `ExecStopPost=` runs `powerchordd --restore-firmware-fans` for the cases where it could not, such as SIGKILL.
 - The control loop reports each completed tick to systemd. After 30 s without one the daemon is killed, which returns the fans. Nothing slow may run under the backend lock: `iw` runs on its own thread with a deadline.
 - After `shutdown()` the backend refuses every change. A new setter on `HardwareBackend` starts with `ensure_running()`.
 
 ### 6. Power
 - GPUs are identified by PCI address, vendor, device and subsystem, and re-checked before each driver access. `power/runtime_status` is read first. A suspended GPU is never queried.
-- Limits come from NVML or amdgpu `power1_cap` and are read again for every write. The original limit is restored on shutdown if PowerChord changed it and the GPU is awake.
+- Limits come from NVML or amdgpu `power1_cap` and are read again for every write. The original limit is restored on shutdown if PowerChord changed it. If the GPU sleeps then, or the daemon is killed, a record in `/run/powerchord/gpu-power-limits.json` lets the next start restore it once the GPU wakes. The record counts only for the same device while its limit still is the last value PowerChord set. A working GPU stays selected when another one appears.
 - PowerChord sets no GPU clocks. A clock cap cannot guarantee watts and an existing lock cannot be read. `powerchord gpu-reset-clocks` clears a lock left by older versions.
 - RAPL package domains are shown, not written. EPP, boost and platform profiles do not establish a CPU watt range.
-- Battery capacity is measured, dual batteries are combined, and missing AC data is not treated as unplugged. A percentage threshold, a firmware-defined limit (Lenovo conservation, `Long_Life`) and stopped charging (`inhibit-charge`) are different things.
+- Battery capacity is measured, dual batteries are combined, and missing AC data is not treated as unplugged. A percentage threshold, a firmware-defined limit (Lenovo conservation, `Long_Life`) and stopped charging (`inhibit-charge`) are different things. Only exactly 80 or 100% counts as `applied`, and `observations` lists each battery.
 
 ### 7. Displays
 - Runs in the user session, in the GUI or `powerchord session-agent`. A lock keeps the two from competing. Adapters: KDE (`kscreen-doctor`), Hyprland (`hyprctl`), Sway (`swaymsg`) and X11 (`xrandr`). GNOME has none yet.
@@ -97,5 +97,5 @@ The watt values stored in the built-in profiles (45, 70, 90 and 140 W) belong to
 
 ### 9. Automation and configuration
 - AC and workload changes switch the profile with 2 ticks to enter and 8 to leave, and respect a manual choice. An idle `ollama serve` does not count as a workload.
-- An automatic switch is still saved as the active profile. Separating it from the user's choice is open.
+- Only the profile the user chose is saved. Automatic switches and holds are temporary. The battery rule also applies at startup. Turning a rule off ends its effect at the next tick.
 - A single bad value in `config.toml` falls back to its default and the rest is kept. Before anything is lost, the original is preserved as `config.toml.bak-N`. Saves are atomic.

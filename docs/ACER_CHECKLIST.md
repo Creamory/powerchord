@@ -34,6 +34,7 @@ Review `drivers/powerchord-acer-wmi/powerchord_acer_wmi.c` first. The changes co
 
 - [ ] `powerchord tgp 100` either reads back 100 W or reports that the firmware refuses it. Earlier versions capped clocks instead. If the firmware refuses, the slider disappears.
 - [ ] `powerchord tgp default` restores the original limit.
+- [ ] `systemctl restart powerchordd` while a limit is set and the GPU sleeps: the original limit returns when the GPU wakes.
 - [ ] After closing everything that uses it, the GPU reaches D3cold within a few minutes while the daemon runs.
 
 ## 5. Desktop and service
@@ -48,4 +49,3 @@ Review `drivers/powerchord-acer-wmi/powerchord_acer_wmi.c` first. The changes co
 - [ ] **Missing driver after a kernel update.** The DKMS package blacklists `acer_wmi`, so a failed build leaves no Acer driver at all. Replacing that line in `powerchord-acer.conf` could load the stock driver instead. This is untested, including early boot:
   `install acer_wmi /usr/bin/modprobe --ignore-install powerchord_acer_wmi || /usr/bin/modprobe --ignore-install acer_wmi`
 - [ ] **Interface.** Some labels still assume the reference laptop: the 45 to 140 W slider, the 60 and 165 Hz buttons, the watts on the profile cards, "%80" for firmware-defined limits, and 0 where a value is unknown. The data for each is in the snapshot. The design was left unchanged.
-- [ ] **Automation** still saves its own switches as the active profile.

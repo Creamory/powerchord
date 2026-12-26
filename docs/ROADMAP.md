@@ -73,7 +73,6 @@ See the [requirements](HANDOFF.md), the [evidence](COMPATIBILITY.md) and the
 
 ### Open
 
-- [ ] Automation should not save its own switches as the user's choice
 - [ ] Interface labels that assume the reference laptop
 - [ ] GNOME display adapter
 - [ ] Packages for Debian, Fedora and openSUSE

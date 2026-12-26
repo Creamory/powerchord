@@ -10,6 +10,7 @@ Phases 6 to 9 of the [handoff](HANDOFF.md). See [what has been tested on hardwar
 - A refresh rate could be reported as active because it had been requested.
 - Any local account could change settings and stop other users' processes.
 - One invalid value in the configuration file discarded all of it.
+- Automatic switches were saved as the chosen profile. After a restart, a game's profile stayed active. Older versions may have saved such a switch, so check the active profile once.
 
 ## Changed behavior
 
@@ -25,9 +26,11 @@ Phases 6 to 9 of the [handoff](HANDOFF.md). See [what has been tested on hardwar
 - PowerChord sets no GPU clocks. Run `powerchord gpu-reset-clocks` once if an older version capped them.
 - Controls the laptop does not have are refused, not stored.
 - Idle GPUs are read every 15 to 60 s, so their values can lag.
+- With `auto_low_on_battery`, starting on battery activates the low profile.
 
 **Displays**
 - A profile asking for 165 Hz changes nothing on a panel without that rate. `allow_nearest_rate = true` below `[display]` restores the old behavior.
+- The refresh rate control appears once the desktop session has reported a panel with more than one rate.
 
 **Access**
 - Settings need an active local session. SSH needs `sudo`.
@@ -40,7 +43,7 @@ Phases 6 to 9 of the [handoff](HANDOFF.md). See [what has been tested on hardwar
 
 - No control has been verified on physical hardware in this release.
 - GNOME has no display adapter. Refresh rates stay as they are.
-- A GPU limit left by a killed daemon, or while the GPU sleeps at shutdown, stays until the driver resets it.
+- A GPU limit left by a killed daemon, or while the GPU sleeps at shutdown, stays until the daemon runs again and the GPU wakes. Without systemd there is no record of the original.
 - Stopping a GPU process needs Linux 5.3 or later.
 - Packages exist only for Arch. Other distributions use `install.sh`. ARM is untested.
 
