@@ -340,7 +340,10 @@ macro_rules! power_profiles_interface {
 
         #[interface(name = $name)]
         impl $type {
-            #[zbus(property)]
+            // `Bridge::announce` reports every change, on both interfaces. "false" keeps the
+            // generated setter from sending a second signal, also when nothing has changed. Its
+            // side effect is that introspection claims there are no signals for this property.
+            #[zbus(property(emits_changed_signal = "false"))]
             async fn active_profile(&self) -> String {
                 self.0.active_profile().await
             }
@@ -783,6 +786,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_change_is_announced_exactly_once_per_interface() {
+        let mut fixture = Fixture::authorized().await;
+        let client = fixture.client().await;
+        client.set(UPOWER, POWER_SAVER).await.unwrap();
+        client.set(UPOWER, POWER_SAVER).await.unwrap(); // not a change
+        client.set(HADESS, PERFORMANCE).await.unwrap();
+        fixture.set_chord(ChordId::Medium).await;
+
+        let mut seen = Vec::new();
+        while !seen.contains(&(HADESS.to_string(), BALANCED.to_string())) {
+            let message = next_message(&mut fixture.signals).await.unwrap().unwrap();
+            let body = message.body();
+            let (name, changed, _): (String, Dict, Vec<String>) = body.deserialize().unwrap();
+            let profile = changed["ActiveProfile"].try_clone().unwrap();
+            seen.push((name, String::try_from(profile).unwrap()));
+        }
+        let expected = [POWER_SAVER, PERFORMANCE, BALANCED]
+            .map(|profile| [UPOWER, HADESS].map(|name| (name.to_string(), profile.to_string())));
+        assert_eq!(seen, expected.concat());
+    }
+
+    #[tokio::test]
     async fn limits_are_enforced_over_the_bus() {
         let fixture = Fixture::authorized().await;
         let client = fixture.client().await;
@@ -823,7 +848,7 @@ mod tests {
     async fn an_occupied_name_disables_the_bridge() {
         let fixture = Fixture::authorized().await;
         let second = fixture.bus.connect().await;
-        let result = serve(Arc::clone(&fixture.daemon), &second).await;
+        let result = serve(Arc::clone(&fixture.daemon), &second).await.map(|_| ());
         assert!(matches!(result, Err(zbus::Error::NameTaken)), "{result:?}");
     }
 }
