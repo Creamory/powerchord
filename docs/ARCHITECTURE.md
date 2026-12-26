@@ -70,8 +70,11 @@ The watt values stored in the built-in profiles (45, 70, 90 and 140 W) belong to
 - Channels are matched by driver, device path and label, never by `hwmonN` or `cardN`. Fans without a documented CPU or GPU meaning stay unassigned. ACPI zones do not stand in for a CPU sensor.
 - A sample is `valid`, `missing`, `stale`, `invalid` or `suspended`. Zero RPM is a valid speed. Zero degrees is not a valid temperature. The plain fields such as `cpu_temp_c` predate this and are 0 when unknown; `telemetry.sensors` has the status, age and source.
 - `cooling.rs` commands a custom curve only from valid samples. If a needed temperature disappears, both fans return to the firmware in the same tick. The curve resumes after five good ticks. A profile switch evaluates the new curve at once from fresh readings and never repeats an old speed. A GPU that is asleep leaves only its own fan to the firmware.
-- An idle GPU is asked for telemetry every 15 to 60 s, because each query delays its suspend. This includes its hwmon sensors. An unreadable runtime status means it is not touched. Only a reading taken in the same tick controls a fan. Older ones are for display and become `stale` after two seconds. While a custom curve is active and fans can be written, the GPU is read every tick.
+- The laptop's GPU fan follows the only discrete GPU that the kernel does not mark as removable, whichever GPU is selected for power limits. With none or several, the firmware keeps that fan and the CPU curve continues.
+- An idle GPU is asked for telemetry every 15 to 60 s, because each query delays its suspend. This includes its hwmon sensors and applies to every GPU separately. An unreadable runtime status means it is not touched. Only a reading taken in the same tick controls a fan. Older ones are for display and become `stale` after two seconds. While a custom curve is active and fans can be written, the GPU is read every tick.
 - Fan writes are read back, retried when they fail and repeated after resume and AC changes. The daemon returns the fans to the firmware when it stops. `ExecStopPost=` runs `powerchordd --restore-firmware-fans` for the cases where it could not, such as SIGKILL.
+- A custom speed expires 4 s after the last completed evaluation. `fan_guard.rs` then returns the fans to the firmware from its own thread, which never calls a GPU driver, so a blocked driver cannot freeze a low speed. It shares one lock with the policy. Full speed is left alone.
+- A refused speed withdraws custom fan control from the capabilities, even if the return to the firmware worked. It is offered again after an accepted speed, resume, an AC change or a newly found driver.
 - The control loop reports each completed tick to systemd. After 30 s without one the daemon is killed, which returns the fans. Nothing slow may run under the backend lock: `iw` runs on its own thread with a deadline.
 - After `shutdown()` the backend refuses every change. A new setter on `HardwareBackend` starts with `ensure_running()`.
 
@@ -92,7 +95,7 @@ The watt values stored in the built-in profiles (45, 70, 90 and 140 W) belong to
 ### 8. Acer interfaces
 `acer.rs` implements `VendorExtension` for `nitro_sense`, `predator_sense`, `four_zoned_kb` and the mainline battery limit.
 - `fan_speed` holds `"cpu,gpu"`. 0 returns that fan to the firmware, `"100,100"` is full speed.
-- Full speed set outside PowerChord, such as with the turbo key, is left alone by automation, profile holds, AC changes and resume. It ends with the key, or when the user chooses a profile, fan mode or curve. If PowerChord is already commanding full speed, the two cannot be told apart.
+- Full speed set outside PowerChord, such as with the turbo key, is left alone by automation, profile holds, AC changes and resume. If a platform profile or AC change makes the driver lower it, it is put back. It ends with the key, or when the user chooses a profile, fan mode or curve. If PowerChord is already commanding full speed, the two cannot be told apart.
 - The driver in `drivers/powerchord-acer-wmi/` restored saved manual speeds on AC changes, with nothing watching the temperature. The version here does not, and returns the fans to the firmware when it is unloaded. It has been compiled, not loaded.
 
 ### 9. Automation and configuration

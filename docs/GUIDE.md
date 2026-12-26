@@ -92,6 +92,7 @@ Inspect the model and available sensors before drawing conclusions about support
 | Settings are not saved | `powerchord status` names the reason. The system configuration must belong to root and be writable only by root: `sudo chown root:root /etc/powerchord/config.toml && sudo chmod 644 /etc/powerchord/config.toml`, then restart the service. |
 | A setting has no effect | `powerchord status --json` lists each control under `controls` with its status and reason. |
 | The fans ignore the curve | `sensors.fan_control` in the same output names the reason, for example a missing temperature. The firmware is in control until it returns. |
+| Status says "Fan denetimi zamanında çalışamadı" | The fan control could not run for 4 s, usually because a GPU driver call hung. The firmware has the fans until readings are good for five seconds. The journal says `fan policy is stuck`. |
 | The fans stay at a fixed speed | `sudo powerchordd --restore-firmware-fans` returns them to the firmware. |
 | The refresh rate does not change | `powerchord display status` lists the available rates and why a switch was refused. |
 | A `config.toml.bak-1` appeared | The file held something this version could not keep. The original is in the backup. |

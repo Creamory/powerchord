@@ -5,7 +5,8 @@ Phases 6 to 9 of the [handoff](HANDOFF.md). See [what has been tested on hardwar
 ## Fixed
 
 - A lost CPU temperature counted as 0 °C and slowed the fans to the lowest point of the curve. The firmware now takes over in the same second.
-- Fans could keep a manual speed after the daemon crashed, was killed or lost its control loop.
+- Fans could keep a manual speed after the daemon crashed, was killed or lost its control loop, or while a GPU driver call hung.
+- An external GPU could set the speed of the laptop's own GPU fan.
 - The GPU power range was assumed to be 45 to 140 W on every laptop with a second GPU. When the driver refused, clocks were capped instead.
 - A refresh rate could be reported as active because it had been requested.
 - Any local account could change settings and stop other users' processes.
@@ -49,6 +50,7 @@ Phases 6 to 9 of the [handoff](HANDOFF.md). See [what has been tested on hardwar
 - A GPU limit left by a killed daemon, or while the GPU sleeps at shutdown, stays until the daemon runs again and the GPU wakes. Without systemd there is no record of the original.
 - The original GPU limit is restored only on the board it was read from and only if nothing else changed the limit since. Otherwise the limit stays as found.
 - Stopping a GPU process needs Linux 5.3 or later.
+- An external GPU that the kernel does not mark as removable, such as over OCuLink, passes for a built-in one. If it is the only discrete GPU, it drives the laptop's GPU fan.
 - Packages exist only for Arch. Other distributions use `install.sh`. ARM is untested.
 
 ## Going back

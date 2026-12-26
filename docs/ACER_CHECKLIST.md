@@ -28,7 +28,7 @@ Review `drivers/powerchord-acer-wmi/powerchord_acer_wmi.c` first. The changes co
 - [ ] `systemctl stop powerchordd` returns both fans to automatic.
 - [ ] `systemctl kill -s KILL powerchordd` does too, before the service restarts.
 - [ ] Custom mode survives suspend and an AC change.
-- [ ] The turbo key gives full speed, and the daemon leaves it alone until you clear it or choose a mode.
+- [ ] The turbo key gives full speed, and the daemon leaves it alone until you clear it or choose a mode. It also survives plugging and unplugging AC.
 
 ## 4. GPU
 
@@ -48,4 +48,5 @@ Review `drivers/powerchord-acer-wmi/powerchord_acer_wmi.c` first. The changes co
 - [ ] **License texts.** The workspace declares MIT or Apache-2.0 and the driver GPL-2.0-or-later, but the repository contains no license files.
 - [ ] **Missing driver after a kernel update.** The DKMS package blacklists `acer_wmi`, so a failed build leaves no Acer driver at all. Replacing that line in `powerchord-acer.conf` could load the stock driver instead. This is untested, including early boot:
   `install acer_wmi /usr/bin/modprobe --ignore-install powerchord_acer_wmi || /usr/bin/modprobe --ignore-install acer_wmi`
+- [ ] **Turbo key.** From the driver source, its own turbo switch is enabled only for the PH315-53. Does the firmware handle the key on Predator v4 and Nitro v4 models, and can that state be read? Should `acer_predator_state_restore` bring back a saved `100,100` after an AC change?
 - [ ] **Interface.** Some labels still assume the reference laptop: the 45 to 140 W slider, the 60 and 165 Hz buttons, the watts on the profile cards, "%80" for firmware-defined limits, and 0 where a value is unknown. The data for each is in the snapshot. The design was left unchanged.
