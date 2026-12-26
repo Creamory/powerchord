@@ -13,7 +13,7 @@ use std::time::Duration;
 use powerchord_core::{ChordId, HardwareBackend};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{info, warn};
 use zbus::export::futures_core::Stream;
 use zbus::fdo::{self, RequestNameFlags};
@@ -76,7 +76,7 @@ struct Holds {
     table: HoldTable,
     /// Chord that was active before the first hold.
     base: Option<ChordId>,
-    /// Consecutive failed authorization checks by user.
+    /// Failed authorization checks by user since the last successful one.
     failed_checks: HashMap<u32, u32>,
 }
 
@@ -137,7 +137,12 @@ impl Bridge {
             .await;
         let uid: Option<u32> = reply.ok().and_then(|reply| reply.body().deserialize().ok());
         match uid {
-            Some(uid) if self.daemon.auth.is_authorized(uid).await => Ok(uid),
+            Some(uid) if self.daemon.auth.is_authorized(uid).await => {
+                // Every new hold passes here, so failures from before an earlier one ended do not
+                // count against it either.
+                self.holds.lock().await.failed_checks.remove(&uid);
+                Ok(uid)
+            }
             _ => Err(fdo::Error::AccessDenied(
                 "güç profilini değiştirmek için etkin bir yerel oturum gerekir".to_string(),
             )),
@@ -508,7 +513,8 @@ async fn watch_chord(bridge: Arc<Bridge>, connection: Connection) {
 }
 
 async fn watch_holders(bridge: Arc<Bridge>, connection: Connection) {
-    let mut interval = tokio::time::interval(RECHECK_INTERVAL);
+    // There are no holds yet, so the first check can wait.
+    let mut interval = tokio::time::interval_at(Instant::now() + RECHECK_INTERVAL, RECHECK_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
@@ -864,6 +870,36 @@ mod tests {
         recheck().await;
         assert_eq!(client.holds(UPOWER).await, 0);
         assert_eq!(fixture.chord().await, ChordId::Medium);
+    }
+
+    #[tokio::test]
+    async fn failed_lookups_from_before_a_successful_one_do_not_count() {
+        let sessions = FakeSessions::with(&[own_uid()]);
+        let fixture = Fixture::new(sessions.clone(), own_uid() + 1).await;
+        let client = fixture.client().await;
+        let almost_give_up = async || {
+            sessions.broken.store(true, Ordering::Relaxed);
+            for _ in 1..MAX_FAILED_CHECKS {
+                fixture.bridge.recheck_holders(&fixture.connection).await;
+                assert_eq!(client.holds(UPOWER).await, 1);
+            }
+            sessions.broken.store(false, Ordering::Relaxed);
+        };
+        for release_first in [true, false] {
+            let first = client.hold(PERFORMANCE).await.unwrap();
+            almost_give_up().await;
+            // Placing a hold needs a successful lookup.
+            let second = if release_first {
+                client.release(first).await.unwrap();
+                client.hold(PERFORMANCE).await.unwrap()
+            } else {
+                let second = client.hold(PERFORMANCE).await.unwrap();
+                client.release(first).await.unwrap();
+                second
+            };
+            almost_give_up().await;
+            client.release(second).await.unwrap();
+        }
     }
 
     #[tokio::test]

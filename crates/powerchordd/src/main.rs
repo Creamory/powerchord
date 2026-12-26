@@ -271,12 +271,13 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         "powerchordd started"
     );
 
-    // Before D-Bus, which can take long to answer. The fans and the watchdog do not wait for it.
     let mut ticker = tokio::spawn(control_loop(Arc::clone(&daemon), Watchdog::from_env()));
 
-    // Keep the D-Bus connection alive for the lifetime of the daemon if enabled.
-    let _dbus_conn = if !args.no_dbus && (uid == 0 || args.dbus_session) {
-        dbus_bridge::start_dbus_bridge(Arc::clone(&daemon), args.dbus_session).await
+    // In the background, because the bus can take long to answer. The handle also keeps the D-Bus
+    // connection alive for the lifetime of the daemon.
+    let bridge = if !args.no_dbus && (uid == 0 || args.dbus_session) {
+        let bridge = dbus_bridge::start_dbus_bridge(Arc::clone(&daemon), args.dbus_session);
+        Some(tokio::spawn(bridge))
     } else {
         if !args.no_dbus {
             info!("root olmadığı için System D-Bus köprüsü atlandı (--dbus-session ile test edilebilir)");
@@ -286,6 +287,8 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     let mut exit_code = ExitCode::SUCCESS;
     tokio::select! {
+        // The signal handlers are installed before the first request is served.
+        biased;
         () = shutdown_signal() => info!("shutdown signal received, stopping powerchordd"),
         // Without ticks nothing follows the temperatures any more. Restore and let the service
         // manager restart us.
@@ -297,6 +300,9 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
 
     ticker.abort();
+    if let Some(bridge) = &bridge {
+        bridge.abort();
+    }
     let (restored, backend) = shut_down_backend(Arc::clone(&daemon.backend)).await;
     for note in backend.shutdown_notes() {
         warn!("{note}");

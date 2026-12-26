@@ -71,16 +71,29 @@ dkms_builds() {
 }
 
 unregister_driver() {
-  if [[ -n $(dkms_status) ]]; then
+  local status
+  status=$(dkms_status) || return 1
+  if [[ -n $status ]]; then
     dkms remove -m "$name" -v "$version" --all || return 1
   fi
   rm -rf -- "${source_dir:?}"
 }
 
+# Changes nothing unless DKMS answers and the driver can be unloaded. These tell how far it got.
+unloaded=0 removing=0
 remove_driver() {
-  if is_loaded "$module"; then
-    modprobe -r "$module" || return 1
+  if ! dkms_status >/dev/null; then
+    warn "DKMS does not report its modules."
+    return 1
   fi
+  if is_loaded "$module"; then
+    if ! modprobe -r "$module"; then
+      warn "The driver could not be unloaded, for example because it is in use."
+      return 1
+    fi
+    unloaded=1
+  fi
+  removing=1
   unregister_driver || return 1
   rm -f -- "${blacklist:?}"
 }
@@ -106,7 +119,21 @@ restore_damx() {
 
 if [[ $mode == rollback ]]; then
   if ! remove_driver; then
-    warn "The driver could not be removed, for example because it is in use. Nothing else changed."
+    if ((!removing)); then
+      warn "Nothing was changed."
+    else
+      warn "DKMS did not remove the driver completely."
+    fi
+    if ((unloaded)); then
+      if modprobe "$module" && is_loaded "$module"; then
+        warn "The driver is loaded again."
+      elif load_original_modules; then
+        warn "The modules from before its installation are loaded until the next boot."
+      else
+        warn "No replacement could be loaded. Reboot to get a driver."
+      fi
+    fi
+    warn "Fix the cause and run $0 --rollback again."
     exit 1
   fi
   if ! load_original_modules; then
@@ -116,9 +143,7 @@ if [[ $mode == rollback ]]; then
   if has_systemd && is_recorded "$damx"; then
     # Aborts if systemd gives no clear answer. Running this again continues here.
     query_unit powerchordd.service
-    # load is set by query_unit.
-    # shellcheck disable=SC2154
-    if [[ $load != not-found || -e $root/usr/bin/powerchordd || -d $state/previous ]]; then
+    if daemon_present; then
       echo "$damx stays off until PowerChord is uninstalled, which replaces it as well."
     elif ! restore_damx; then
       warn "$damx could not be restored. Fix the cause and run $0 --rollback again."
@@ -180,6 +205,12 @@ else
   sync
   mv -- "$previous.tmp" "$previous"
 fi
+if [[ -e $previous/installed && ! -e $previous/builds ]]; then
+  # Left by an earlier version, which did not note the kernels. The running one had the driver, and
+  # so did those that still have it.
+  printf '%s\n' "$builds" "$(uname -r) $(uname -m) installed" | sort -u |
+    write_atomic "$previous/builds"
+fi
 if [[ ! -f $modules_file ]]; then
   if is_loaded "$module"; then
     # Installed by the first release, which kept no record. It replaces the stock driver.
@@ -209,14 +240,16 @@ restore_source() {
   return "$failed"
 }
 
-# The other kernels that had the driver lost it with the old version, but stay without acer_wmi.
+# The other kernels that had the driver lost it with the old version.
 install_for_other_kernels() {
   local kernel arch result
   [[ -e $previous/builds ]] || return 0
   while read -r kernel arch result; do
     if [[ $result != installed || $kernel == "$(uname -r)" ]]; then continue; fi
     if ! dkms install -m "$name" -v "$version" -k "$kernel" -a "$arch" </dev/null; then
-      warn "The driver was not installed for kernel $kernel ($arch). DKMS tries again when it boots."
+      warn "The driver does not build for kernel $kernel ($arch), which had the old one."
+      warn "Install the headers of that kernel, or remove the kernel."
+      return 1
     fi
   done <"$previous/builds"
 }
@@ -246,8 +279,14 @@ roll_back() {
     install -Dm644 "$previous/blacklist" "$blacklist" || failed=1
   fi
   restore_modules || failed=1
-  if [[ ! -e $previous/damx-recorded ]]; then
-    restore_damx || failed=1
+  if [[ ! -e $previous/damx-recorded ]] && is_recorded "$damx"; then
+    if ! query_unit powerchordd.service; then
+      failed=1
+    elif daemon_present; then
+      warn "$damx stays off, because PowerChord replaces it as well."
+    else
+      restore_damx || failed=1
+    fi
   fi
   if ((failed)); then
     warn "Rollback is incomplete. The original state is kept in $previous."
@@ -276,6 +315,7 @@ install -Dm644 -t "$source_dir" "drivers/$name"/{dkms.conf,Makefile,powerchord_a
 dkms add -m "$name" -v "$version"
 dkms build -m "$name" -v "$version"
 dkms install -m "$name" -v "$version"
+install_for_other_kernels
 
 for loaded in "$module" acer_wmi linuwu_sense; do
   if is_loaded "$loaded"; then
@@ -289,7 +329,6 @@ if ! is_loaded "$module"; then
 fi
 # From the next boot on, the stock driver must not claim the device first.
 install -Dm644 packaging/modprobe.d/powerchord-acer.conf "$blacklist"
-install_for_other_kernels
 
 trap - EXIT INT TERM HUP
 rm -rf -- "${trial:?}" "${previous:?}"
