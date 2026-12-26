@@ -13,7 +13,9 @@ ExecStart=/usr/bin/powerchordd --backend linux
 ExecStopPost=/usr/bin/powerchordd --restore-firmware-fans
 Restart=on-failure
 RestartSec=3
+# The next start finds out there which GPU power limits it still has to restore.
 RuntimeDirectory=powerchord
+RuntimeDirectoryPreserve=yes
 ConfigurationDirectory=powerchord
 
 # File systems. /sys must stay writable, so ProtectKernelTunables= cannot be used.

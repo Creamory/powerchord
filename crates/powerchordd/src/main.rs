@@ -304,7 +304,10 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
 
     ticker.abort();
-    let (restored, _locked) = shut_down_backend(Arc::clone(&daemon.backend)).await;
+    let (restored, backend) = shut_down_backend(Arc::clone(&daemon.backend)).await;
+    for note in backend.shutdown_notes() {
+        warn!("{note}");
+    }
     if !restored {
         exit_code = ExitCode::FAILURE;
     }
@@ -333,5 +336,11 @@ mod tests {
     fn the_unit_restores_fans_after_the_daemon_died() {
         let unit = include_str!("../../../packaging/systemd/powerchordd.service");
         assert!(unit.contains("\nExecStopPost=/usr/bin/powerchordd --restore-firmware-fans\n"));
+    }
+
+    #[test]
+    fn the_unit_keeps_the_record_of_changed_limits_across_restarts() {
+        let unit = include_str!("../../../packaging/systemd/powerchordd.service");
+        assert!(unit.contains("\nRuntimeDirectory=powerchord\nRuntimeDirectoryPreserve=yes\n"));
     }
 }

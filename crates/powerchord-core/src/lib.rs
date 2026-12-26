@@ -13,6 +13,7 @@ pub mod diagnostics;
 pub mod display;
 pub mod fan;
 pub mod gpu;
+mod gpu_ownership;
 pub mod gpu_power;
 mod gpu_usage;
 pub mod linux;

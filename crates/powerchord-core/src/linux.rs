@@ -178,19 +178,36 @@ pub struct LinuxStandardBackend {
     tick_count: u64,
 }
 
+/// Where a backend reads and writes.
+pub(crate) struct Places {
+    pub sysfs_root: PathBuf,
+    pub proc_root: PathBuf,
+    pub config_path: Option<PathBuf>,
+    /// For what has to survive the process but not a reboot. Not used in read-only mode.
+    pub runtime_dir: Option<PathBuf>,
+}
+
+fn system_nvml_loader() -> NvmlLoader {
+    Box::new(|| NvmlClient::try_load().map(|c| Box::new(c) as Box<dyn NvmlApi>))
+}
+
 impl LinuxStandardBackend {
     /// Creates a backend targeting real `/sys` and `/proc`.
     /// Automatically enforces `read_only = true` if the current process is not root (`uid != 0`).
     pub fn new(config_path: Option<PathBuf>, requested_read_only: bool) -> Self {
         let uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000);
         let read_only = requested_read_only || uid != 0;
-        Self::with_roots(
-            PathBuf::from("/sys"),
-            PathBuf::from("/proc"),
+        // Set by systemd.
+        let runtime_dir = std::env::var_os("RUNTIME_DIRECTORY")
+            .and_then(|dirs| std::env::split_paths(&dirs).next())
+            .filter(|dir| dir.is_absolute());
+        let places = Places {
+            sysfs_root: PathBuf::from("/sys"),
+            proc_root: PathBuf::from("/proc"),
             config_path,
-            read_only,
-            true,
-        )
+            runtime_dir,
+        };
+        Self::with_places(places, read_only, true, Box::new(SystemClock), system_nvml_loader())
     }
 
     /// Creates a backend with explicit sysfs/procfs roots (used by fake-tree unit tests).
@@ -220,8 +237,7 @@ impl LinuxStandardBackend {
         enable_nvml: bool,
         clock: Box<dyn Clock>,
     ) -> Self {
-        let loader: NvmlLoader =
-            Box::new(|| NvmlClient::try_load().map(|c| Box::new(c) as Box<dyn NvmlApi>));
+        let loader = system_nvml_loader();
         Self::with_parts(sysfs_root, proc_root, config_path, read_only, enable_nvml, clock, loader)
     }
 
@@ -234,6 +250,19 @@ impl LinuxStandardBackend {
         clock: Box<dyn Clock>,
         nvml_loader: NvmlLoader,
     ) -> Self {
+        let places = Places { sysfs_root, proc_root, config_path, runtime_dir: None };
+        Self::with_places(places, read_only, enable_nvml, clock, nvml_loader)
+    }
+
+    pub(crate) fn with_places(
+        places: Places,
+        read_only: bool,
+        enable_nvml: bool,
+        clock: Box<dyn Clock>,
+        nvml_loader: NvmlLoader,
+    ) -> Self {
+        let Places { sysfs_root, proc_root, config_path, runtime_dir } = places;
+        let runtime_dir = runtime_dir.filter(|_| !read_only);
         // Before anything slower: a crashed run may have left manual fan speeds behind.
         let mut vendor = probe_vendor(&sysfs_root);
         let mut cooling = CoolingController::new();
@@ -281,7 +310,7 @@ impl LinuxStandardBackend {
             sensors: None,
         };
 
-        let power = PowerRuntime::new(&sysfs_root, discovery.gpus);
+        let power = PowerRuntime::new(&sysfs_root, discovery.gpus, runtime_dir.as_deref());
         let mut backend = Self {
             sysfs_root,
             proc_root,
@@ -341,21 +370,6 @@ impl LinuxStandardBackend {
         if let Some(path) = &self.config_path {
             self.config.persist(path);
         }
-    }
-
-    /// Opens NVML if the selected GPU is an NVIDIA device that is awake right now.
-    fn ensure_nvml(&mut self) -> Option<&dyn NvmlApi> {
-        if !self.enable_nvml
-            || !self.power.is_nvidia()
-            || self.read_dgpu_runtime_status().as_deref() != Some("active")
-        {
-            return None;
-        }
-        if !self.nvml_load_attempted {
-            self.nvml_load_attempted = true;
-            self.nvml = (self.nvml_loader)();
-        }
-        self.nvml.as_deref()
     }
 
     /// Drops `NvmlClient` so `/dev/nvidiactl` is closed when RTD3 sleep or on-demand is desired.
@@ -1090,6 +1104,10 @@ impl HardwareBackend for LinuxStandardBackend {
         };
         self.restore_gpu_power();
         fans
+    }
+
+    fn shutdown_notes(&self) -> Vec<String> {
+        LinuxStandardBackend::shutdown_notes(self)
     }
 
     fn set_chord(&mut self, chord: ChordId) -> Result<(), CoreError> {

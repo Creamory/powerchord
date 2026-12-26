@@ -15,15 +15,16 @@ use crate::gpu::{
     enumerate_gpus, pci_dir, pci_identity, read_connectors, topology_fingerprint, GpuDevice, VENDOR_AMD,
     VENDOR_NVIDIA,
 };
+use crate::gpu_ownership::OwnershipFile;
 use crate::gpu_power::{
-    GpuPowerController, GpuPowerRequest, HwmonPort, NvmlPort, PowerLimitPort,
+    GpuPowerController, GpuPowerRequest, HwmonPort, NvmlPort, PowerLimitPort, Release,
 };
 use crate::gpu_usage::ensure_unused;
 use crate::platform::{
     self, finish_write, run_command, validate_brightness, CommandRunner, DeepPowerSave,
 };
 use crate::process::{not_owned, terminate_verified, ProcessIdentity, TerminateError};
-use gpu_access::PortError;
+use gpu_access::{restore_problem, FormerGpu, PortError};
 use gpu_poll::GpuPoll;
 
 mod gpu_access;
@@ -36,6 +37,11 @@ pub(super) struct PowerRuntime {
     /// our own request, so it can be brought back.
     selected: Option<GpuDevice>,
     gpu_power: GpuPowerController,
+    /// Not selected any more, or left behind by an earlier run, with a limit of ours in force.
+    former_gpus: Vec<FormerGpu>,
+    ownership: Option<OwnershipFile>,
+    /// What the shutdown could not restore.
+    shutdown_notes: Vec<String>,
     gpu_poll: GpuPoll,
     cpu_power: CpuPowerMonitor,
     battery: BatterySummary,
@@ -50,11 +56,19 @@ pub(super) struct PowerRuntime {
 }
 
 impl PowerRuntime {
-    pub(super) fn new(sysfs_root: &Path, gpus: Vec<GpuDevice>) -> Self {
+    pub(super) fn new(
+        sysfs_root: &Path,
+        gpus: Vec<GpuDevice>,
+        runtime_dir: Option<&Path>,
+    ) -> Self {
+        let ownership = runtime_dir.map(OwnershipFile::new);
         let mut runtime = Self {
-            selected: gpus.iter().find(|g| g.selected).cloned(),
+            selected: None,
             gpus,
-            gpu_power: GpuPowerController::default(),
+            gpu_power: GpuPowerController::attached(None, ownership.clone()),
+            former_gpus: Vec::new(),
+            ownership,
+            shutdown_notes: Vec::new(),
             gpu_poll: GpuPoll::default(),
             cpu_power: CpuPowerMonitor::default(),
             battery: BatterySummary::default(),
@@ -67,9 +81,58 @@ impl PowerRuntime {
             // Tools such as `iw` act on the live system, so never run them for a fake tree.
             runner: (sysfs_root == Path::new("/sys")).then_some(run_command as CommandRunner),
         };
-        runtime.gpu_power.bind(runtime.selected.as_ref().map(GpuDevice::identity));
+        runtime.select(runtime.gpus.iter().find(|g| g.selected).cloned());
+        runtime.adopt_other_claims();
         runtime.cpu_power.rediscover(sysfs_root);
         runtime
+    }
+
+    fn controller_for(&mut self, gpu: &GpuDevice) -> GpuPowerController {
+        let identity = gpu.identity();
+        match self.former_gpus.iter().position(|f| f.gpu.identity() == identity) {
+            Some(i) => {
+                let mut controller = self.former_gpus.remove(i).controller;
+                controller.invalidate();
+                controller
+            }
+            None => GpuPowerController::attached(Some(identity), self.ownership.clone()),
+        }
+    }
+
+    /// An earlier run may have left limits on GPUs that are not the selected one.
+    fn adopt_other_claims(&mut self) {
+        let known = |former: &[FormerGpu], gpu: &GpuDevice| {
+            former.iter().any(|f| f.gpu.identity() == gpu.identity())
+        };
+        for gpu in self.gpus.iter().filter(|g| !g.selected).cloned().collect::<Vec<_>>() {
+            if !known(&self.former_gpus, &gpu) {
+                let controller = self.controller_for(&gpu);
+                self.keep_former(gpu, controller);
+            }
+        }
+    }
+
+    fn keep_former(&mut self, gpu: GpuDevice, controller: GpuPowerController) {
+        if controller.owns_limit() {
+            self.former_gpus.push(FormerGpu { gpu, controller, ticks_left: 0, problem: None });
+        }
+    }
+
+    /// Changes the GPU being controlled. Nothing is carried over from one device to another, and
+    /// a limit still in force on the old one is not forgotten.
+    fn select(&mut self, gpu: Option<GpuDevice>) {
+        let identity = gpu.as_ref().map(GpuDevice::identity);
+        if self.gpu_power.identity() != identity.as_deref() {
+            let next = match &gpu {
+                Some(gpu) => self.controller_for(gpu),
+                None => GpuPowerController::attached(None, self.ownership.clone()),
+            };
+            let old = std::mem::replace(&mut self.gpu_power, next);
+            if let Some(gpu) = self.selected.take() {
+                self.keep_former(gpu, old);
+            }
+        }
+        self.selected = gpu;
     }
 
     /// External power as far as it is known. Unknown is neither AC nor battery.
@@ -114,7 +177,16 @@ impl LinuxStandardBackend {
 
     /// Reacts to devices appearing or disappearing. Returns true when the set of GPUs changed.
     fn rediscover_devices(&mut self) -> bool {
-        let gpus = enumerate_gpus(&self.sysfs_root);
+        let mut gpus = enumerate_gpus(&self.sysfs_root);
+        // A working GPU is not given up because a better placed one appeared.
+        let current = self.power.selected.as_ref().map(GpuDevice::identity);
+        let still_there =
+            |g: &GpuDevice| g.role == GpuRole::Discrete && Some(g.identity()) == current;
+        if let Some(i) = gpus.iter().position(still_there) {
+            for (n, gpu) in gpus.iter_mut().enumerate() {
+                gpu.selected = n == i;
+            }
+        }
         let ids = |list: &[GpuDevice]| list.iter().map(GpuDevice::identity).collect::<Vec<_>>();
         let gpus_changed = ids(&gpus) != ids(&self.power.gpus);
         let found = gpus.iter().find(|g| g.selected).cloned();
@@ -137,8 +209,9 @@ impl LinuxStandardBackend {
             self.dgpu_audio_bdf = find_dgpu_audio(&self.sysfs_root, self.dgpu_bdf.as_deref());
             self.capabilities.has_dgpu = found.is_some();
             self.capabilities.dgpu_wired_outputs = external_outputs(found.as_ref());
-            self.power.gpu_power.bind(found.as_ref().map(GpuDevice::identity));
-            self.power.selected = found;
+            self.power.select(found);
+            self.power.adopt_other_claims();
+            self.restore_former_gpus();
         }
 
         // Batteries can be inserted later. Vendor providers keep their own state and stay.
@@ -179,6 +252,7 @@ impl LinuxStandardBackend {
             self.power.cpu_power.rediscover(&self.sysfs_root);
             self.refresh_charge_limit();
         }
+        self.restore_former_gpus();
         if resumed || ac_changed || gpus_changed {
             self.power.gpu_power.invalidate();
             let profile = self.config.active_profile().clone();
@@ -446,10 +520,37 @@ impl LinuxStandardBackend {
     }
 
     /// Puts the original power limit back on shutdown. A sleeping GPU is not woken for this.
+    /// What stays changed is recorded for the next start where there is a runtime directory.
     pub(super) fn restore_gpu_power(&mut self) {
-        if !self.read_only && self.power.gpu_power.owns_limit() {
-            let _ = self.with_power_port(|ctl, port| ctl.release(port));
+        self.power.shutdown_notes.clear();
+        if self.read_only {
+            return;
         }
+        let mut left = Vec::new();
+        if self.power.gpu_power.owns_limit() {
+            let problem = restore_problem(self.with_power_port(|ctl, port| ctl.release(port)));
+            if let Some(id) = self.power.gpu_power.identity().filter(|_| self.power.gpu_power.owns_limit()) {
+                left.push((id.to_string(), problem));
+            }
+        }
+        for former in &mut self.power.former_gpus {
+            former.ticks_left = 0;
+        }
+        self.restore_former_gpus();
+        left.extend(
+            self.power.former_gpus.iter().map(|f| (f.gpu.identity(), f.problem.clone())),
+        );
+        self.power.shutdown_notes = left
+            .into_iter()
+            .map(|(id, why)| {
+                let why = why.unwrap_or_else(|| "GPU uykuda ve bunun için uyandırılmadı".into());
+                format!("{id}: özgün GPU güç sınırı geri yüklenmedi: {why}")
+            })
+            .collect();
+    }
+
+    pub(super) fn shutdown_notes(&self) -> Vec<String> {
+        self.power.shutdown_notes.clone()
     }
 
     /// Per-tick refresh of facts that need no driver access.
@@ -622,7 +723,11 @@ impl LinuxStandardBackend {
             .filter(|s| s.is_problem())
             .map(|s| format!("{}: {}", s.id, s.reason.as_deref().unwrap_or("uygulanamadı")))
             .collect();
-        warnings.extend(self.power.gpu_power.warning().map(str::to_string));
+        warnings.extend(self.power.gpu_power.warnings().cloned());
+        warnings.extend(self.power.former_gpus.iter().filter_map(|f| {
+            let why = f.problem.as_ref()?;
+            Some(format!("{}: özgün güç sınırı geri yüklenemedi: {why}.", f.gpu.identity()))
+        }));
         for unit in &self.power.battery.units {
             if unit.charge_behaviour.as_deref().is_some_and(|b| b.starts_with("inhibit-charge")) {
                 warnings.push(format!(
