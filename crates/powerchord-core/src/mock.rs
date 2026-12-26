@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use crate::automation::{ActiveRules, Rule};
 use crate::backend::{CoreError, HardwareBackend};
 use crate::battery::BatterySummary;
 use crate::chord::{ChordId, ChordProfile, DgpuPolicy, FanMode};
@@ -30,6 +31,7 @@ pub struct MockNitro16Backend {
     config: PowerChordConfig,
     config_path: Option<PathBuf>,
     sim: SimScenarioState,
+    rules: ActiveRules,
     cpu_temp_c: f32,
     gpu_temp_c: f32,
     cpu_usage_pct: f32,
@@ -66,6 +68,7 @@ impl MockNitro16Backend {
             config,
             config_path,
             sim: SimScenarioState::default(),
+            rules: ActiveRules::default(),
             cpu_temp_c: 44.0,
             gpu_temp_c: 42.0,
             cpu_usage_pct: 12.0,
@@ -440,40 +443,23 @@ impl MockNitro16Backend {
         Some((remaining_wh / self.battery_power_w).clamp(0.1, 24.0))
     }
 
-    fn switch_chord(&mut self, chord: ChordId) {
-        self.config.active_chord = chord;
-        let overdrive = self.config.profile(chord).lcd_overdrive;
-        self.config.lcd_overdrive = overdrive;
+    /// Puts the profile of a chord that has just become active in force.
+    fn chord_switched(&mut self) {
+        self.config.lcd_overdrive = self.config.active_profile().lcd_overdrive;
         self.cpu_curve_state.reset();
         self.gpu_curve_state.reset();
-        self.persist_config();
         self.recompute_derived_instant();
     }
 
-    fn apply_automation_for_ac(&mut self, on_ac: bool) {
-        if self.config.is_held() {
-            return;
-        }
-        if !on_ac && self.config.automation.auto_low_on_battery {
-            self.config.active_chord = ChordId::Low;
-            self.persist_config();
-        }
+    fn automatic_chord(&self) -> ChordId {
+        self.rules.chord(&self.config.automation).unwrap_or(self.config.chosen_chord())
     }
 
-    fn apply_automation_for_workload(&mut self, workload: MockWorkload) {
-        if self.config.is_held() {
-            return;
-        }
-        match workload {
-            MockWorkload::Gaming if self.config.automation.auto_max_on_gaming => {
-                self.config.active_chord = ChordId::Max;
-                self.persist_config();
-            }
-            MockWorkload::LocalLlm if self.config.automation.auto_max_llm_on_llm => {
-                self.config.active_chord = ChordId::MaxLlm;
-                self.persist_config();
-            }
-            _ => {}
+    fn follow_rules(&mut self) {
+        let chord = self.automatic_chord();
+        if !self.config.is_held() && chord != self.config.active_chord {
+            self.config.override_chord(chord);
+            self.chord_switched();
         }
     }
 }
@@ -592,14 +578,17 @@ impl HardwareBackend for MockNitro16Backend {
     }
 
     fn set_chord(&mut self, chord: ChordId) -> Result<(), CoreError> {
-        self.config.cancel_hold();
-        self.switch_chord(chord);
+        self.rules.clear();
+        self.config.choose_chord(chord);
+        self.persist_config();
+        self.chord_switched();
         Ok(())
     }
 
     fn set_chord_hold(&mut self, chord: Option<ChordId>) -> Result<(), CoreError> {
-        if let Some(target) = self.config.apply_hold(chord) {
-            self.switch_chord(target);
+        if self.config.apply_hold(chord).is_some() {
+            self.config.override_chord(chord.unwrap_or_else(|| self.automatic_chord()));
+            self.chord_switched();
         }
         Ok(())
     }
@@ -671,6 +660,7 @@ impl HardwareBackend for MockNitro16Backend {
     fn set_automation(&mut self, automation: AutomationConfig) -> Result<(), CoreError> {
         self.config.automation = automation;
         self.persist_config();
+        self.follow_rules();
         Ok(())
     }
 
@@ -740,8 +730,9 @@ impl HardwareBackend for MockNitro16Backend {
     fn set_sim_ac_power(&mut self, on_ac: bool) -> Result<(), CoreError> {
         let was_ac = self.sim.on_ac_power;
         self.sim.on_ac_power = on_ac;
-        if was_ac && !on_ac {
-            self.apply_automation_for_ac(on_ac);
+        if was_ac != on_ac {
+            self.rules.set_on_battery(!on_ac);
+            self.follow_rules();
         }
         self.recompute_derived_instant();
         Ok(())
@@ -749,7 +740,12 @@ impl HardwareBackend for MockNitro16Backend {
 
     fn set_sim_workload(&mut self, workload: MockWorkload) -> Result<(), CoreError> {
         self.sim.workload = workload;
-        self.apply_automation_for_workload(workload);
+        self.rules.set_workload(match workload {
+            MockWorkload::Gaming => Some(Rule::Gaming),
+            MockWorkload::LocalLlm => Some(Rule::LocalLlm),
+            _ => None,
+        });
+        self.follow_rules();
         self.recompute_derived_instant();
         Ok(())
     }
@@ -819,6 +815,36 @@ mod tests {
 
         backend.set_sim_workload(MockWorkload::Gaming).unwrap();
         assert_eq!(backend.snapshot().active_chord, ChordId::Max);
+    }
+
+    #[test]
+    fn automation_ends_with_its_reason_and_is_not_saved() {
+        let t = crate::testutil::TempTree::new("mock-auto");
+        let path = t.base.join("config.toml");
+        let saved = || PowerChordConfig::load_from_path(&path).unwrap().active_chord;
+        let mut backend = MockNitro16Backend::new(Some(path.clone()));
+        backend.set_chord(ChordId::Medium).unwrap();
+        backend.set_sim_ac_power(false).unwrap();
+        assert_eq!((backend.snapshot().active_chord, saved()), (ChordId::Low, ChordId::Medium));
+        backend.set_sim_workload(MockWorkload::Gaming).unwrap();
+        assert_eq!((backend.snapshot().active_chord, saved()), (ChordId::Max, ChordId::Medium));
+        backend.set_sim_workload(MockWorkload::Idle).unwrap();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Low);
+        backend.set_sim_ac_power(true).unwrap();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Medium);
+
+        // A manual choice during automation is the user's.
+        backend.set_sim_ac_power(false).unwrap();
+        backend.set_chord(ChordId::Max).unwrap();
+        backend.set_sim_ac_power(true).unwrap();
+        assert_eq!((backend.snapshot().active_chord, saved()), (ChordId::Max, ChordId::Max));
+
+        // A hold wins; what changed meanwhile counts once it ends.
+        backend.set_chord_hold(Some(ChordId::Medium)).unwrap();
+        backend.set_sim_ac_power(false).unwrap();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Medium);
+        backend.set_chord_hold(None).unwrap();
+        assert_eq!((backend.snapshot().active_chord, saved()), (ChordId::Low, ChordId::Max));
     }
 
     #[test]

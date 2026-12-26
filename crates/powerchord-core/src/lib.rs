@@ -1,4 +1,5 @@
 pub mod acer;
+mod automation;
 pub mod backend;
 pub mod battery;
 pub mod chord;

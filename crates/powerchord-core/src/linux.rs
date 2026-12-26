@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::acer::{unsupported, AcerNitroExtension, GenericLaptopExtension, VendorExtension};
+use crate::automation::{ActiveRules, Rule};
 use crate::backend::{CoreError, HardwareBackend};
 use crate::chord::{ChordId, ChordProfile, DgpuPolicy, FanMode};
 use crate::clock::{Clock, ResumeDetector, SystemClock};
@@ -166,9 +167,9 @@ pub struct LinuxStandardBackend {
     vendor: Option<Box<dyn VendorExtension>>,
     telemetry: TelemetrySnapshot,
     power: PowerRuntime,
+    /// Last known state, also while a hold is in force.
     prev_on_ac: Option<bool>,
-    chord_before_battery: Option<ChordId>,
-    chord_before_workload: Option<ChordId>,
+    rules: ActiveRules,
     detected_workload_kind: DetectedWorkload,
     detected_workload_ticks: u32,
     idle_workload_ticks: u32,
@@ -338,8 +339,7 @@ impl LinuxStandardBackend {
             telemetry: initial_telemetry,
             power,
             prev_on_ac: None,
-            chord_before_battery: None,
-            chord_before_workload: None,
+            rules: ActiveRules::default(),
             detected_workload_kind: DetectedWorkload::None,
             detected_workload_ticks: 0,
             idle_workload_ticks: 0,
@@ -350,8 +350,11 @@ impl LinuxStandardBackend {
         };
 
         backend.prev_cpu_stat = read_cpu_stat(&backend.proc_root);
+        // Settles the chord first, so that nothing of the other profile is applied in between.
+        backend.refresh_battery();
+        backend.follow_external_power();
+        backend.config.override_chord(backend.automatic_chord());
         backend.refresh_telemetry();
-        backend.prev_on_ac = backend.power.external_power();
         backend.init_power();
         // A fan failure is surfaced in the snapshot and retried by the next tick.
         let _ = backend.apply_active_profile();
@@ -600,12 +603,15 @@ impl LinuxStandardBackend {
         chord: ChordId,
         is_manual: bool,
     ) -> Result<(), CoreError> {
-        self.config.active_chord = chord;
         self.cooling.reset_curves();
-        if is_manual && self.detected_workload_kind != DetectedWorkload::None {
-            self.manual_override = true;
+        if is_manual {
+            self.config.choose_chord(chord);
+            self.rules.clear();
+            self.manual_override = self.detected_workload_kind != DetectedWorkload::None;
+            self.persist_config();
+        } else {
+            self.config.override_chord(chord);
         }
-        self.persist_config();
         let applied = self.apply_active_profile();
         self.refresh_telemetry();
         applied
@@ -680,87 +686,65 @@ impl LinuxStandardBackend {
         DetectedWorkload::None
     }
 
+    /// The chord without any hold: what automation asks for, or else the user's choice.
+    fn automatic_chord(&self) -> ChordId {
+        self.rules.chord(&self.config.automation).unwrap_or(self.config.chosen_chord())
+    }
+
+    /// Notices a change between adapter and battery. The first known state counts as one, missing
+    /// data never does.
+    fn follow_external_power(&mut self) {
+        let known = self.power.external_power();
+        if let Some(on_ac) = known.filter(|_| known != self.prev_on_ac) {
+            self.rules.set_on_battery(!on_ac);
+            self.prev_on_ac = known;
+        }
+    }
+
     fn run_automation(&mut self) {
-        // AC and workload changes are picked up from the same baseline once the hold ends.
+        self.follow_external_power();
+        // Its outcome is picked up when the hold ends. Workloads are looked for again then.
         if self.config.is_held() {
             return;
         }
-        let auto = self.config.automation.clone();
-        let on_ac = self.telemetry.on_ac_power;
-
-        // AC <-> Battery transition with remembered chord. Missing AC data is not a transition.
-        let known_ac = self.power.external_power();
-        if let (Some(prev_ac), Some(on_ac)) = (self.prev_on_ac, known_ac) {
-            if prev_ac && !on_ac && auto.auto_low_on_battery {
-                if self.config.active_chord != ChordId::Low {
-                    self.chord_before_battery = Some(self.config.active_chord);
-                }
-                let _ = self.switch_chord_internal(ChordId::Low, false);
-            } else if !prev_ac && on_ac && auto.auto_low_on_battery {
-                if self.config.active_chord == ChordId::Low {
-                    let restore = self.chord_before_battery.take().unwrap_or(ChordId::Medium);
-                    let _ = self.switch_chord_internal(restore, false);
-                } else {
-                    self.chord_before_battery = None;
-                }
-            }
+        self.follow_workload();
+        let chord = self.automatic_chord();
+        if chord != self.config.active_chord {
+            let _ = self.switch_chord_internal(chord, false);
         }
-        self.prev_on_ac = known_ac.or(self.prev_on_ac);
+    }
 
-        // Workload detection with 2-tick enter / 8-tick exit hysteresis & manual override respect.
+    /// Workload detection with 2-tick enter / 8-tick exit hysteresis & manual override respect.
+    fn follow_workload(&mut self) {
         let detected = self.detect_active_workload();
-        match detected {
+        let auto = &self.config.automation;
+        let (rule, enabled) = match detected {
             DetectedWorkload::None => {
                 self.detected_workload_ticks = 0;
                 if self.detected_workload_kind != DetectedWorkload::None {
                     self.idle_workload_ticks += 1;
                     if self.idle_workload_ticks >= 8 {
-                        let base = self.chord_before_workload.take();
                         self.detected_workload_kind = DetectedWorkload::None;
                         self.idle_workload_ticks = 0;
-                        let was_manual = self.manual_override;
                         self.manual_override = false;
-                        if !was_manual {
-                            let target = if !on_ac && auto.auto_low_on_battery {
-                                ChordId::Low
-                            } else {
-                                base.unwrap_or(ChordId::Medium)
-                            };
-                            if self.config.active_chord != target {
-                                let _ = self.switch_chord_internal(target, false);
-                            }
-                        }
+                        self.rules.set_workload(None);
                     }
                 }
+                return;
             }
-            kind => {
-                self.idle_workload_ticks = 0;
-                let enabled = match kind {
-                    DetectedWorkload::LocalLlm => auto.auto_max_llm_on_llm,
-                    DetectedWorkload::Gaming => auto.auto_max_on_gaming,
-                    DetectedWorkload::None => false,
-                };
-                if !enabled {
-                    return;
-                }
-                if self.detected_workload_kind != kind {
-                    self.detected_workload_ticks += 1;
-                    if self.detected_workload_ticks >= 2 {
-                        let target_chord = match kind {
-                            DetectedWorkload::LocalLlm => ChordId::MaxLlm,
-                            DetectedWorkload::Gaming => ChordId::Max,
-                            DetectedWorkload::None => self.config.active_chord,
-                        };
-                        if self.detected_workload_kind == DetectedWorkload::None {
-                            self.chord_before_workload = Some(self.config.active_chord);
-                        }
-                        self.detected_workload_kind = kind;
-                        self.detected_workload_ticks = 0;
-                        if !self.manual_override && self.config.active_chord != target_chord {
-                            let _ = self.switch_chord_internal(target_chord, false);
-                        }
-                    }
-                }
+            DetectedWorkload::LocalLlm => (Rule::LocalLlm, auto.auto_max_llm_on_llm),
+            DetectedWorkload::Gaming => (Rule::Gaming, auto.auto_max_on_gaming),
+        };
+        self.idle_workload_ticks = 0;
+        if !enabled || self.detected_workload_kind == detected {
+            return;
+        }
+        self.detected_workload_ticks += 1;
+        if self.detected_workload_ticks >= 2 {
+            self.detected_workload_kind = detected;
+            self.detected_workload_ticks = 0;
+            if !self.manual_override {
+                self.rules.set_workload(Some(rule));
             }
         }
     }
@@ -1118,15 +1102,14 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_chord(&mut self, chord: ChordId) -> Result<(), CoreError> {
-        self.config.cancel_hold();
         self.switch_chord_internal(chord, true)
     }
 
     fn set_chord_hold(&mut self, chord: Option<ChordId>) -> Result<(), CoreError> {
-        match self.config.apply_hold(chord) {
-            Some(target) => self.switch_chord_internal(target, false),
-            None => Ok(()),
+        if self.config.apply_hold(chord).is_none() {
+            return Ok(());
         }
+        self.switch_chord_internal(chord.unwrap_or_else(|| self.automatic_chord()), false)
     }
 
     fn chord_hold_active(&self) -> bool {
@@ -1529,6 +1512,115 @@ mod tests {
         backend.apply_active_profile().unwrap();
         assert_eq!(read_trimmed(&bl.join("brightness")).as_deref(), Some("32768"));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A laptop with an adapter and a configuration file whose saved chord is `chord`.
+    fn laptop(label: &str, online: &str, chord: ChordId) -> (PathBuf, PathBuf, PathBuf) {
+        let (base, sysfs, _) = make_temp_roots(label);
+        let ac = sysfs.join("class/power_supply/ACAD");
+        write_file(&ac.join("type"), "Mains\n");
+        write_file(&ac.join("online"), online);
+        let mut config = PowerChordConfig { active_chord: chord, ..PowerChordConfig::default() };
+        for profile in config.profiles.values_mut() {
+            profile.lcd_overdrive = profile.id == ChordId::Max;
+        }
+        config.save_to_path(&base.join("config.toml")).unwrap();
+        (base.clone(), ac.join("online"), base.join("config.toml"))
+    }
+
+    fn start(base: &Path) -> LinuxStandardBackend {
+        let config = Some(base.join("config.toml"));
+        LinuxStandardBackend::with_roots(base.join("sys"), base.join("proc"), config, false, false)
+    }
+
+    #[test]
+    fn automatic_switches_are_never_saved_as_the_users_choice() {
+        let (base, online, config) = laptop("auto-saved", "1", ChordId::Max);
+        let saved = || PowerChordConfig::load_from_path(&config).unwrap();
+        let mut backend = start(&base);
+        write_file(&online, "0\n");
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Low);
+        assert!(!backend.snapshot().config.lcd_overdrive);
+        assert_eq!(saved().active_chord, ChordId::Max);
+        // Saving something else meanwhile does not let the override through either.
+        backend.set_theme(ThemeId::Daylight).unwrap();
+        assert_eq!((saved().active_chord, saved().lcd_overdrive), (ChordId::Max, true));
+
+        // Restarted on battery, plugged in later.
+        drop(backend);
+        let mut backend = start(&base);
+        assert_eq!(backend.snapshot().active_chord, ChordId::Low);
+        write_file(&online, "1\n");
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Max);
+
+        // Restarted after the adapter came back.
+        write_file(&online, "0\n");
+        backend.tick();
+        drop(backend);
+        write_file(&online, "1\n");
+        assert_eq!(start(&base).snapshot().active_chord, ChordId::Max);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_choice_made_on_battery_is_the_users_choice() {
+        let (base, online, config) = laptop("auto-manual", "0", ChordId::Max);
+        let saved = || PowerChordConfig::load_from_path(&config).unwrap().active_chord;
+        let mut backend = start(&base);
+        assert_eq!(backend.snapshot().active_chord, ChordId::Low);
+        backend.set_chord(ChordId::Medium).unwrap();
+        backend.tick();
+        assert_eq!((backend.snapshot().active_chord, saved()), (ChordId::Medium, ChordId::Medium));
+
+        // A workload on top of it returns to that choice.
+        write_file(&base.join("proc/77/comm"), "gamemoded\n");
+        backend.tick();
+        backend.tick();
+        assert_eq!((backend.snapshot().active_chord, saved()), (ChordId::Max, ChordId::Medium));
+        fs::remove_dir_all(base.join("proc/77")).unwrap();
+        for _ in 0..8 {
+            backend.tick();
+        }
+        assert_eq!(backend.snapshot().active_chord, ChordId::Medium);
+
+        // Low chosen by hand stays when the adapter returns.
+        backend.set_chord(ChordId::Low).unwrap();
+        write_file(&online, "1\n");
+        backend.tick();
+        assert_eq!((backend.snapshot().active_chord, saved()), (ChordId::Low, ChordId::Low));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_hold_saves_nothing_derived_from_the_held_profile() {
+        let (base, _, config) = laptop("hold-derived", "1", ChordId::Medium);
+        let saved = || PowerChordConfig::load_from_path(&config).unwrap();
+        let mut backend = start(&base);
+        backend.set_chord_hold(Some(ChordId::Max)).unwrap();
+        backend.set_theme(ThemeId::Daylight).unwrap();
+        assert!(backend.snapshot().config.lcd_overdrive);
+        assert_eq!((saved().active_chord, saved().lcd_overdrive), (ChordId::Medium, false));
+        backend.set_chord_hold(None).unwrap();
+        assert_eq!((saved().active_chord, saved().lcd_overdrive), (ChordId::Medium, false));
+        assert!(!backend.snapshot().config.lcd_overdrive);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_hold_over_an_automatic_chord_returns_to_automation() {
+        let (base, online, config) = laptop("hold-over-auto", "0", ChordId::Max);
+        let mut backend = start(&base);
+        backend.set_chord_hold(Some(ChordId::Medium)).unwrap();
+        backend.set_chord_hold(None).unwrap();
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Low);
+        write_file(&online, "1\n");
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Max);
+        assert_eq!(PowerChordConfig::load_from_path(&config).unwrap().active_chord, ChordId::Max);
         let _ = fs::remove_dir_all(&base);
     }
 

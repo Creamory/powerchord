@@ -524,10 +524,10 @@ fn unknown_ac_state_triggers_nothing_and_is_not_reported_as_ac_loss() {
     assert!(b.snapshot().telemetry.on_ac_power);
     assert_eq!(b.snapshot().controls.battery.external_power, None);
 
-    // First real reading is "on battery": a fact, but not a transition.
+    // The first real reading is judged like the state at startup.
     write_file(&bat.join("status"), "Discharging");
     b.tick();
-    assert_eq!(b.snapshot().active_chord, ChordId::Medium);
+    assert_eq!(b.snapshot().active_chord, ChordId::Low);
     write_file(&bat.join("status"), "Charging");
     b.tick();
     write_file(&bat.join("status"), "Unknown");
