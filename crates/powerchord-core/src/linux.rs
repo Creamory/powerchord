@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -12,13 +11,15 @@ use crate::clock::{Clock, ResumeDetector, SystemClock};
 use crate::config::{AutomationConfig, KeyboardConfig, PowerChordConfig, ThemeId, UsbOffCharging};
 use crate::control::control_id;
 use crate::device::{DeviceCapabilities, DeviceInfo};
-use crate::cooling::{CoolingController, CoolingInputs};
+use crate::cooling::{CoolingController, CoolingInputs, RequestOrigin};
 use crate::display::{DisplayReport, DisplayReportSlot};
 use crate::fan::FanCurve;
 use crate::gpu::{enumerate_gpus, GpuDevice, GpuRole};
 use crate::nvml::{NvmlApi, NvmlClient, NvmlLoader, NvmlTelemetry};
+use crate::process::effective_uid;
 use crate::sensors::{
-    self, GpuPower, SampleScope, SampleStatus, SensorClass, SensorTelemetry, SensorTracker,
+    self, GpuPower, SampleScope, SampleStatus, SensorClass, SensorSample, SensorTelemetry,
+    SensorTracker,
 };
 use crate::telemetry::{
     DgpuPowerState, DgpuProcess, MockWorkload, SimScenarioState, SystemSnapshot, TelemetrySnapshot,
@@ -160,6 +161,8 @@ pub struct LinuxStandardBackend {
     resume: ResumeDetector,
     sensor_tracker: SensorTracker,
     gpu_power: GpuPower,
+    /// GPU temperature read in the last refresh itself. The one in `telemetry` may be cached.
+    gpu_temp_now: SensorSample,
     /// `Clock::boottime` of the last telemetry refresh.
     sampled_at: Duration,
     cooling: CoolingController,
@@ -177,6 +180,8 @@ pub struct LinuxStandardBackend {
     last_note: Option<String>,
     display_report: DisplayReportSlot,
     tick_count: u64,
+    /// Set by `shutdown`. Nothing is changed any more, in the hardware or in the configuration.
+    stopping: bool,
 }
 
 /// Where a backend reads and writes.
@@ -196,8 +201,7 @@ impl LinuxStandardBackend {
     /// Creates a backend targeting real `/sys` and `/proc`.
     /// Automatically enforces `read_only = true` if the current process is not root (`uid != 0`).
     pub fn new(config_path: Option<PathBuf>, requested_read_only: bool) -> Self {
-        let uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000);
-        let read_only = requested_read_only || uid != 0;
+        let read_only = requested_read_only || effective_uid() != 0;
         // Set by systemd.
         let runtime_dir = std::env::var_os("RUNTIME_DIRECTORY")
             .and_then(|dirs| std::env::split_paths(&dirs).next())
@@ -332,6 +336,7 @@ impl LinuxStandardBackend {
             clock,
             sensor_tracker: SensorTracker::new(),
             gpu_power: GpuPower::Unknown,
+            gpu_temp_now: SensorSample::default(),
             sampled_at: Duration::ZERO,
             cooling,
             vendor_probe: ProbeSchedule::new(),
@@ -347,6 +352,7 @@ impl LinuxStandardBackend {
             last_note: None,
             display_report: DisplayReportSlot::default(),
             tick_count: 0,
+            stopping: false,
         };
 
         backend.prev_cpu_stat = read_cpu_stat(&backend.proc_root);
@@ -356,8 +362,8 @@ impl LinuxStandardBackend {
         backend.config.override_chord(backend.automatic_chord());
         backend.refresh_telemetry();
         backend.init_power();
-        // A fan failure is surfaced in the snapshot and retried by the next tick.
-        let _ = backend.apply_active_profile();
+        backend.apply_profile_settings();
+        backend.start_cooling();
         backend
     }
 
@@ -367,6 +373,13 @@ impl LinuxStandardBackend {
 
     pub fn last_note(&self) -> Option<&str> {
         self.last_note.as_deref()
+    }
+
+    fn ensure_running(&self) -> Result<(), CoreError> {
+        if self.stopping {
+            return Err(CoreError::ShuttingDown);
+        }
+        Ok(())
     }
 
     fn persist_config(&mut self) {
@@ -439,6 +452,7 @@ impl LinuxStandardBackend {
                     "Sistem / masaüstü bileşeni".to_string()
                 },
                 releasable,
+                start_time: None,
             });
         }
         found
@@ -475,6 +489,7 @@ impl LinuxStandardBackend {
                                 "Sistem / masaüstü bileşeni".to_string()
                             },
                             releasable,
+                            start_time: None,
                         },
                     );
                 }
@@ -483,9 +498,15 @@ impl LinuxStandardBackend {
         by_pid.into_values().collect()
     }
 
-    /// Applies everything it can. An error means that the fan interface is broken; it is also
-    /// surfaced in the snapshot and retried by the next tick.
-    fn apply_active_profile(&mut self) -> Result<(), CoreError> {
+    /// Applies everything it can and samples again. An error means that the fan interface is
+    /// broken; it is also surfaced in the snapshot and retried by the next tick.
+    fn apply_active_profile(&mut self, origin: RequestOrigin) -> Result<(), CoreError> {
+        self.apply_profile_settings();
+        self.apply_fan_mode(origin)
+    }
+
+    /// Everything in the active profile except the fans.
+    fn apply_profile_settings(&mut self) {
         let profile = self.config.active_profile().clone();
         self.config.lcd_overdrive = profile.lcd_overdrive;
         self.apply_power_controls(&profile);
@@ -495,9 +516,8 @@ impl LinuxStandardBackend {
                 "Salt-okunur mod aktif: profil bellekte güncellendi, /sys yazımı yapılmadı"
                     .to_string(),
             );
-            return Ok(());
+            return;
         }
-        let fans = self.apply_fan_mode(profile.fan_mode);
         if let Some(ref mut ext) = self.vendor {
             if self.capabilities.has_lcd_overdrive {
                 let result = ext.set_lcd_overdrive(profile.lcd_overdrive, self.read_only);
@@ -508,7 +528,6 @@ impl LinuxStandardBackend {
                 );
             }
         }
-        fans
     }
 
     /// Looks for a fan driver that was loaded after startup and takes it over.
@@ -531,25 +550,39 @@ impl LinuxStandardBackend {
             ext.sync_initial_config(&mut self.config);
         }
         self.vendor = Some(ext);
+        self.refresh_fan_capabilities();
         self.refresh_charge_limit();
+        // An idle GPU was not asked for this tick. Now a curve may need its temperature.
+        self.refresh_telemetry();
     }
 
     fn sample_age(&self) -> Duration {
         self.clock.boottime().saturating_sub(self.sampled_at)
     }
 
-    fn apply_fan_mode(&mut self, mode: FanMode) -> Result<(), CoreError> {
-        match self.vendor.as_deref_mut() {
-            Some(ext) => self.cooling.request_mode(mode, ext, self.read_only),
-            None => Ok(()),
-        }
+    /// Puts the fan mode of the active profile in force, based on samples taken now.
+    fn apply_fan_mode(&mut self, origin: RequestOrigin) -> Result<(), CoreError> {
+        self.refresh_telemetry();
+        self.run_cooling(Some(origin))
     }
 
-    /// Runs the fan policy on fresh samples. If the system slept or stalled since they were taken,
-    /// they are taken again, and if that does not help the firmware gets the fans.
-    fn step_cooling(&mut self) {
+    /// The firmware has the fans at this point. Curves start with the first tick, full speed at
+    /// once. A failure is surfaced in the snapshot and retried by the next tick.
+    fn start_cooling(&mut self) {
+        if self.config.active_profile().fan_mode == FanMode::Custom {
+            self.cooling.power_event();
+        } else {
+            let _ = self.run_cooling(Some(RequestOrigin::Automatic));
+        }
+        self.refresh_fan_capabilities();
+    }
+
+    /// Runs the fan policy on fresh samples, for a tick or for a newly requested profile. If the
+    /// system slept or stalled since they were taken, they are taken again, and if that does not
+    /// help the firmware gets the fans.
+    fn run_cooling(&mut self, request: Option<RequestOrigin>) -> Result<(), CoreError> {
         if self.vendor.is_none() {
-            return;
+            return Ok(());
         }
         if self.sample_age() > MAX_COMMAND_AGE {
             self.cooling.power_event();
@@ -558,7 +591,7 @@ impl LinuxStandardBackend {
         let too_old = self.sample_age() > MAX_COMMAND_AGE;
         let (Some(ext), Some(samples)) = (self.vendor.as_deref_mut(), &self.telemetry.sensors)
         else {
-            return;
+            return Ok(());
         };
         let mut cpu_temp = samples.cpu_temp.clone();
         if too_old && cpu_temp.status == SampleStatus::Valid {
@@ -566,15 +599,28 @@ impl LinuxStandardBackend {
         }
         let inputs = CoolingInputs {
             cpu_temp: &cpu_temp,
-            gpu_temp: &samples.gpu_temp,
+            gpu_temp: &self.gpu_temp_now,
             gpu_power: self.gpu_power,
         };
         let profile = self.config.active_profile();
-        self.cooling.step(profile, inputs, ext, self.read_only);
-        // The driver can be unloaded and loaded again at any time.
-        let present = ext.fan_interface_present();
-        self.capabilities.has_custom_fan_curve = present;
-        self.capabilities.has_independent_fans = present;
+        let result = if let Some(origin) = request {
+            self.cooling.request(profile, inputs, origin, ext, self.read_only)
+        } else {
+            self.cooling.step(profile, inputs, ext, self.read_only);
+            Ok(())
+        };
+        self.refresh_fan_capabilities();
+        result
+    }
+
+    /// Offers fan control only while the interface answers and accepts what it is told. The driver
+    /// can be unloaded and loaded again at any time. Attempts to restore the firmware mode do not
+    /// depend on this.
+    fn refresh_fan_capabilities(&mut self) {
+        let works = self.cooling.is_working()
+            && self.vendor.as_ref().is_some_and(|ext| ext.read_fan_command().is_some());
+        self.capabilities.has_custom_fan_curve = works;
+        self.capabilities.has_independent_fans = works;
     }
 
     fn sample_sensors(&mut self, nvml_temp: Option<(f32, Duration)>) -> SensorTelemetry {
@@ -588,9 +634,13 @@ impl LinuxStandardBackend {
         if self.gpu_power == GpuPower::Suspended {
             sensors::mark_gpu_suspended(&mut channels);
         }
+        let gpu_temp = |max_age| {
+            sensors::select_gpu_temp(&channels, self.gpu_power, bdf, nvml_temp, max_age)
+        };
+        self.gpu_temp_now = gpu_temp(Duration::ZERO);
         SensorTelemetry {
             cpu_temp: sensors::select_cpu_temp(&channels),
-            gpu_temp: sensors::select_gpu_temp(&channels, self.gpu_power, bdf, nvml_temp),
+            gpu_temp: gpu_temp(sensors::NVML_FRESH_FOR),
             cpu_fan: sensors::select_fan(&channels, SensorClass::CpuFan),
             gpu_fan: sensors::select_fan(&channels, SensorClass::GpuFan),
             readings: channels.into_iter().map(|c| c.reading).collect(),
@@ -612,9 +662,11 @@ impl LinuxStandardBackend {
         } else {
             self.config.override_chord(chord);
         }
-        let applied = self.apply_active_profile();
-        self.refresh_telemetry();
-        applied
+        self.apply_active_profile(if is_manual {
+            RequestOrigin::User
+        } else {
+            RequestOrigin::Automatic
+        })
     }
 
     /// Stops a process from the last snapshot. With an `owner`, only if it belongs to that user.
@@ -813,8 +865,8 @@ impl LinuxStandardBackend {
                             self.device.dgpu_model = name.clone();
                         }
                     }
-                    let processes = self.merge_dgpu_processes(nvml_tel.as_ref());
-                    self.remember_dgpu_processes(&processes);
+                    let mut processes = self.merge_dgpu_processes(nvml_tel.as_ref());
+                    self.remember_dgpu_processes(&mut processes);
                     for proc_info in &processes {
                         dgpu_wake_reasons.push(format!(
                             "{} (PID {}, {} MB VRAM) dGPU'yu açık tutuyor",
@@ -1064,8 +1116,12 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn tick(&mut self) {
+        if self.stopping {
+            return;
+        }
         self.tick_count += 1;
         let resumed = self.resume.poll(self.clock.as_ref());
+        self.power.collect_wifi_outcome();
         self.refresh_telemetry();
         let hardware_changed = self.sensor_tracker.take_device_change();
         self.find_late_vendor(resumed || hardware_changed);
@@ -1077,10 +1133,12 @@ impl HardwareBackend for LinuxStandardBackend {
         self.run_automation();
         self.revalidate_controls(resumed);
         // Last, so that the fan setting survives platform profile and driver side effects.
-        self.step_cooling();
+        let _ = self.run_cooling(None);
     }
 
     fn shutdown(&mut self) -> Result<(), CoreError> {
+        self.stopping = true;
+        self.power.wifi = None; // Queued commands are not started any more.
         let fans = match self.vendor.as_deref_mut() {
             Some(ext) => self.cooling.shutdown(ext, self.read_only),
             None => Ok(()),
@@ -1094,10 +1152,12 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_chord(&mut self, chord: ChordId) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.switch_chord_internal(chord, true)
     }
 
     fn set_chord_hold(&mut self, chord: Option<ChordId>) -> Result<(), CoreError> {
+        self.ensure_running()?;
         if self.config.apply_hold(chord).is_none() {
             return Ok(());
         }
@@ -1109,29 +1169,36 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_fan_mode(&mut self, mode: FanMode) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.config.active_profile_mut().fan_mode = mode;
         self.persist_config();
-        self.apply_fan_mode(mode)
+        self.apply_fan_mode(RequestOrigin::User)
     }
 
     fn set_dgpu_tgp_limit(&mut self, watts: u16) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.request_gpu_power(watts)
     }
 
     fn update_chord_profile(&mut self, mut profile: ChordProfile) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.validate_profile_update(&mut profile)?;
         profile.cpu_fan_curve.normalize();
         profile.gpu_fan_curve.normalize();
         let id = profile.id;
+        let fans = |p: &ChordProfile| (p.fan_mode, p.cpu_fan_curve.clone(), p.gpu_fan_curve.clone());
+        let origin = if fans(&profile) == fans(self.config.profile(id)) {
+            RequestOrigin::Automatic
+        } else {
+            RequestOrigin::User
+        };
         self.config.profiles.insert(id, profile);
         self.persist_config();
-        let applied = if id == self.config.active_chord {
-            self.apply_active_profile()
-        } else {
-            Ok(())
-        };
+        if id == self.config.active_chord {
+            return self.apply_active_profile(origin);
+        }
         self.refresh_telemetry();
-        applied
+        Ok(())
     }
 
     fn set_fan_curves(
@@ -1140,25 +1207,32 @@ impl HardwareBackend for LinuxStandardBackend {
         cpu_curve: FanCurve,
         gpu_curve: FanCurve,
     ) -> Result<(), CoreError> {
+        self.ensure_running()?;
         let profile = self.config.profile_mut(chord);
         profile.cpu_fan_curve = cpu_curve.normalized();
         profile.gpu_fan_curve = gpu_curve.normalized();
         profile.fan_mode = FanMode::Custom;
+        if chord == self.config.active_chord {
+            self.cooling.claim();
+        }
         self.persist_config();
         Ok(())
     }
 
     fn set_battery_charge_limit_80(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.request_charge_limit(enabled)
     }
 
     fn set_automation(&mut self, automation: AutomationConfig) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.config.automation = automation;
         self.persist_config();
         Ok(())
     }
 
     fn set_keyboard(&mut self, keyboard: KeyboardConfig) -> Result<(), CoreError> {
+        self.ensure_running()?;
         let mut kb = keyboard;
         kb.brightness = kb.brightness.min(100);
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
@@ -1171,6 +1245,7 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_usb_off_charging(&mut self, mode: UsbOffCharging) -> Result<(), CoreError> {
+        self.ensure_running()?;
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
         let result = ext.set_usb_off_charging(mode, self.read_only);
         self.record_vendor_control(control_id::USB_OFF_CHARGING, &setting_name(&mode), &result);
@@ -1181,6 +1256,7 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_lcd_overdrive(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.ensure_running()?;
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
         let result = ext.set_lcd_overdrive(enabled, self.read_only);
         self.record_vendor_control(control_id::LCD_OVERDRIVE, on_off(enabled), &result);
@@ -1192,6 +1268,7 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_boot_sound(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.ensure_running()?;
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
         let result = ext.set_boot_sound(enabled, self.read_only);
         self.record_vendor_control(control_id::BOOT_SOUND, on_off(enabled), &result);
@@ -1202,24 +1279,29 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_theme(&mut self, theme: ThemeId) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.config.theme = theme;
         self.persist_config();
         Ok(())
     }
 
     fn reset_gpu_clocks(&mut self) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.reset_gpu_clock_lock()
     }
 
     fn release_dgpu_process(&mut self, pid: u32) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.release_listed_process(pid, None)
     }
 
     fn release_dgpu_process_for(&mut self, pid: u32, caller_uid: u32) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.release_listed_process(pid, Some(caller_uid))
     }
 
     fn report_display(&mut self, report: DisplayReport) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.display_report.store(report, Instant::now())
     }
 
@@ -1256,6 +1338,9 @@ impl Drop for LinuxStandardBackend {
         }
     }
 }
+
+#[cfg(test)]
+mod fan_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1501,7 +1586,7 @@ mod tests {
 
         let mut backend = LinuxStandardBackend::with_roots(sysfs, procfs, None, false, false);
         backend.config.active_profile_mut().brightness_pct = Some(50);
-        backend.apply_active_profile().unwrap();
+        backend.apply_active_profile(RequestOrigin::User).unwrap();
         assert_eq!(read_trimmed(&bl.join("brightness")).as_deref(), Some("32768"));
 
         let _ = fs::remove_dir_all(&base);

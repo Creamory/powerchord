@@ -4,9 +4,13 @@
 //! a single bad value yields the default for that value only. Whenever the file on disk holds
 //! something this version could not represent, the original is preserved as `<name>.bak-N`
 //! before the first save replaces it. If it cannot be preserved, saving is refused.
+//!
+//! The root daemon only uses a file that nobody but root can write. It neither reads settings from
+//! nor writes to any other file, and works with defaults instead.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{fchown, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,12 +21,17 @@ use toml::{Table, Value};
 use crate::backend::CoreError;
 use crate::chord::{ChordId, ChordProfile};
 use crate::config::{KeyboardConfig, PowerChordConfig};
+use crate::directory::Directory;
 use crate::fan::FanCurve;
+use crate::process::effective_uid;
 use crate::telemetry::TelemetrySnapshot;
 
 const MAX_SYMLINKS: usize = 16;
 const MAX_BACKUPS: u32 = 999;
 const MAX_LISTED_FIELDS: usize = 5;
+/// Far above any real configuration, which is a few KiB.
+const MAX_TRUSTED_BYTES: u64 = 1024 * 1024;
+const CREATE_NEW: libc::c_int = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
 
 /// In-process state that travels with a config but is never written to disk or sent over IPC.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,25 +43,49 @@ pub struct ConfigRuntime {
     load_notes: Vec<String>,
     save_warning: Option<String>,
     backup_pending: bool,
+    /// The file was refused as untrusted. It stays as it is until the daemon starts again.
+    refused: bool,
 }
 
 impl PowerChordConfig {
     /// Loads the config from disk, or returns defaults when there is no file.
     ///
-    /// Unreadable or invalid content never fails the call; see [`Self::storage_warnings`].
+    /// Unreadable, invalid or (for root) untrusted content never fails the call; see
+    /// [`Self::storage_warnings`].
     pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => return Ok(Self::unusable(path, &err.to_string())),
+        Ok(Self::load_owned_by(path, required_owner()))
+    }
+
+    fn load_owned_by(path: &Path, owner: Option<u32>) -> Self {
+        let content = match owner {
+            Some(owner) => read_trusted(path, owner),
+            None => fs::read(path).map(Ok),
+        };
+        let bytes = match content {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(reason)) => return Self::refused(path, &reason),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Self::default(),
+            Err(err) => return Self::unusable(path, &err.to_string()),
         };
         let parsed = std::str::from_utf8(&bytes)
             .map_err(|err| err.to_string())
             .and_then(|raw| toml::from_str::<Table>(raw).map_err(|err| err.message().to_string()));
-        Ok(match parsed {
+        match parsed {
             Ok(user) => Self::from_user_table(&user),
             Err(reason) => Self::unusable(path, &reason),
-        })
+        }
+    }
+
+    fn refused(path: &Path, reason: &str) -> Self {
+        let mut cfg = Self::default();
+        cfg.runtime.refused = true;
+        cfg.runtime.load_warnings.push(format!(
+            "Yapılandırma dosyası güvenli değil, kullanılmadı ve değiştirilmeyecek; varsayılan \
+             ayarlarla başlandı ({}): {reason}. Dosya root'a ait olmalı ve yalnızca root yazabilmeli; \
+             düzelttikten sonra servisi yeniden başlatın",
+            path.display()
+        ));
+        cfg
     }
 
     fn unusable(path: &Path, reason: &str) -> Self {
@@ -156,12 +189,16 @@ impl PowerChordConfig {
 
     /// Atomically and durably replaces the config file.
     pub fn save_to_path(&self, path: &Path) -> Result<(), CoreError> {
-        self.store(path).map(|_| ())
+        self.store(path, required_owner()).map(|_| ())
     }
 
     /// Saves and remembers the outcome, so a failure reaches the snapshot instead of being lost.
     pub fn persist(&mut self, path: &Path) {
-        match self.store(path) {
+        self.persist_owned_by(path, required_owner());
+    }
+
+    fn persist_owned_by(&mut self, path: &Path, owner: Option<u32>) {
+        match self.store(path, owner) {
             Ok(backup) => {
                 self.runtime.save_warning = None;
                 self.runtime.backup_pending = false;
@@ -182,10 +219,12 @@ impl PowerChordConfig {
     }
 
     /// Returns the backup created for this save, if one was needed.
-    fn store(&self, path: &Path) -> Result<Option<PathBuf>, CoreError> {
-        let target = resolve_symlinks(path)?;
-        let parent = parent_dir(&target);
-        fs::create_dir_all(parent)?;
+    fn store(&self, path: &Path, owner: Option<u32>) -> Result<Option<PathBuf>, CoreError> {
+        if self.runtime.refused {
+            let reason = "güvenli olmayan dosyanın üzerine yazılmaz";
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason).into());
+        }
+        let target = Target::open(path, owner)?;
         let serialized = match self.runtime.chosen {
             Some(chosen) => {
                 let mut on_disk = self.clone();
@@ -197,12 +236,12 @@ impl PowerChordConfig {
             None => toml::to_string_pretty(self)?,
         };
         let backup = if self.runtime.backup_pending {
-            back_up(&target)?
+            target.back_up()?
         } else {
             None
         };
-        replace_file(&target, serialized.as_bytes())?;
-        Ok(backup)
+        target.replace(serialized.as_bytes(), keep_owner)?;
+        Ok(backup.map(|name| target.path.with_file_name(name)))
     }
 
     /// The chord the user chose. This is what `active_chord` means in the file; in memory it
@@ -318,34 +357,57 @@ fn parent_dir(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn file_name(path: &Path) -> io::Result<&str> {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid config file name"))
+/// Set when the configuration is acted on with root privileges: only this user may have written it.
+fn required_owner() -> Option<u32> {
+    (effective_uid() == 0).then_some(0)
+}
+
+/// Why a file must not decide what root does, or `None` if it may.
+fn distrust(meta: &Metadata, owner: u32) -> Option<String> {
+    if !meta.is_file() {
+        Some("normal bir dosya değil".to_string())
+    } else if meta.uid() != owner {
+        Some(format!("sahibi root değil (uid {})", meta.uid()))
+    } else if meta.mode() & 0o022 != 0 {
+        Some("grup veya diğer kullanıcılar yazabiliyor".to_string())
+    } else if meta.len() > MAX_TRUSTED_BYTES {
+        Some("1 MiB sınırını aşıyor".to_string())
+    } else {
+        None
+    }
+}
+
+/// Reads a file for root, or tells why its content is refused. Checks the opened file, so it cannot
+/// be exchanged in between. Symlinks are fine: what counts is who controls the file.
+fn read_trusted(path: &Path, owner: u32) -> io::Result<Result<Vec<u8>, String>> {
+    // O_NONBLOCK: a FIFO must not block the daemon.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if let Some(reason) = distrust(&file.metadata()?, owner) {
+        return Ok(Err(reason));
+    }
+    let mut content = Vec::new();
+    file.take(MAX_TRUSTED_BYTES).read_to_end(&mut content)?;
+    Ok(Ok(content))
 }
 
 /// Follows symlinks so that a linked (dotfiles) config stays linked and its target is updated.
 ///
-/// Root refuses links owned by anyone else, which could redirect a privileged write.
-fn resolve_symlinks(path: &Path) -> io::Result<PathBuf> {
-    let privileged = unsafe { libc::geteuid() } == 0;
+/// With an `owner`, links of anyone else are refused, as they could redirect a privileged write.
+fn resolve_symlinks(path: &Path, owner: Option<u32>) -> io::Result<PathBuf> {
     let mut current = path.to_path_buf();
     for _ in 0..MAX_SYMLINKS {
         match fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                if privileged && meta.uid() != 0 {
+                if owner.is_some_and(|owner| meta.uid() != owner) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "config symlink is not owned by root",
                     ));
                 }
                 current = parent_dir(&current).join(fs::read_link(&current)?);
-            }
-            Ok(meta) if !meta.is_file() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "config path is not a regular file",
-                ));
             }
             Ok(_) => return Ok(current),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(current),
@@ -355,77 +417,145 @@ fn resolve_symlinks(path: &Path) -> io::Result<PathBuf> {
     Err(io::Error::other("too many levels of symbolic links"))
 }
 
-/// Preserves the current file under the first free `.bak-N` name. Existing backups are kept.
-fn back_up(target: &Path) -> io::Result<Option<PathBuf>> {
-    let name = file_name(target)?;
-    for index in 1..=MAX_BACKUPS {
-        let backup = target.with_file_name(format!("{name}.bak-{index}"));
-        // A hard link never overwrites, keeps mode and owner, and works for unreadable content.
-        let result = fs::hard_link(target, &backup).or_else(|err| match err.kind() {
-            io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound => Err(err),
-            _ => copy_new(target, &backup),
-        });
-        match result {
-            Ok(()) => return Ok(Some(backup)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
-        }
-    }
-    Err(io::Error::other("too many config backups"))
+/// The file to replace, in a directory that stays the same until the save is complete.
+struct Target {
+    /// With symlinks resolved. Only for messages; everything else goes through `directory`.
+    path: PathBuf,
+    directory: Directory,
+    name: OsString,
+    existing: Option<Metadata>,
 }
 
-fn copy_new(source: &Path, destination: &Path) -> io::Result<()> {
-    let content = fs::read(source)?;
-    let mode = fs::metadata(source)?.permissions().mode() & 0o777;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(destination)?;
-    file.write_all(&content).and_then(|()| file.sync_all()).inspect_err(|_| {
-        let _ = fs::remove_file(destination);
+impl Target {
+    fn open(path: &Path, owner: Option<u32>) -> io::Result<Self> {
+        let refuse = |reason: &str| Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+        let resolved = resolve_symlinks(path, owner)?;
+        let parent = parent_dir(&resolved);
+        // Root creates its own directory, but nothing at the far end of a dangling link.
+        if owner.is_none() || resolved == path {
+            fs::create_dir_all(parent)?;
+        }
+        let directory = Directory::open(parent)?;
+        let name = resolved
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"))?
+            .to_os_string();
+        // O_PATH needs no permission on the file itself.
+        let existing = match directory.open_file(&name, libc::O_PATH, 0) {
+            Ok(file) => Some(file.metadata()?),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        if existing.as_ref().is_some_and(|meta| !meta.is_file()) {
+            let reason = "config path is not a regular file";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
+        }
+        if let Some(owner) = owner {
+            let meta = directory.handle().metadata()?;
+            // In a sticky directory only the owner of a file can replace it.
+            if meta.uid() != owner || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0) {
+                return refuse("dizini root dışındaki kullanıcılar değiştirebiliyor");
+            }
+            if let Some(reason) = existing.as_ref().and_then(|meta| distrust(meta, owner)) {
+                return refuse(&format!("güvenilmeyen dosya değiştirilmedi: {reason}"));
+            }
+        }
+        Ok(Self { path: resolved, directory, name, existing })
+    }
+
+    fn sibling(&self, prefix: &str, suffix: &str) -> OsString {
+        let mut name = OsString::from(prefix);
+        name.push(&self.name);
+        name.push(suffix);
+        name
+    }
+
+    /// Preserves the current file under the first free `.bak-N` name and returns that name.
+    /// Existing backups are kept.
+    fn back_up(&self) -> io::Result<Option<OsString>> {
+        for index in 1..=MAX_BACKUPS {
+            let backup = self.sibling("", &format!(".bak-{index}"));
+            // A hard link never overwrites, keeps mode and owner, and works for unreadable content.
+            let result = self.directory.hard_link(&self.name, &backup).or_else(|err| {
+                match err.kind() {
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound => Err(err),
+                    _ => self.copy_to(&backup),
+                }
+            });
+            match result {
+                Ok(()) => return Ok(Some(backup)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::other("too many config backups"))
+    }
+
+    fn copy_to(&self, destination: &OsStr) -> io::Result<()> {
+        let mut source = self.directory.open_file(&self.name, libc::O_RDONLY, 0)?;
+        let mut content = Vec::new();
+        source.read_to_end(&mut content)?;
+        let mode = source.metadata()?.mode() & 0o777;
+        let mut file = self.directory.open_file(destination, CREATE_NEW, mode)?;
+        file.write_all(&content).and_then(|()| file.sync_all()).inspect_err(|_| {
+            let _ = self.directory.remove_file(destination);
+        })
+    }
+
+    /// Replaces the file in one step. `keep_owner` gives the new file the owner of the old one.
+    fn replace(
+        &self,
+        content: &[u8],
+        keep_owner: impl Fn(&File, &Metadata) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (tmp_name, mut tmp) = self.create_temp()?;
+        let written = (|| {
+            tmp.write_all(content)?;
+            if let Some(meta) = &self.existing {
+                keep_owner(&tmp, meta)?;
+            }
+            let mode = self.existing.as_ref().map_or(0o644, |meta| meta.mode() & 0o777);
+            tmp.set_permissions(fs::Permissions::from_mode(mode))?;
+            tmp.sync_all()?;
+            self.directory.rename(&tmp_name, &self.name)
+        })();
+        if let Err(err) = written {
+            let _ = self.directory.remove_file(&tmp_name);
+            return Err(err);
+        }
+        match self.directory.handle().sync_all() {
+            // Some filesystems cannot sync a directory. The rename itself already succeeded.
+            Err(err) if err.kind() != io::ErrorKind::InvalidInput => Err(err),
+            _ => Ok(()),
+        }
+    }
+
+    fn create_temp(&self) -> io::Result<(OsString, File)> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let name = self.sibling(".", &format!(".tmp.{}.{unique}", std::process::id()));
+            match self.directory.open_file(&name, CREATE_NEW, 0o600) {
+                Ok(file) => return Ok((name, file)),
+                // Left behind by a crash of an earlier process with the same PID.
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+/// Fails rather than leaving the file to someone else, who might then be unable to use it, or able
+/// to change it.
+fn keep_owner(file: &File, old: &Metadata) -> io::Result<()> {
+    let new = file.metadata()?;
+    if (new.uid(), new.gid()) == (old.uid(), old.gid()) {
+        return Ok(());
+    }
+    fchown(file, Some(old.uid()), Some(old.gid())).map_err(|err| {
+        io::Error::new(err.kind(), format!("dosyanın sahibi veya grubu korunamadı: {err}"))
     })
-}
-
-fn replace_file(target: &Path, content: &[u8]) -> io::Result<()> {
-    let existing = fs::metadata(target).ok();
-    let (tmp_path, mut tmp) = create_temp(target)?;
-    let written = (|| {
-        tmp.write_all(content)?;
-        if let Some(meta) = &existing {
-            // Only root can give files away; an unprivileged owner already matches.
-            let _ = fchown(&tmp, Some(meta.uid()), Some(meta.gid()));
-        }
-        let mode = existing.as_ref().map_or(0o644, |meta| meta.mode() & 0o777);
-        tmp.set_permissions(fs::Permissions::from_mode(mode))?;
-        tmp.sync_all()?;
-        fs::rename(&tmp_path, target)
-    })();
-    if let Err(err) = written {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    match File::open(parent_dir(target)).and_then(|dir| dir.sync_all()) {
-        // Some filesystems cannot sync a directory. The rename itself already succeeded.
-        Err(err) if err.kind() != io::ErrorKind::InvalidInput => Err(err),
-        _ => Ok(()),
-    }
-}
-
-fn create_temp(target: &Path) -> io::Result<(PathBuf, File)> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let name = file_name(target)?;
-    loop {
-        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = target.with_file_name(format!(".{name}.tmp.{}.{unique}", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
-            Ok(file) => return Ok((path, file)),
-            // Left behind by a crash of an earlier process with the same PID.
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -659,6 +789,155 @@ mod tests {
         assert_eq!(fs::metadata(&real).unwrap().mode() & 0o777, 0o600);
         assert_eq!(PowerChordConfig::load_from_path(&real).unwrap().active_chord, ChordId::Max);
         assert_eq!(fs::read_dir(&real_dir).unwrap().count(), 1);
+    }
+
+    /// The tests stand in for root: files they create belong to the required owner.
+    fn root() -> Option<u32> {
+        Some(effective_uid())
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    const MAX_CHORD: &str = "active_chord = \"max\"\n";
+
+    #[test]
+    fn root_neither_uses_nor_replaces_a_file_others_control() {
+        let someone_else = Some(effective_uid() + 1);
+        let at_limit = format!("{MAX_CHORD}#{}", "x".repeat((1 << 20) - MAX_CHORD.len() - 1));
+        let too_large = format!("{at_limit}x");
+        for (content, mode, owner, reason) in [
+            (MAX_CHORD, 0o644, root(), None),
+            (MAX_CHORD, 0o400, root(), None),
+            (&at_limit, 0o644, root(), None),
+            (MAX_CHORD, 0o644, someone_else, Some("sahibi")),
+            (MAX_CHORD, 0o664, root(), Some("yazabiliyor")),
+            (MAX_CHORD, 0o646, root(), Some("yazabiliyor")),
+            (&too_large, 0o644, root(), Some("1 MiB")),
+            // An ordinary user's daemon does not care.
+            (MAX_CHORD, 0o666, None, None),
+            (&too_large, 0o644, None, None),
+        ] {
+            let dir = TempDir::new("trust");
+            let path = dir.config(content);
+            set_mode(&path, mode);
+            let mut cfg = PowerChordConfig::load_owned_by(&path, owner);
+            let Some(reason) = reason else {
+                assert_eq!(cfg.active_chord, ChordId::Max, "{mode:o}");
+                assert!(cfg.storage_warnings().is_empty());
+                continue;
+            };
+            assert_eq!(cfg.active_chord, PowerChordConfig::default().active_chord);
+            assert!(cfg.storage_warnings()[0].contains(reason), "{:?}", cfg.storage_warnings());
+            cfg.active_chord = ChordId::Low;
+            for _ in 0..2 {
+                cfg.persist_owned_by(&path, owner);
+                assert_eq!(cfg.storage_warnings().len(), 2, "says that nothing is saved");
+            }
+            // Repairing the file does not make the daemon overwrite what it never read.
+            set_mode(&path, 0o600);
+            cfg.persist_owned_by(&path, root());
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+            assert_eq!(dir.names(), ["config.toml"]);
+        }
+    }
+
+    #[test]
+    fn root_is_not_blocked_by_special_files() {
+        let dir = TempDir::new("fifo");
+        let path = dir.0.join("config.toml");
+        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        for special in [&path, &dir.0] {
+            let mut cfg = PowerChordConfig::load_owned_by(special, root());
+            assert!(cfg.storage_warnings()[0].contains("normal bir dosya"));
+            cfg.persist_owned_by(special, root());
+            assert!(cfg.storage_warnings()[1].contains("kaydedilemedi"));
+        }
+        assert_eq!(dir.names(), ["config.toml"]);
+    }
+
+    #[test]
+    fn root_follows_links_only_to_trusted_places() {
+        let dir = TempDir::new("links");
+        let home = dir.0.join("home");
+        fs::create_dir(&home).unwrap();
+        let real = home.join("powerchord.toml");
+        fs::write(&real, MAX_CHORD).unwrap();
+        let link = dir.0.join("config.toml");
+        symlink("home/powerchord.toml", &link).unwrap();
+        let mut cfg = PowerChordConfig::load_owned_by(&link, root());
+        assert_eq!(cfg.active_chord, ChordId::Max);
+        cfg.active_chord = ChordId::Low;
+        let saved = |cfg: &mut PowerChordConfig| {
+            let before = fs::read_to_string(&real).unwrap();
+            cfg.persist_owned_by(&link, root());
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            let unchanged = fs::read_to_string(&real).unwrap() == before;
+            assert_eq!(unchanged, !cfg.storage_warnings().is_empty());
+            assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
+            !unchanged
+        };
+        // Whoever can write to the directory can exchange the file at any time.
+        set_mode(&home, 0o777);
+        assert!(!saved(&mut cfg));
+        set_mode(&home, 0o1777);
+        assert!(saved(&mut cfg));
+        // The file was fine when it was loaded.
+        cfg.active_chord = ChordId::Max;
+        set_mode(&real, 0o666);
+        assert!(!saved(&mut cfg));
+        set_mode(&real, 0o644);
+        assert!(saved(&mut cfg));
+
+        fs::remove_file(&link).unwrap();
+        symlink("home/missing/config.toml", &link).unwrap();
+        let mut cfg = PowerChordConfig::load_owned_by(&link, root());
+        assert!(cfg.storage_warnings().is_empty(), "there is no file yet");
+        cfg.persist_owned_by(&link, root());
+        assert_eq!(cfg.storage_warnings().len(), 1);
+        assert!(!home.join("missing").exists());
+    }
+
+    #[test]
+    fn a_save_that_would_change_the_owner_is_aborted() {
+        let dir = TempDir::new("owner");
+        let path = dir.config(MAX_CHORD);
+        let target = Target::open(&path, None).unwrap();
+        let denied = |_: &File, _: &Metadata| Err(io::Error::from_raw_os_error(libc::EPERM));
+        let err = target.replace(b"new", denied).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&path).unwrap(), MAX_CHORD);
+        assert_eq!(dir.names(), ["config.toml"]);
+
+        // Another owner needs root, so an ordinary user gets the error of the real call.
+        if effective_uid() != 0 {
+            let file = File::open(&path).unwrap();
+            let err = keep_owner(&file, &fs::metadata("/proc").unwrap()).unwrap_err();
+            assert!(err.to_string().contains("korunamadı"), "{err}");
+        }
+        target.replace(b"new", keep_owner).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_save_stays_in_the_directory_it_started_in() {
+        let dir = TempDir::new("moved");
+        let place = dir.0.join("place");
+        fs::create_dir(&place).unwrap();
+        fs::write(place.join("config.toml"), "old").unwrap();
+        let target = Target::open(&place.join("config.toml"), root()).unwrap();
+        fs::rename(&place, dir.0.join("moved")).unwrap();
+        fs::create_dir(&place).unwrap();
+        fs::write(place.join("config.toml"), "planted").unwrap();
+        assert_eq!(target.back_up().unwrap().unwrap(), "config.toml.bak-1");
+        target.replace(b"new", keep_owner).unwrap();
+        let read = |name: &str| fs::read_to_string(dir.0.join(name)).unwrap();
+        assert_eq!(read("moved/config.toml"), "new");
+        assert_eq!(read("moved/config.toml.bak-1"), "old");
+        assert_eq!(read("place/config.toml"), "planted");
+        assert_eq!(fs::read_dir(&place).unwrap().count(), 1);
     }
 
     #[test]

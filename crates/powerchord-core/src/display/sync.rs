@@ -172,7 +172,17 @@ impl WriterLock {
 
     /// Lets another client take over.
     pub fn release(&mut self) {
-        self.held = None;
+        if let Some(file) = self.held.take() {
+            // Closing is not enough while a child between fork and exec still has a copy.
+            // SAFETY: the descriptor is owned by `file`, which outlives the call.
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 

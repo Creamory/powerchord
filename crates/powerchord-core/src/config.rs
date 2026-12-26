@@ -1,6 +1,4 @@
 use std::collections::BTreeMap;
-use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -8,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::chord::{ChordId, ChordProfile};
 use crate::config_store::ConfigRuntime;
 use crate::display::DisplayConfig;
+use crate::process::effective_uid;
 
 /// Subtle keyboard backlight animation presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,8 +129,7 @@ impl PowerChordConfig {
     /// `/etc/powerchord/config.toml` when running as root (`uid == 0`),
     /// otherwise `$XDG_CONFIG_HOME/powerchord/config.toml` (`~/.config/powerchord/config.toml`).
     pub fn default_config_path() -> PathBuf {
-        let uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000);
-        if uid == 0 {
+        if effective_uid() == 0 {
             return PathBuf::from("/etc/powerchord/config.toml");
         }
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
@@ -171,6 +169,7 @@ impl PowerChordConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]

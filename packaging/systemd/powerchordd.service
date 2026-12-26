@@ -11,6 +11,12 @@ Type=simple
 ExecStart=/usr/bin/powerchordd --backend linux
 # Also runs after SIGKILL, abort or OOM, where the daemon cannot restore the fans itself.
 ExecStopPost=/usr/bin/powerchordd --restore-firmware-fans
+# The daemon reports every completed control step, normally once a second. If that stops, it is
+# killed, so that ExecStopPost= can return the fans. No request may block for this long.
+WatchdogSec=30
+NotifyAccess=main
+# A stuck daemon cannot answer SIGTERM either. Do not leave the fans alone for the default 90 s.
+TimeoutStopSec=15
 Restart=on-failure
 RestartSec=3
 # The next start finds out there which GPU power limits it still has to restore.
@@ -21,7 +27,9 @@ ConfigurationDirectory=powerchord
 # File systems. /sys must stay writable, so ProtectKernelTunables= cannot be used.
 ProtectSystem=strict
 ReadWritePaths=/sys /etc/powerchord /run/powerchord
-# Readable, because /etc/powerchord/config.toml may be a link into a dotfiles checkout.
+# The daemon only uses a configuration that nobody but root can write, so it refuses a link from
+# /etc/powerchord/config.toml to a user's file. Homes stay readable so that this is reported,
+# instead of looking like a missing file.
 ProtectHome=read-only
 PrivateTmp=yes
 ProtectControlGroups=yes
