@@ -43,6 +43,11 @@ pub trait HardwareBackend: Send {
         Ok(())
     }
 
+    /// What `shutdown` could not restore besides the fans, for the log. None of it is dangerous.
+    fn shutdown_notes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     fn set_chord(&mut self, chord: ChordId) -> Result<(), CoreError>;
 
     /// Temporarily overrides the active chord, or ends the override with `None`.

@@ -58,7 +58,9 @@ impl LinuxStandardBackend {
 
     /// Telemetry of the awake GPU. Returns the previous sample while backing off.
     pub(in crate::linux) fn poll_gpu_telemetry(&mut self) -> Option<NvmlTelemetry> {
-        let curve_needs_temperature = self.capabilities.has_custom_fan_curve
+        // A curve that cannot be written needs no temperature.
+        let curve_needs_temperature = !self.read_only
+            && self.capabilities.has_custom_fan_curve
             && self.config.active_profile().fan_mode == FanMode::Custom;
         let wanted = curve_needs_temperature || self.gpu_is_needed();
         self.power.gpu_poll.advance(wanted);
@@ -73,6 +75,11 @@ impl LinuxStandardBackend {
             sample.processes.retain(|(pid, _)| proc_root.join(pid.to_string()).exists());
         }
         self.power.gpu_poll.sample.clone()
+    }
+
+    /// Whether anything may be read from the GPU in this pass, by driver or through its sensors.
+    pub(in crate::linux) fn may_ask_gpu(&self) -> bool {
+        self.gpu_power == GpuPower::Active && self.power.gpu_poll.due
     }
 
     /// Age of what `poll_gpu_telemetry` returned.

@@ -36,8 +36,9 @@ const CREATE_NEW: libc::c_int = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
 /// In-process state that travels with a config but is never written to disk or sent over IPC.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfigRuntime {
-    /// The user's own choice while a temporary hold overrides `active_chord`.
-    held_over: Option<ChordId>,
+    /// The user's own choice while a hold or automation overrides `active_chord`.
+    chosen: Option<ChordId>,
+    held: bool,
     load_warnings: Vec<String>,
     load_notes: Vec<String>,
     save_warning: Option<String>,
@@ -224,10 +225,12 @@ impl PowerChordConfig {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason).into());
         }
         let target = Target::open(path, owner)?;
-        let serialized = match self.runtime.held_over {
-            Some(saved) => {
+        let serialized = match self.runtime.chosen {
+            Some(chosen) => {
                 let mut on_disk = self.clone();
-                on_disk.active_chord = saved;
+                on_disk.active_chord = chosen;
+                // Follows the active profile, so the override must not leak into it.
+                on_disk.lcd_overdrive = self.profile(chosen).lcd_overdrive;
                 toml::to_string_pretty(&on_disk)?
             }
             None => toml::to_string_pretty(self)?,
@@ -241,25 +244,35 @@ impl PowerChordConfig {
         Ok(backup.map(|name| target.path.with_file_name(name)))
     }
 
-    /// Starts, changes or (with `None`) ends a temporary override of the active chord.
-    /// Returns the chord to activate, or `None` when there is nothing to do.
-    pub fn apply_hold(&mut self, chord: Option<ChordId>) -> Option<ChordId> {
-        match chord {
-            Some(chord) => {
-                self.runtime.held_over.get_or_insert(self.active_chord);
-                Some(chord)
-            }
-            None => self.runtime.held_over.take(),
-        }
+    /// The chord the user chose. This is what `active_chord` means in the file; in memory it
+    /// differs from the active one while a hold or automation is in force.
+    pub fn chosen_chord(&self) -> ChordId {
+        self.runtime.chosen.unwrap_or(self.active_chord)
     }
 
-    /// Forgets the override because the user chose a chord.
-    pub fn cancel_hold(&mut self) {
-        self.runtime.held_over = None;
+    /// Makes `chord` the user's choice and the active one. Ends every override.
+    pub fn choose_chord(&mut self, chord: ChordId) {
+        self.active_chord = chord;
+        self.runtime.chosen = None;
+        self.runtime.held = false;
+    }
+
+    /// Activates `chord` without touching the user's choice.
+    pub fn override_chord(&mut self, chord: ChordId) {
+        let chosen = self.chosen_chord();
+        self.active_chord = chord;
+        self.runtime.chosen = (chord != chosen).then_some(chosen);
+    }
+
+    /// Starts, changes or (with `None`) ends a temporary hold. Returns the chord to activate, for
+    /// the end that is the user's choice, or `None` when there is nothing to do.
+    pub fn apply_hold(&mut self, chord: Option<ChordId>) -> Option<ChordId> {
+        let was_held = std::mem::replace(&mut self.runtime.held, chord.is_some());
+        chord.or_else(|| was_held.then(|| self.chosen_chord()))
     }
 
     pub fn is_held(&self) -> bool {
-        self.runtime.held_over.is_some()
+        self.runtime.held
     }
 
     /// Problems the user should see. Included in every snapshot's telemetry warnings.

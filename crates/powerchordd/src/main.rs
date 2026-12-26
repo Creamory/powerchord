@@ -297,7 +297,10 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
 
     ticker.abort();
-    let (restored, _locked) = shut_down_backend(Arc::clone(&daemon.backend)).await;
+    let (restored, backend) = shut_down_backend(Arc::clone(&daemon.backend)).await;
+    for note in backend.shutdown_notes() {
+        warn!("{note}");
+    }
     if !restored {
         exit_code = ExitCode::FAILURE;
     }
@@ -329,5 +332,11 @@ mod tests {
         // A stuck one is ended first. Only the main process sends the signs of life.
         assert!(unit.contains("\nWatchdogSec=30\n"));
         assert!(unit.contains("\nNotifyAccess=main\n"));
+    }
+
+    #[test]
+    fn the_unit_keeps_the_record_of_changed_limits_across_restarts() {
+        let unit = include_str!("../../../packaging/systemd/powerchordd.service");
+        assert!(unit.contains("\nRuntimeDirectory=powerchord\nRuntimeDirectoryPreserve=yes\n"));
     }
 }
