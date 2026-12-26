@@ -1,8 +1,12 @@
 use std::path::PathBuf;
 
 use crate::backend::{CoreError, HardwareBackend};
+use crate::battery::BatterySummary;
 use crate::chord::{ChordId, ChordProfile, DgpuPolicy, FanMode};
 use crate::config::{AutomationConfig, KeyboardConfig, PowerChordConfig, ThemeId, UsbOffCharging};
+use crate::control::{
+    control_id, ControlRange, ControlReport, ControlState, ControlStatus, ControlValue,
+};
 use crate::device::{DeviceCapabilities, DeviceInfo};
 use crate::fan::{FanCurve, FanCurveState};
 use crate::telemetry::{
@@ -11,6 +15,7 @@ use crate::telemetry::{
 
 const DISCORD_PID: u32 = 1939;
 const MAX_FAN_RPM: f32 = 5400.0;
+/// Simulated GPU power range. Real devices report their own; never use these outside the mock.
 pub const MIN_USER_TGP_W: u16 = 45;
 pub const MAX_USER_TGP_W: u16 = 140;
 
@@ -83,6 +88,35 @@ impl MockNitro16Backend {
     /// Creates a simulator using an in-memory config with no disk writes.
     pub fn in_memory() -> Self {
         Self::new(None)
+    }
+
+    fn simulated_controls(&self) -> ControlReport {
+        let mw = |w: u16| ControlValue::Number(i64::from(w) * 1000);
+        let target = Some(mw(self.config.active_profile().dgpu_tgp_limit_w));
+        let mut gpu =
+            ControlState::new(control_id::GPU_POWER_LIMIT, "simulated-gpu", "mW", "simulated");
+        gpu.range = Some(ControlRange {
+            min: i64::from(MIN_USER_TGP_W) * 1000,
+            max: i64::from(MAX_USER_TGP_W) * 1000,
+            step: None,
+            default: Some(i64::from(MAX_USER_TGP_W) * 1000),
+        });
+        gpu.requested = target.clone();
+        gpu.selected = target.clone();
+        gpu.applied = target.clone();
+        gpu.observed = target;
+        ControlReport {
+            controls: vec![gpu.finish(ControlStatus::Applied, None)],
+            battery: BatterySummary {
+                external_power: Some(self.sim.on_ac_power),
+                pct: Some(self.battery_pct),
+                power_w: Some(self.battery_power_w),
+                design_wh: Some(self.device.battery_design_wh),
+                hours_remaining: self.estimated_hours_remaining,
+                ..BatterySummary::default()
+            },
+            ..ControlReport::default()
+        }
     }
 
     fn persist_config(&self) {
@@ -437,6 +471,7 @@ impl HardwareBackend for MockNitro16Backend {
             is_mock: true,
             read_only: false,
             tick_count: self.tick_count,
+            controls: self.simulated_controls(),
         }
     }
 
@@ -531,7 +566,9 @@ impl HardwareBackend for MockNitro16Backend {
                 "TGP limit must be between {MIN_USER_TGP_W}W and {MAX_USER_TGP_W}W"
             )));
         }
-        self.config.active_profile_mut().dgpu_tgp_limit_w = watts;
+        let profile = self.config.active_profile_mut();
+        profile.dgpu_tgp_limit_w = watts;
+        profile.dgpu_tgp_user_set = true;
         self.persist_config();
         Ok(())
     }

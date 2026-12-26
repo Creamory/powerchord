@@ -9,6 +9,7 @@ pub mod device;
 pub mod display;
 pub mod fan;
 pub mod gpu;
+pub mod gpu_power;
 pub mod linux;
 pub mod mock;
 pub mod nvml;
