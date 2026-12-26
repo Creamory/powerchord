@@ -91,12 +91,11 @@ impl PowerChordConfig {
         });
 
         let known = Table::try_from(&cfg).expect("config serializes");
-        let unknown: Vec<String> = leaves
-            .iter()
-            .filter(|(path, _)| !has_path(&known, path))
-            .map(|(path, _)| path.join("."))
-            .filter(|path| !rejected.contains(path))
-            .collect();
+        let mut unknown = Vec::new();
+        for (key, value) in user {
+            collect_unknown(key, value, known.get(key), &mut unknown);
+        }
+        unknown.retain(|path| !rejected.contains(path));
         rejected.extend(cfg.repair());
 
         if !rejected.is_empty() {
@@ -282,12 +281,22 @@ fn set_path(table: &mut Table, path: &[String], value: &Value) {
     current.insert(last.clone(), value.clone());
 }
 
-fn has_path(table: &Table, path: &[String]) -> bool {
-    let (last, parents) = path.split_last().expect("leaf paths are never empty");
-    parents
-        .iter()
-        .try_fold(table, |current, key| current.get(key)?.as_table())
-        .is_some_and(|parent| parent.contains_key(last))
+/// Lists what is in the file but would be missing after a save, at any depth.
+fn collect_unknown(path: &str, user: &Value, known: Option<&Value>, out: &mut Vec<String>) {
+    match (user, known) {
+        (_, None) => out.push(path.to_string()),
+        (Value::Table(user), Some(Value::Table(known))) => {
+            for (key, value) in user {
+                collect_unknown(&format!("{path}.{key}"), value, known.get(key), out);
+            }
+        }
+        (Value::Array(user), Some(Value::Array(known))) => {
+            for (index, value) in user.iter().enumerate() {
+                collect_unknown(&format!("{path}[{index}]"), value, known.get(index), out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -518,6 +527,20 @@ mod tests {
         assert_eq!(fs::read(dir.0.join("config.toml.bak-1")).unwrap(), [0xff, 0xfe, 0x00]);
     }
 
+    /// Written by the first release's daemon after `mode max` and `fan custom`.
+    #[test]
+    fn file_from_the_first_release_survives_unchanged() {
+        let original = include_str!("../testdata/config-first-release.toml");
+        let dir = TempDir::new("first-release");
+        let path = dir.config(original);
+        let mut cfg = PowerChordConfig::load_from_path(&path).unwrap();
+        assert_eq!(cfg.active_chord, ChordId::Max);
+        assert!(cfg.storage_warnings().is_empty() && cfg.storage_notes().is_empty());
+        cfg.persist(&path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(dir.names(), ["config.toml"]);
+    }
+
     #[test]
     fn old_file_with_missing_fields_keeps_what_it_has() {
         let dir = TempDir::new("old");
@@ -554,6 +577,28 @@ mod tests {
         assert!(cfg.storage_notes()[0].contains("future"));
         cfg.persist(&path);
         assert!(fs::read_to_string(dir.0.join("config.toml.bak-1")).unwrap().contains("2030"));
+    }
+
+    #[test]
+    fn unknown_data_at_any_depth_is_backed_up() {
+        for (content, expected) in [
+            (
+                "[profiles.max.cpu_fan_curve]\npoints = [{ temp_c = 40, speed_pct = 30 }, \
+                 { temp_c = 90, speed_pct = 100, ramp = \"slow\" }]\n",
+                "profiles.max.cpu_fan_curve.points[1].ramp",
+            ),
+            ("[future_section]\n", "future_section"),
+            ("[keyboard]\neffect_speed = 3\n", "keyboard.effect_speed"),
+        ] {
+            let dir = TempDir::new("nested");
+            let path = dir.config(content);
+            let mut cfg = PowerChordConfig::load_from_path(&path).unwrap();
+            assert!(cfg.storage_warnings().is_empty());
+            assert!(cfg.storage_notes().iter().any(|note| note.contains(expected)), "{expected}");
+            cfg.persist(&path);
+            let backup = fs::read_to_string(dir.0.join("config.toml.bak-1")).unwrap();
+            assert_eq!(backup, content);
+        }
     }
 
     #[test]
