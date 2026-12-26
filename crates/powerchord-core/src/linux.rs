@@ -13,7 +13,7 @@ use crate::config::{AutomationConfig, KeyboardConfig, PowerChordConfig, ThemeId,
 use crate::control::control_id;
 use crate::device::{DeviceCapabilities, DeviceInfo};
 use crate::cooling::{CoolingController, CoolingInputs};
-use crate::display::{is_internal_panel_name, DisplayReport, DisplayReportSlot};
+use crate::display::{DisplayReport, DisplayReportSlot};
 use crate::fan::FanCurve;
 use crate::gpu::{enumerate_gpus, GpuDevice, GpuRole};
 use crate::nvml::{NvmlApi, NvmlClient, NvmlLoader, NvmlTelemetry};
@@ -924,18 +924,6 @@ fn discover_hardware(sysfs_root: &Path, proc_root: &Path) -> DiscoveredHardware 
     let dgpu_audio_bdf = find_dgpu_audio(sysfs_root, dgpu_bdf.as_deref());
     let dgpu_wired_outputs = external_outputs(dgpu);
 
-    let mut has_internal_panel = false;
-    if let Ok(entries) = fs::read_dir(sysfs_root.join("class/drm")) {
-        for entry in entries.flatten() {
-            let fname = entry.file_name().to_string_lossy().into_owned();
-            if let Some((_, conn)) = fname.split_once('-') {
-                if is_internal_panel_name(conn) {
-                    has_internal_panel = true;
-                }
-            }
-        }
-    }
-
     let has_dgpu = dgpu_bdf.is_some();
 
     DiscoveredHardware {
@@ -962,7 +950,8 @@ fn discover_hardware(sysfs_root: &Path, proc_root: &Path) -> DiscoveredHardware 
             has_usb_off_charging: false,
             has_lcd_overdrive: false,
             has_boot_sound: false,
-            has_display_hz_control: has_internal_panel,
+            // Set in each snapshot from what the user session reports.
+            has_display_hz_control: false,
         },
         dgpu_bdf,
         dgpu_audio_bdf,
@@ -1040,7 +1029,10 @@ impl HardwareBackend for LinuxStandardBackend {
         let requested_hz = self.config.active_profile().display_refresh_hz;
         let mut telemetry = self.telemetry.clone();
         telemetry.active_refresh_hz = requested_hz;
-        telemetry.display = Some(self.display_report.telemetry(requested_hz, Instant::now()));
+        let display = self.display_report.telemetry(requested_hz, Instant::now());
+        let mut capabilities = self.capabilities.clone();
+        capabilities.has_display_hz_control = display.can_change_rate();
+        telemetry.display = Some(display);
         if let Some(samples) = &mut telemetry.sensors {
             samples.age_by(self.sample_age());
             samples.fan_control = self.cooling.status(
@@ -1053,7 +1045,7 @@ impl HardwareBackend for LinuxStandardBackend {
         telemetry.warnings.splice(0..0, self.cooling.warnings());
         SystemSnapshot {
             device: self.device.clone(),
-            capabilities: self.capabilities.clone(),
+            capabilities,
             config: self.config.clone(),
             active_chord: self.config.active_chord,
             telemetry: self.config.annotate(telemetry),
@@ -1621,6 +1613,32 @@ mod tests {
         backend.tick();
         assert_eq!(backend.snapshot().active_chord, ChordId::Max);
         assert_eq!(PowerChordConfig::load_from_path(&config).unwrap().active_chord, ChordId::Max);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refresh_control_is_offered_only_for_a_reported_panel_with_several_rates() {
+        let (base, sysfs, procfs) = make_temp_roots("hz-control");
+        write_file(&sysfs.join("class/drm/card1-eDP-1/status"), "connected\n");
+        let mut backend = LinuxStandardBackend::with_roots(sysfs, procfs, None, false, false);
+        let offered = |b: &LinuxStandardBackend| b.snapshot().capabilities.has_display_hz_control;
+        assert!(!offered(&backend), "a connector name says nothing about rates");
+
+        let panel = r#","observed":{"connector":"eDP-1","mode_id":"1","width":1920,
+            "height":1200,"refresh_mhz":60000}"#;
+        for (observed, rates, expected) in [
+            (panel, "60000,165000", true),
+            (panel, "60000", false),
+            (panel, "59940,60000", false),
+            ("", "60000,165000", false),
+        ] {
+            let json = format!(
+                r#"{{"backend":"sway","requested_hz":60,"status":"kept",
+                    "available_mhz":[{rates}]{observed}}}"#
+            );
+            backend.report_display(serde_json::from_str(&json).unwrap()).unwrap();
+            assert_eq!(offered(&backend), expected, "{json}");
+        }
         let _ = fs::remove_dir_all(&base);
     }
 
