@@ -83,6 +83,14 @@ pub struct DisplayTelemetry {
     pub report_age_s: Option<u32>,
 }
 
+impl DisplayTelemetry {
+    /// Observed internal panel rate in whole Hz, `None` while no session reports one.
+    pub fn observed_hz(&self) -> Option<u16> {
+        let observed = self.report.as_ref()?.observed.as_ref()?;
+        Some(((observed.refresh_mhz + 500) / 1000) as u16)
+    }
+}
+
 impl DisplayReport {
     /// Builds a report that always passes [`Self::validate`].
     pub(crate) fn new(
@@ -204,21 +212,15 @@ impl DisplayReportSlot {
         Ok(())
     }
 
-    /// Telemetry plus the legacy `active_refresh_hz` value: the observed rate in whole Hz,
-    /// or 0 when no session has reported one.
-    pub fn telemetry(&self, requested_hz: u16, now: Instant) -> (DisplayTelemetry, u16) {
+    pub fn telemetry(&self, requested_hz: u16, now: Instant) -> DisplayTelemetry {
         let fresh = self.latest.as_ref().and_then(|(report, at)| {
             let age = now.saturating_duration_since(*at);
             (age <= REPORT_TTL).then_some((report, age))
         });
-        let active_hz = fresh
-            .and_then(|(report, _)| report.observed.as_ref())
-            .map_or(0, |mode| ((mode.refresh_mhz + 500) / 1000) as u16);
-        let telemetry = DisplayTelemetry {
+        DisplayTelemetry {
             requested_hz,
             report: fresh.map(|(report, _)| report.clone()),
             report_age_s: fresh.map(|(_, age)| age.as_secs() as u32),
-        };
-        (telemetry, active_hz)
+        }
     }
 }

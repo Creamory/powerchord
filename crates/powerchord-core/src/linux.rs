@@ -181,7 +181,7 @@ impl LinuxStandardBackend {
             battery_power_w: 0.0,
             estimated_hours_remaining: None,
             on_ac_power: true,
-            active_refresh_hz: 0,
+            active_refresh_hz: config.active_profile().display_refresh_hz,
             display: None,
             warnings: Vec::new(),
         };
@@ -872,9 +872,8 @@ impl LinuxStandardBackend {
                 .estimated_hours_remaining
                 .map(|h| (h * 10.0).round() / 10.0),
             on_ac_power: battery.on_ac_power,
-            // Filled in by `snapshot` from the user session's report.
-            active_refresh_hz: 0,
-            display: None,
+            active_refresh_hz: self.config.active_profile().display_refresh_hz,
+            display: None, // filled in by `snapshot`
             warnings,
         };
     }
@@ -1301,17 +1300,15 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn snapshot(&self) -> SystemSnapshot {
-        let (display, active_refresh_hz) = self.display_report.telemetry(
-            self.config.active_profile().display_refresh_hz,
-            Instant::now(),
-        );
+        let requested_hz = self.config.active_profile().display_refresh_hz;
+        let display = self.display_report.telemetry(requested_hz, Instant::now());
         SystemSnapshot {
             device: self.device.clone(),
             capabilities: self.capabilities.clone(),
             config: self.config.clone(),
             active_chord: self.config.active_chord,
             telemetry: TelemetrySnapshot {
-                active_refresh_hz,
+                active_refresh_hz: requested_hz,
                 display: Some(display),
                 ..self.telemetry.clone()
             },

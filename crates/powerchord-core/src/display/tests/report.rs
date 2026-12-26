@@ -46,42 +46,47 @@ fn reports_are_validated_and_bounded() {
         change(&mut bad);
         assert!(slot.store(bad, Instant::now()).is_err(), "case {i}");
     }
-    assert_eq!(slot.telemetry(60, Instant::now()).0.report, None);
+    assert_eq!(slot.telemetry(60, Instant::now()).report, None);
 }
 
 #[test]
 fn reports_expire() {
     let start = Instant::now();
     let mut slot = DisplayReportSlot::default();
-    assert_eq!(slot.telemetry(165, start).1, 0);
+    assert_eq!(slot.telemetry(165, start).observed_hz(), None);
     slot.store(report(59_940), start).unwrap();
 
-    let (telemetry, active_hz) = slot.telemetry(165, start + REPORT_TTL);
-    assert_eq!((telemetry.requested_hz, active_hz), (165, 60));
+    let telemetry = slot.telemetry(165, start + REPORT_TTL);
+    assert_eq!((telemetry.requested_hz, telemetry.observed_hz()), (165, Some(60)));
     assert_eq!(telemetry.report_age_s, Some(90));
 
-    let (telemetry, active_hz) =
-        slot.telemetry(165, start + REPORT_TTL + Duration::from_millis(1));
-    assert_eq!((telemetry.report, active_hz), (None, 0));
+    let telemetry = slot.telemetry(165, start + REPORT_TTL + Duration::from_millis(1));
+    assert_eq!((telemetry.report.as_ref(), telemetry.observed_hz()), (None, None));
 }
 
+/// Session agents from before phase 7 switch to whatever `active_refresh_hz` says, and take 0
+/// as "the lowest rate". On the wire it therefore keeps its old meaning.
 #[test]
-fn linux_backend_reports_observed_not_requested_rate() {
+fn legacy_field_stays_the_request_and_the_truth_is_separate() {
     let root = std::env::temp_dir().join(format!("powerchord-display-none-{}", std::process::id()));
-    let mut backend =
+    let mut linux =
         LinuxStandardBackend::with_roots(root.join("sys"), root.join("proc"), None, true, false);
-    backend.set_chord(ChordId::Max).unwrap();
-    let telemetry = backend.snapshot().telemetry;
-    assert_eq!(telemetry.active_refresh_hz, 0);
-    assert_eq!(telemetry.display.unwrap().requested_hz, 165);
+    let mut mock = MockNitro16Backend::in_memory();
+    for backend in [&mut linux as &mut dyn HardwareBackend, &mut mock] {
+        backend.set_chord(ChordId::Max).unwrap();
+        let telemetry = backend.snapshot().telemetry;
+        assert_eq!(telemetry.active_refresh_hz, 165);
+        let display = telemetry.display.unwrap();
+        assert_eq!((display.requested_hz, display.observed_hz()), (165, None));
 
-    backend.report_display(report(59_940)).unwrap();
-    backend.tick();
-    let telemetry = backend.snapshot().telemetry;
-    assert_eq!(telemetry.active_refresh_hz, 60);
-    let display = telemetry.display.unwrap();
-    assert_eq!(display.requested_hz, 165);
-    assert_eq!(display.report.unwrap().observed.unwrap().refresh_mhz, 59_940);
+        backend.report_display(report(59_940)).unwrap();
+        backend.tick();
+        let telemetry = backend.snapshot().telemetry;
+        assert_eq!(telemetry.active_refresh_hz, 165);
+        let display = telemetry.display.unwrap();
+        assert_eq!((display.requested_hz, display.observed_hz()), (165, Some(60)));
+        assert_eq!(display.report.unwrap().observed.unwrap().refresh_mhz, 59_940);
+    }
 }
 
 #[test]
@@ -93,7 +98,7 @@ fn sync_target_comes_from_the_profile_and_simulation_is_ignored() {
     assert_eq!(SyncRequest::from_snapshot(&snapshot), None);
 
     snapshot.is_mock = false;
-    snapshot.telemetry.active_refresh_hz = 0;
+    snapshot.telemetry.active_refresh_hz = 144; // not a source for new clients
     let request = SyncRequest::from_snapshot(&snapshot).unwrap();
     assert_eq!((request.target_hz, request.may_switch), (60, true));
     snapshot.read_only = true;

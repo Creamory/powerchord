@@ -14,13 +14,10 @@ use powerchord_ipc::{send_request, IpcRequest, IpcResponse};
 
 /// Requested and observed rate for `powerchord status`.
 pub fn refresh_summary(snapshot: &SystemSnapshot) -> String {
-    let telemetry = &snapshot.telemetry;
-    let Some(display) = &telemetry.display else {
-        // Daemon before phase 7: the value is the request.
-        return format!("istenen {} Hz", telemetry.active_refresh_hz);
-    };
-    let mut text = format!("istenen {} Hz", display.requested_hz);
-    match &display.report {
+    let requested_hz = snapshot.config.active_profile().display_refresh_hz;
+    let mut text = format!("istenen {requested_hz} Hz");
+    let display = snapshot.telemetry.display.as_ref();
+    match display.and_then(|display| display.report.as_ref()) {
         Some(report) => {
             match &report.observed {
                 Some(mode) => text.push_str(&format!(
@@ -37,7 +34,7 @@ pub fn refresh_summary(snapshot: &SystemSnapshot) -> String {
             }
         }
         None if snapshot.is_mock => text.push_str("  |  simülasyon"),
-        None => text.push_str("  |  gözlenen: oturum raporu yok"),
+        None => text.push_str("  |  gözlenen: bilinmiyor (oturum raporu yok)"),
     }
     text
 }

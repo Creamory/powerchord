@@ -32,6 +32,19 @@ pub struct AppState {
     display_nudge: Mutex<mpsc::Sender<()>>,
 }
 
+/// The frontend shows `active_refresh_hz` as the panel's current rate, but the daemon sends the
+/// requested one there. Replaces it with the observed rate. Without an observation it becomes 0:
+/// "0 Hz" is plainly not a measurement, whereas the requested rate would look like one. The
+/// simulated panel always follows the profile.
+fn show_observed_refresh(mut snapshot: SystemSnapshot) -> SystemSnapshot {
+    if !snapshot.is_mock {
+        let display = snapshot.telemetry.display.as_ref();
+        snapshot.telemetry.active_refresh_hz =
+            display.and_then(|display| display.observed_hz()).unwrap_or(0);
+    }
+    snapshot
+}
+
 /// Keeps the internal panel in sync while the app runs, including when only the tray is open.
 fn spawn_display_session() -> mpsc::Sender<()> {
     let (nudge, wake) = mpsc::channel();
@@ -133,7 +146,7 @@ impl AppState {
                     }
                 }
                 Ok(GuiStateResponse {
-                    snapshot: *snapshot,
+                    snapshot: show_observed_refresh(*snapshot),
                     connection: "daemon",
                 })
             }
@@ -446,4 +459,48 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use powerchord_core::display::{
+        DisplayBackendKind, DisplayReport, DisplaySyncStatus, ObservedMode,
+    };
+
+    fn shown_hz(snapshot: &SystemSnapshot) -> u16 {
+        show_observed_refresh(snapshot.clone())
+            .telemetry
+            .active_refresh_hz
+    }
+
+    #[test]
+    fn frontend_gets_the_observed_rate_and_never_the_request() {
+        let mut backend = MockNitro16Backend::in_memory();
+        backend.set_chord(ChordId::Max).unwrap();
+        assert_eq!(shown_hz(&backend.snapshot()), 165, "simulated panel");
+
+        let mut snapshot = backend.snapshot();
+        snapshot.is_mock = false;
+        assert_eq!(shown_hz(&snapshot), 0, "nobody reported yet");
+        snapshot.telemetry.display.as_mut().unwrap().report = Some(DisplayReport {
+            backend: DisplayBackendKind::KdeKscreen,
+            requested_hz: 165,
+            status: DisplaySyncStatus::Kept,
+            reason: None,
+            selected_mhz: None,
+            observed: Some(ObservedMode {
+                connector: "eDP-1".to_string(),
+                mode_id: "1".to_string(),
+                width: 2560,
+                height: 1600,
+                refresh_mhz: 239_881,
+            }),
+            variable_refresh: None,
+            available_mhz: Vec::new(),
+        });
+        assert_eq!(shown_hz(&snapshot), 240);
+        snapshot.telemetry.display = None;
+        assert_eq!(shown_hz(&snapshot), 0, "daemon before phase 7");
+    }
 }

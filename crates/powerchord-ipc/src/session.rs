@@ -147,8 +147,6 @@ mod tests {
             snapshot.read_only = false;
             if !self.knows_reports {
                 snapshot.telemetry.display = None;
-                snapshot.telemetry.active_refresh_hz =
-                    snapshot.config.active_profile().display_refresh_hz;
             }
             snapshot
         }
@@ -197,8 +195,9 @@ mod tests {
         client.step().unwrap();
         assert_eq!(*panel.lock().unwrap(), 60_000);
         let telemetry = daemon.lock().unwrap().snapshot().telemetry;
-        assert_eq!(telemetry.active_refresh_hz, 60);
-        let report = telemetry.display.unwrap().report.unwrap();
+        let display = telemetry.display.unwrap();
+        assert_eq!(display.observed_hz(), Some(60));
+        let report = display.report.unwrap();
         assert_eq!(report.available_mhz, [60_000, 165_000]);
 
         // A restarted daemon gets a new report without waiting for the next refresh.

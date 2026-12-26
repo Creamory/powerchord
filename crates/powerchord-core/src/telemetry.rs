@@ -111,8 +111,8 @@ pub struct TelemetrySnapshot {
     pub battery_power_w: f32,
     pub estimated_hours_remaining: Option<f32>,
     pub on_ac_power: bool,
-    /// Observed internal panel rate in whole Hz, 0 while no user session reports one.
-    /// The requested rate is `display.requested_hz` (or the active profile).
+    /// Legacy: the *requested* rate, despite its name. Older session agents apply this value, so
+    /// it must never become 0 or an observation. Use `display` for the truth.
     pub active_refresh_hz: u16,
     /// Requested and observed display state. Absent in snapshots of older daemons.
     #[serde(default)]

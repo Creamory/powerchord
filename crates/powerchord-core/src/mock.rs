@@ -5,7 +5,7 @@ use crate::backend::{CoreError, HardwareBackend};
 use crate::chord::{ChordId, ChordProfile, DgpuPolicy, FanMode};
 use crate::config::{AutomationConfig, KeyboardConfig, PowerChordConfig, ThemeId, UsbOffCharging};
 use crate::device::{DeviceCapabilities, DeviceInfo};
-use crate::display::{DisplayReport, DisplayReportSlot, DisplayTelemetry};
+use crate::display::{DisplayReport, DisplayReportSlot};
 use crate::fan::{FanCurve, FanCurveState};
 use crate::telemetry::{
     DgpuPowerState, DgpuProcess, MockWorkload, SimScenarioState, SystemSnapshot, TelemetrySnapshot,
@@ -87,17 +87,6 @@ impl MockNitro16Backend {
     /// Creates a simulator using an in-memory config with no disk writes.
     pub fn in_memory() -> Self {
         Self::new(None)
-    }
-
-    /// The simulated panel follows the profile unless a client reported something else.
-    fn simulated_display(&self) -> (DisplayTelemetry, u16) {
-        let requested_hz = self.config.active_profile().display_refresh_hz;
-        let (display, reported_hz) = self.display_report.telemetry(requested_hz, Instant::now());
-        let active_hz = match &display.report {
-            Some(_) => reported_hz,
-            None => requested_hz,
-        };
-        (display, active_hz)
     }
 
     fn persist_config(&self) {
@@ -420,7 +409,8 @@ impl HardwareBackend for MockNitro16Backend {
     }
 
     fn snapshot(&self) -> SystemSnapshot {
-        let (display, active_refresh_hz) = self.simulated_display();
+        let requested_hz = self.config.active_profile().display_refresh_hz;
+        let display = self.display_report.telemetry(requested_hz, Instant::now());
         SystemSnapshot {
             device: self.device.clone(),
             capabilities: self.capabilities.clone(),
@@ -445,7 +435,7 @@ impl HardwareBackend for MockNitro16Backend {
                     .estimated_hours_remaining
                     .map(|h| (h * 10.0).round() / 10.0),
                 on_ac_power: self.sim.on_ac_power,
-                active_refresh_hz,
+                active_refresh_hz: requested_hz,
                 display: Some(display),
                 warnings: self.warnings.clone(),
             },
