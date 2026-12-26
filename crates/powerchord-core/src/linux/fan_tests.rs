@@ -598,6 +598,182 @@ fn speeds_swapped_in_by_the_driver_after_an_ac_change_do_not_end_full_speed() {
     }
 }
 
+/// GPU driver whose temperature query blocks once the test has said so.
+struct Blocking {
+    blocks: Arc<Mutex<bool>>,
+    entered: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl NvmlApi for Blocking {
+    fn query_telemetry(&self, _: &str) -> Option<NvmlTelemetry> {
+        if *self.blocks.lock().unwrap() {
+            self.entered.lock().unwrap().send(()).unwrap();
+            let _ = self.release.lock().unwrap().recv();
+        }
+        Some(NvmlTelemetry { temp_c: Some(50.0), ..NvmlTelemetry::default() })
+    }
+    fn power_limits(&self, _: &str) -> Result<PowerLimits, PowerLimitError> {
+        Err(PowerLimitError::NotSupported)
+    }
+    fn set_power_limit_mw(&self, _: &str, _: u32) -> Result<(), PowerLimitError> {
+        Err(PowerLimitError::NotSupported)
+    }
+    fn reset_locked_clocks(&self, _: &str) -> Result<(), PowerLimitError> {
+        Err(PowerLimitError::NotSupported)
+    }
+}
+
+/// Waits for another thread.
+fn eventually(what: &str, mut happens: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !happens() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::yield_now();
+    }
+}
+
+fn fan_speed(t: &TempTree) -> String {
+    fs::read_to_string(t.sys.join(FAN_SPEED)).unwrap().trim().to_string()
+}
+
+fn fan_state(b: &LinuxStandardBackend) -> crate::cooling::FanControlState {
+    b.snapshot().telemetry.sensors.unwrap().fan_control.state
+}
+
+/// Backend on the real fan attribute, with a manual speed in force.
+fn with_manual_speed(t: &TempTree) -> LinuxStandardBackend {
+    write_file(&t.sys.join(FAN_SPEED), "0,0\n");
+    let mut b = LinuxStandardBackend::with_roots(t.sys.clone(), t.proc.clone(), None, false, false);
+    b.set_fan_mode(FanMode::Custom).unwrap();
+    b.tick();
+    assert_ne!(fan_speed(t), "0,0");
+    b
+}
+
+/// From now on, a speed is given up almost at once.
+const SHORT_LEASE: Duration = Duration::from_millis(20);
+
+#[test]
+fn a_blocked_gpu_driver_does_not_keep_an_old_speed_in_force() {
+    // Whether or not the clock shows that the temperatures are old: a tick that comes back must not
+    // write what it decided before.
+    for slept in [0, 60] {
+        let t = cpu_tree("blocked-nvml");
+        write_file(&t.sys.join(CPU_TEMP), "40000");
+        let clock = Seconds::default();
+        let mut b = with_manual_speed(&t);
+        b.clock = Box::new(clock.clone());
+        b.refresh_telemetry();
+        let pci = add_card(&t.sys, "card1", GPU, VENDOR_NVIDIA, &[]);
+        write_file(&pci.join("power/runtime_status"), "active");
+        let (entered, calls) = channel();
+        let (release, gate) = channel::<()>();
+        let (blocks, gate) = (Arc::new(Mutex::new(false)), Arc::new(Mutex::new(gate)));
+        let flag = blocks.clone();
+        b.enable_nvml = true;
+        b.nvml_loader = Box::new(move || {
+            let (entered, release) = (Mutex::new(entered.clone()), gate.clone());
+            Some(Box::new(Blocking { blocks: flag.clone(), entered, release }) as Box<dyn NvmlApi>)
+        });
+        for _ in 0..3 {
+            b.tick();
+        }
+        let old = fan_speed(&t);
+        assert!(!old.starts_with("0,") && !old.ends_with(",0"), "{old}");
+
+        *blocks.lock().unwrap() = true;
+        b.fan_guard.lease = SHORT_LEASE;
+        b.run_cooling(None).unwrap();
+        write_file(&t.sys.join(CPU_TEMP), "95000");
+        std::thread::scope(|s| {
+            let tick = s.spawn(|| b.tick());
+            calls.recv_timeout(Duration::from_secs(20)).unwrap();
+            eventually("the firmware gets the fans", || fan_speed(&t) == "0,0");
+            *blocks.lock().unwrap() = false;
+            *clock.0.lock().unwrap() += slept;
+            release.send(()).unwrap();
+            tick.join().unwrap();
+        });
+        assert_eq!(fan_speed(&t), "0,0", "a late tick knows about the handover");
+        assert_eq!(fan_state(&b), crate::cooling::FanControlState::Fallback);
+        assert!(b.snapshot().telemetry.warnings[0].contains("zamanında"));
+
+        b.fan_guard.lease = Duration::from_secs(3600);
+        // The late tick was the first good one.
+        for _ in 1..crate::cooling::RECOVERY_TICKS {
+            assert_eq!(fan_speed(&t), "0,0");
+            b.tick();
+        }
+        let curve = &b.config.active_profile().cpu_fan_curve;
+        let hot = FanCurveState::default().evaluate(curve, 95.0).to_string();
+        assert_eq!(fan_speed(&t).split(',').next(), Some(&*hot));
+    }
+}
+
+#[test]
+fn only_a_speed_that_depends_on_temperatures_is_given_up() {
+    let t = cpu_tree("guard-modes");
+    let mut b = with_manual_speed(&t);
+    b.fan_guard.lease = SHORT_LEASE;
+    // Somebody presses the turbo key while the policy is stuck.
+    b.run_cooling(None).unwrap();
+    write_file(&t.sys.join(FAN_SPEED), "100,100\n");
+    eventually("the lease ends", || b.fan_guard.is_idle());
+    assert_eq!(fan_speed(&t), "100,100");
+    b.tick();
+    assert_eq!(fan_speed(&t), "100,100");
+    assert_eq!(fan_state(&b), crate::cooling::FanControlState::Max);
+    assert!(b.fan_guard.is_idle());
+
+    // Neither full speed nor the firmware needs looking after.
+    for mode in [FanMode::Max, FanMode::Auto] {
+        b.set_fan_mode(mode).unwrap();
+        assert!(b.fan_guard.is_idle(), "{mode:?}");
+    }
+    b.fan_guard.lease = Duration::from_secs(3600);
+    b.set_fan_mode(FanMode::Custom).unwrap();
+    assert!(!b.fan_guard.is_idle());
+    b.shutdown().unwrap();
+    assert!(b.fan_guard.is_idle());
+}
+
+#[test]
+fn a_handover_that_fails_is_retried_by_the_guard() {
+    let t = cpu_tree("guard-retry");
+    let mut b = with_manual_speed(&t);
+    let path = t.sys.join(FAN_SPEED);
+    b.fan_guard.lease = SHORT_LEASE;
+    b.fan_guard.start();
+    let watch = b.fan_guard.watch();
+    // Every access fails, also for root.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    watch.finish(true);
+    eventually("a failed attempt", || b.fan_guard.watch().take_handover());
+    assert!(!b.fan_guard.is_idle());
+    let watch = b.fan_guard.watch();
+    fs::remove_dir(&path).unwrap();
+    write_file(&path, "40,40\n");
+    drop(watch);
+    eventually("the next attempt", || fan_speed(&t) == "0,0" && b.fan_guard.is_idle());
+}
+
+#[test]
+fn the_guard_ends_with_the_backend_and_never_runs_in_read_only_mode() {
+    let t = cpu_tree("guard-lifetime");
+    let b = with_manual_speed(&t);
+    let users = b.fan_guard.users();
+    assert!(users.upgrade().is_some());
+    drop(b);
+    eventually("the thread ends", || users.upgrade().is_none());
+
+    let mut b = LinuxStandardBackend::with_roots(t.sys.clone(), t.proc.clone(), None, true, false);
+    b.set_fan_mode(FanMode::Custom).unwrap();
+    b.tick();
+    assert!(!b.fan_guard.is_running() && b.fan_guard.is_idle());
+}
+
 #[test]
 fn a_hanging_wifi_tool_stops_neither_cooling_nor_shutdown() {
     let t = cpu_tree("hanging-iw");

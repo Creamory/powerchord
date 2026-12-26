@@ -25,8 +25,10 @@ use crate::telemetry::{
     DgpuPowerState, DgpuProcess, MockWorkload, SimScenarioState, SystemSnapshot, TelemetrySnapshot,
 };
 
+mod fan_guard;
 mod power;
 
+use fan_guard::FanGuard;
 use power::{
     dgpu_model_label, external_outputs, find_dgpu_audio, on_off, setting_name, PowerRuntime,
 };
@@ -169,6 +171,7 @@ pub struct LinuxStandardBackend {
     /// `Clock::boottime` of the last telemetry refresh.
     sampled_at: Duration,
     cooling: CoolingController,
+    fan_guard: FanGuard,
     vendor_probe: ProbeSchedule,
     vendor: Option<Box<dyn VendorExtension>>,
     telemetry: TelemetrySnapshot,
@@ -320,6 +323,7 @@ impl LinuxStandardBackend {
 
         let power = PowerRuntime::new(&sysfs_root, discovery.gpus, runtime_dir.as_deref());
         let mut backend = Self {
+            fan_guard: FanGuard::new(&sysfs_root),
             sysfs_root,
             proc_root,
             config_path,
@@ -586,7 +590,8 @@ impl LinuxStandardBackend {
 
     /// Runs the fan policy on fresh samples, for a tick or for a newly requested profile. If the
     /// system slept or stalled since they were taken, they are taken again, and if that does not
-    /// help the firmware gets the fans.
+    /// help the firmware gets the fans. Nothing but the evaluation itself may happen while the
+    /// guard is locked, least of all a call that can block.
     fn run_cooling(&mut self, request: Option<RequestOrigin>) -> Result<(), CoreError> {
         if self.vendor.is_none() {
             return Ok(());
@@ -595,7 +600,11 @@ impl LinuxStandardBackend {
             self.cooling.distrust_record();
             self.refresh_telemetry();
         }
-        let too_old = self.sample_age() > MAX_COMMAND_AGE;
+        let guarded = self.read_only
+            || self.config.active_profile().fan_mode != FanMode::Custom
+            || self.fan_guard.start();
+        let mut watch = self.fan_guard.watch();
+        let too_old = !guarded || self.sample_age() > MAX_COMMAND_AGE;
         let (Some(ext), Some(samples)) = (self.vendor.as_deref_mut(), &self.telemetry.sensors)
         else {
             return Ok(());
@@ -609,6 +618,9 @@ impl LinuxStandardBackend {
             gpu_temp: &self.gpu_temp_now,
             gpu_power: self.fan_gpu_power,
         };
+        if watch.take_handover() {
+            self.cooling.handed_over(ext);
+        }
         let profile = self.config.active_profile();
         let result = if let Some(origin) = request {
             self.cooling.request(profile, inputs, origin, ext, self.read_only)
@@ -616,6 +628,8 @@ impl LinuxStandardBackend {
             self.cooling.step(profile, inputs, ext, self.read_only);
             Ok(())
         };
+        let controls_fans = !self.read_only && ext.has_fan_control();
+        watch.finish(controls_fans && self.cooling.needs_attention());
         self.refresh_fan_capabilities();
         result
     }
@@ -1169,10 +1183,12 @@ impl HardwareBackend for LinuxStandardBackend {
     fn shutdown(&mut self) -> Result<(), CoreError> {
         self.stopping = true;
         self.power.wifi = None; // Queued commands are not started any more.
+        let watch = self.fan_guard.watch();
         let fans = match self.vendor.as_deref_mut() {
             Some(ext) => self.cooling.shutdown(ext, self.read_only),
             None => Ok(()),
         };
+        watch.finish(false);
         self.restore_gpu_power();
         fans
     }

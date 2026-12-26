@@ -105,6 +105,8 @@ enum Failure {
     GpuTemperature(SampleStatus),
     /// Another sensor took over the role. Its scale may differ, so start over.
     SourceChanged,
+    /// The policy did not run in time and the fans were handed over without it.
+    Stalled,
     Write(String),
 }
 
@@ -120,6 +122,7 @@ impl Failure {
             Self::CpuTemperature(s) => format!("CPU sıcaklığı okunamıyor ({})", status(s)),
             Self::GpuTemperature(s) => format!("GPU sıcaklığı okunamıyor ({})", status(s)),
             Self::SourceChanged => "Sıcaklık sensörü değişti".to_string(),
+            Self::Stalled => "Fan denetimi zamanında çalışamadı".to_string(),
             Self::Write(err) => format!("Fan ayarı yazılamadı: {err}"),
         }
     }
@@ -232,6 +235,25 @@ impl CoolingController {
         self.left_max = false;
         self.external_max = false;
         self.lost_max = false;
+    }
+
+    /// Call when the fans were handed over from outside, by [`hand_over_fans`]. Custom control
+    /// resumes after the usual recovery period.
+    pub fn handed_over(&mut self, vendor: &mut dyn VendorExtension) {
+        vendor.invalidate_fan_state();
+        self.applied = None;
+        self.forget_sources();
+        self.reset_curves();
+        self.fallback = Some(Fallback {
+            failure: Failure::Stalled,
+            good_ticks: 0,
+        });
+    }
+
+    /// Whether the setting in force depends on temperatures, or may do so because it is unknown.
+    pub fn needs_attention(&self) -> bool {
+        let safe = [FanCommand::FIRMWARE, FanCommand::MAX];
+        !self.stopped && !self.external_max && self.applied.is_none_or(|c| !safe.contains(&c))
     }
 
     /// Runs `change`, which may make the driver lower the fans, and keeps full speed set by someone
@@ -597,6 +619,25 @@ pub(crate) fn probe_fan_provider(sysfs_root: &Path) -> Option<Box<dyn VendorExte
     AcerNitroExtension::probe(sysfs_root)
         .map(|ext| Box::new(ext) as Box<dyn VendorExtension>)
         .filter(|ext| ext.has_fan_control())
+}
+
+/// Result of [`hand_over_fans`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandOver {
+    /// The firmware has the fans, or there are none to control.
+    Firmware,
+    /// They run at full speed, which is safe and may be somebody else's doing. Left alone.
+    FullSpeed,
+}
+
+/// Ends a manual speed that nobody looks after any more. Must not run at the same time as a
+/// [`CoolingController`], which has to be [told](CoolingController::handed_over) afterwards.
+pub(crate) fn hand_over_fans(sysfs_root: &Path) -> Result<HandOver, CoreError> {
+    let provider = probe_fan_provider(sysfs_root);
+    if provider.is_some_and(|p| p.read_fan_command() == Some(FanCommand::MAX)) {
+        return Ok(HandOver::FullSpeed);
+    }
+    restore_firmware_fans(sysfs_root).map(|_| HandOver::Firmware)
 }
 
 /// Returns all fans to firmware control without a running daemon. Idempotent.
