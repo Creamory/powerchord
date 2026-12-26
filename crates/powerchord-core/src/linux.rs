@@ -576,9 +576,10 @@ impl LinuxStandardBackend {
 
     fn sample_sensors(&mut self, nvml_temp: Option<(f32, Duration)>) -> SensorTelemetry {
         let bdf = self.dgpu_bdf.as_deref();
+        let ask_gpu = self.may_ask_gpu();
         let mut channels = self.sensor_tracker.sample(
             &self.sysfs_root,
-            SampleScope::Control { gpu: bdf },
+            SampleScope::Control { gpu: bdf, ask_gpu },
             self.sampled_at,
         );
         if self.gpu_power == GpuPower::Suspended {
@@ -820,8 +821,8 @@ impl LinuxStandardBackend {
             None => GpuPower::Absent,
         };
         let (dgpu_power_state, gpu_temp_c, gpu_usage_pct, dgpu_power_w, dgpu_processes) =
-            match runtime_status.as_deref() {
-                Some("active") => {
+            match self.gpu_power {
+                GpuPower::Active => {
                     let nvml_tel = self.poll_gpu_telemetry();
                     if let Some(ref tel) = nvml_tel {
                         if let Some(ref name) = tel.name {
@@ -848,7 +849,7 @@ impl LinuxStandardBackend {
                     self.release_nvml_if_idle_policy();
                     (DgpuPowerState::D0Active, t, u, w, processes)
                 }
-                // "suspended", missing PCI device (removed), or no dGPU -> D3Cold, ZERO NVML calls.
+                // Suspended, removed, no dGPU, or no evidence that it runs -> D3Cold, ZERO NVML calls.
                 _ => {
                     self.close_nvml();
                     self.reconcile_gpu_power();
@@ -859,11 +860,17 @@ impl LinuxStandardBackend {
         let gpu_temp_age = self.gpu_telemetry_age();
         let samples = self.sample_sensors(gpu_temp_c.map(|t| (t, gpu_temp_age)));
         let legacy = |sample: &sensors::SensorSample| sample.valid_value().unwrap_or(0.0);
-        // The legacy field has no status. Between two looks at an idle GPU it keeps the last value.
-        let gpu_temp_legacy = match samples.gpu_temp.valid_value() {
-            Some(temp) => temp,
-            None => gpu_temp_c.unwrap_or(0.0),
-        };
+        // Legacy fields have no status. Between two looks at an idle GPU they keep the last value.
+        let resting = self.gpu_power == GpuPower::Active && !self.may_ask_gpu();
+        let last_seen = |sample: &sensors::SensorSample| sample.value.filter(|_| resting);
+        let gpu_temp_legacy = samples
+            .gpu_temp
+            .valid_value()
+            .or(gpu_temp_c)
+            .or_else(|| last_seen(&samples.gpu_temp))
+            .unwrap_or(0.0);
+        let gpu_fan_legacy =
+            last_seen(&samples.gpu_fan).unwrap_or_else(|| legacy(&samples.gpu_fan));
 
         warnings.extend(self.control_warnings());
         if self.read_only {
@@ -882,7 +889,7 @@ impl LinuxStandardBackend {
             cpu_usage_pct: (cpu_usage_pct * 10.0).round() / 10.0,
             gpu_usage_pct: (gpu_usage_pct * 10.0).round() / 10.0,
             cpu_fan_rpm: legacy(&samples.cpu_fan) as u16,
-            gpu_fan_rpm: legacy(&samples.gpu_fan) as u16,
+            gpu_fan_rpm: gpu_fan_legacy as u16,
             cpu_fan_pct: samples.cpu_fan.percent.unwrap_or(0),
             gpu_fan_pct: samples.gpu_fan.percent.unwrap_or(0),
             dgpu_power_state,

@@ -77,6 +77,11 @@ impl LinuxStandardBackend {
         self.power.gpu_poll.sample.clone()
     }
 
+    /// Whether anything may be read from the GPU in this pass, by driver or through its sensors.
+    pub(in crate::linux) fn may_ask_gpu(&self) -> bool {
+        self.gpu_power == GpuPower::Active && self.power.gpu_poll.due
+    }
+
     /// Age of what `poll_gpu_telemetry` returned.
     pub(in crate::linux) fn gpu_telemetry_age(&self) -> Duration {
         self.sampled_at.saturating_sub(self.power.gpu_poll.sampled_at)

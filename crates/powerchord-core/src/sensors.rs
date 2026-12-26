@@ -10,7 +10,8 @@
 //! - [`SampleStatus::Valid`]: read and plausible in this pass. A fan at 0 RPM is valid.
 //! - [`SampleStatus::Stale`]: the attribute exists but the read failed, and the last good value is
 //!   at most [`STALE_RETENTION`] old. That value is kept for display only. A whole snapshot also
-//!   becomes stale when it was sampled more than [`SNAPSHOT_STALE_AFTER`] ago.
+//!   becomes stale when it was sampled more than [`SNAPSHOT_STALE_AFTER`] ago. Sensors on a GPU
+//!   are stale, at any age, while they are left alone so that the GPU can go to sleep.
 //! - [`SampleStatus::Missing`]: no such attribute, or it has been unreadable for longer than that.
 //! - [`SampleStatus::Invalid`]: malformed, implausible, or flagged by the driver's `_fault` file.
 //! - [`SampleStatus::Suspended`]: the owning device is runtime suspended and was not touched.
@@ -300,7 +301,9 @@ pub enum SampleScope<'a> {
     /// Fans, the best CPU source and the discrete GPU at this PCI address. For the 1 Hz loop:
     /// polling the rest costs battery life by interrupting idle cores (coretemp), the NVMe
     /// controller's power saving and disk spin-down (drivetemp).
-    Control { gpu: Option<&'a str> },
+    ///
+    /// Without `ask_gpu` nothing on that GPU is read; the last values are reported as stale.
+    Control { gpu: Option<&'a str>, ask_gpu: bool },
 }
 
 /// Samples sensors and remembers the last good value of each one.
@@ -330,7 +333,8 @@ struct Pending {
     channel: SensorChannel,
     input: PathBuf,
     fault: Option<PathBuf>,
-    suspended: bool,
+    /// Why the device must not be accessed.
+    untouched: Option<Outcome>,
 }
 
 struct HwmonDevice {
@@ -354,7 +358,11 @@ impl SensorTracker {
         scope: SampleScope<'_>,
         now: Duration,
     ) -> Vec<SensorChannel> {
-        let mut pending = self.discover(sysfs_root);
+        let left_alone = match scope {
+            SampleScope::Control { gpu, ask_gpu: false } => gpu,
+            _ => None,
+        };
+        let mut pending = self.discover(sysfs_root, left_alone);
         self.last_good
             .retain(|key, _| pending.iter().any(|p| &p.key == key));
         self.labels
@@ -362,7 +370,7 @@ impl SensorTracker {
         self.max_rpm
             .retain(|key, _| pending.iter().any(|p| &p.key == key));
 
-        if let SampleScope::Control { gpu } = scope {
+        if let SampleScope::Control { gpu, .. } = scope {
             let cpu_source = best_cpu_evidence(pending.iter().map(|p| &p.channel));
             pending.retain(|p| match p.channel.reading.class {
                 _ if p.channel.reading.quantity == SensorQuantity::FanSpeed => true,
@@ -377,8 +385,8 @@ impl SensorTracker {
             .into_iter()
             .map(|p| {
                 let mut channel = p.channel;
-                let outcome = if p.suspended {
-                    Outcome::Suspended
+                let outcome = if let Some(reason) = p.untouched {
+                    reason
                 } else if p.fault.is_some_and(|path| has_fault(&path)) {
                     Outcome::Invalid
                 } else {
@@ -394,7 +402,7 @@ impl SensorTracker {
     }
 
     /// Finds and classifies all channels without reading any measurement.
-    fn discover(&mut self, sysfs_root: &Path) -> Vec<Pending> {
+    fn discover(&mut self, sysfs_root: &Path, left_alone: Option<&str>) -> Vec<Pending> {
         let root = fs::canonicalize(sysfs_root).unwrap_or_else(|_| sysfs_root.to_path_buf());
         let mut devices: Vec<HwmonDevice> = list_dir(&root.join("class/hwmon"))
             .into_iter()
@@ -429,7 +437,7 @@ impl SensorTracker {
                 1 => device_id,
                 n => format!("{device_id}#{n}"),
             };
-            self.discover_hwmon(&root, hwmon, &key, &mut pending);
+            self.discover_hwmon(&root, hwmon, &key, left_alone, &mut pending);
             keys.push(key);
         }
         self.discover_thermal_zones(&root, &devices, &mut pending);
@@ -462,11 +470,20 @@ impl SensorTracker {
         root: &Path,
         hwmon: &HwmonDevice,
         device_key: &str,
+        left_alone: Option<&str>,
         out: &mut Vec<Pending>,
     ) {
-        // Must precede every attribute read except `name`, which the hwmon core answers itself.
-        let suspended = is_runtime_suspended(root, &hwmon.device);
         let owner_pci = pci_ancestor(&hwmon.device).map(|(_, bdf)| bdf);
+        // Must precede every attribute read except `name`, which the hwmon core answers itself.
+        let untouched = if is_runtime_suspended(root, &hwmon.device) {
+            Some(Outcome::Suspended)
+        } else if (left_alone.is_some() && owner_pci.as_deref() == left_alone)
+            || !may_touch_gpu(&hwmon.device)
+        {
+            Some(Outcome::NotAsked)
+        } else {
+            None
+        };
         let identity = match self.identities.get(device_key) {
             Some(known) => known.clone(),
             None => self.publish(
@@ -489,7 +506,7 @@ impl SensorTracker {
             };
             let key = format!("{device_key}/{channel}");
             let attr = |suffix: &str| hwmon.dir.join(format!("{channel}_{suffix}"));
-            if !suspended && !self.labels.contains_key(&key) {
+            if untouched.is_none() && !self.labels.contains_key(&key) {
                 if let Ok(label) = read_text(&attr("label")) {
                     if !label.is_empty() {
                         self.labels.insert(key.clone(), label);
@@ -497,7 +514,7 @@ impl SensorTracker {
                 }
             }
             let is_fan = quantity == SensorQuantity::FanSpeed;
-            if is_fan && !suspended && !self.max_rpm.contains_key(&key) {
+            if is_fan && untouched.is_none() && !self.max_rpm.contains_key(&key) {
                 let max = read_text(&attr("max")).ok().and_then(|s| s.parse::<i64>().ok());
                 if let Some(max) =
                     max.filter(|m| (MIN_PLAUSIBLE_MAX_RPM..=MAX_PLAUSIBLE_RPM).contains(m))
@@ -520,7 +537,7 @@ impl SensorTracker {
                 },
                 input,
                 fault: Some(fault),
-                suspended,
+                untouched,
                 key,
             });
         }
@@ -568,7 +585,7 @@ impl SensorTracker {
                 },
                 input: dir.join("temp"),
                 fault: None,
-                suspended: false,
+                untouched: None,
                 key: format!("{device_key}/temp"),
             });
         }
@@ -593,6 +610,10 @@ impl SensorTracker {
                     (Some(value), SampleStatus::Stale, age_ms)
                 }
                 _ => (None, SampleStatus::Missing, age_ms),
+            },
+            Outcome::NotAsked => match last {
+                Some((value, _)) => (Some(value), SampleStatus::Stale, age_ms),
+                None => (None, SampleStatus::Missing, None),
             },
             Outcome::Absent => (None, SampleStatus::Missing, age_ms),
             Outcome::Invalid => (None, SampleStatus::Invalid, age_ms),
@@ -627,8 +648,11 @@ fn unread(
     }
 }
 
+#[derive(Clone, Copy)]
 enum Outcome {
     Value(f32),
+    /// Left alone on purpose, or not known to be running.
+    NotAsked,
     Absent,
     Unreadable,
     Invalid,
@@ -775,6 +799,19 @@ fn is_runtime_suspended(root: &Path, device: &Path) -> bool {
         .is_ok_and(|rest| rest.iter().any(|part| part.to_string_lossy().starts_with("i2c-")));
     let is_display = read_text(&pci.join("class")).map_or(true, |class| class.starts_with("0x03"));
     (!behind_i2c || is_display) && asleep(&pci)
+}
+
+/// Whether nothing speaks against reading a sensor of a GPU. The kernel has to say that it runs, or
+/// that it cannot be powered down. Always true for other devices.
+fn may_touch_gpu(device: &Path) -> bool {
+    let Some((pci, _)) = pci_ancestor(device) else {
+        return true;
+    };
+    if !read_text(&pci.join("class")).is_ok_and(|class| class.starts_with("0x03")) {
+        return true;
+    }
+    let status = read_text(&pci.join("power/runtime_status"));
+    GpuPower::from_runtime_status(status.ok().as_deref(), true) == GpuPower::Active
 }
 
 const GPU_DRIVERS: &[&str] = &["amdgpu", "radeon", "nouveau", "nvidia", "i915", "xe"];

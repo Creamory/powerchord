@@ -1172,3 +1172,88 @@ fn a_failed_restore_at_shutdown_is_reported_without_failing_the_shutdown() {
     assert!(b.shutdown_notes().is_empty());
     assert_eq!(driver.current_w(GPU), 80);
 }
+
+/// An AMD dGPU with its own temperature and fan, next to a CPU sensor.
+fn amd_with_sensors(label: &str, status: &str) -> (TempTree, PathBuf, PathBuf) {
+    let t = TempTree::new(label);
+    let pci = add_card(&t.sys, "card1", "0000:03:00.0", VENDOR_AMD, &[("DP-1", false)]);
+    write_file(&pci.join("removable"), "removable");
+    write_file(&pci.join("power/runtime_status"), status);
+    let hwmon = t.sys.join("class/hwmon/hwmon3");
+    write_file(&hwmon.join("name"), "amdgpu");
+    write_file(&hwmon.join("temp1_input"), "41000");
+    write_file(&hwmon.join("temp1_label"), "edge");
+    write_file(&hwmon.join("fan1_input"), "1200");
+    std::os::unix::fs::symlink(&pci, hwmon.join("device")).unwrap();
+    (t, pci, hwmon)
+}
+
+fn gpu_samples(b: &LinuxStandardBackend) -> (sensors::SensorSample, sensors::SensorReading) {
+    let samples = b.snapshot().telemetry.sensors.unwrap();
+    let fan = samples.readings.iter().find(|r| r.channel == "fan1").cloned();
+    (samples.gpu_temp, fan.expect("the fan stays listed"))
+}
+
+#[test]
+fn sensors_on_an_idle_gpu_are_read_as_rarely_as_its_driver() {
+    let (t, _, hwmon) = amd_with_sensors("e2e-hwmon-idle", "active");
+    let mut b = backend(&t, &FakeDriver::default(), None, false);
+    let (temp, fan) = gpu_samples(&b);
+    assert_eq!((temp.status, temp.value), (SampleStatus::Valid, Some(41.0)));
+    assert_eq!((fan.status, fan.value), (SampleStatus::Valid, Some(1200.0)));
+
+    write_file(&hwmon.join("temp1_input"), "60000");
+    write_file(&hwmon.join("fan1_input"), "3000");
+    let mut fresh = 0;
+    for _ in 0..60 {
+        b.tick();
+        let (temp, fan) = gpu_samples(&b);
+        assert_eq!(temp.status, fan.status);
+        fresh += u32::from(temp.status == SampleStatus::Valid);
+        // The legacy field has no status and keeps the last value.
+        assert_eq!(Some(b.snapshot().telemetry.gpu_temp_c), temp.value);
+    }
+    assert!((1..=5).contains(&fresh), "{fresh} looks");
+    assert_eq!(gpu_samples(&b).0.value, Some(60.0));
+
+    // A screen on it keeps it awake anyway.
+    write_file(&t.sys.join("class/drm/card1-DP-1/status"), "connected");
+    b.tick();
+    b.tick();
+    assert_eq!(gpu_samples(&b).0.status, SampleStatus::Valid);
+}
+
+#[test]
+fn a_gpu_is_only_touched_with_evidence_that_it_runs() {
+    for (status, expected) in [
+        (None, SampleStatus::Missing),
+        (Some("error"), SampleStatus::Missing),
+        (Some("suspended"), SampleStatus::Suspended),
+        // No runtime power management: always on.
+        (Some("unsupported"), SampleStatus::Valid),
+    ] {
+        let (t, pci, _) = amd_with_sensors("e2e-evidence", "active");
+        write_file(&t.sys.join("class/drm/card1-DP-1/status"), "connected");
+        match status {
+            Some(status) => write_file(&pci.join("power/runtime_status"), status),
+            None => fs::remove_file(pci.join("power/runtime_status")).unwrap(),
+        }
+        let cap = pci.join("hwmon/hwmon3");
+        for (name, value) in [
+            ("power1_cap", "100000000"),
+            ("power1_cap_min", "45000000"),
+            ("power1_cap_max", "120000000"),
+        ] {
+            write_file(&cap.join(name), value);
+        }
+        let mut b = backend(&t, &FakeDriver::default(), None, false);
+        b.set_dgpu_tgp_limit(80).unwrap();
+        b.tick();
+        let (temp, fan) = gpu_samples(&b);
+        assert_eq!((temp.status, fan.status), (expected, expected), "{status:?}");
+        let runs = expected == SampleStatus::Valid;
+        assert_eq!(!fault::writes("power1_cap").is_empty(), runs, "{status:?}");
+        let state = b.snapshot().telemetry.dgpu_power_state;
+        assert_eq!(state == DgpuPowerState::D0Active, runs, "{status:?}");
+    }
+}

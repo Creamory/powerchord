@@ -38,8 +38,8 @@ pub(super) fn restore_problem(
 
 /// Awake, and still the device we think it is.
 fn is_ready(sysfs_root: &Path, gpu: &GpuDevice) -> bool {
-    let status = pci_dir(sysfs_root, &gpu.bdf).join("power/runtime_status");
-    read_trimmed(&status).as_deref() == Some("active")
+    let status = read_trimmed(&pci_dir(sysfs_root, &gpu.bdf).join("power/runtime_status"));
+    GpuPower::from_runtime_status(status.as_deref(), true) == GpuPower::Active
         && pci_identity(sysfs_root, &gpu.bdf) == Some(gpu.identity())
 }
 
