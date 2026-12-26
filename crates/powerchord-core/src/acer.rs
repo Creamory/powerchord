@@ -2,8 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::backend::CoreError;
+use crate::battery::{ChargeLimit, ChargeLimitInfo};
 use crate::chord::FanMode;
 use crate::config::{KeyboardConfig, PowerChordConfig, RgbEffect, UsbOffCharging};
+use crate::control::{is_writable_attr, sysfs_write};
 use crate::device::DeviceCapabilities;
 
 /// Pluggable vendor-specific extension layered on top of `LinuxStandardBackend`.
@@ -13,6 +15,11 @@ use crate::device::DeviceCapabilities;
 pub trait VendorExtension: Send {
     fn name(&self) -> &'static str;
     fn augment_capabilities(&self, caps: &mut DeviceCapabilities);
+    /// Which kind of charge limit this provider drives and its current hardware state.
+    fn charge_limit_info(&self) -> Option<ChargeLimitInfo> {
+        None
+    }
+    /// Copies hardware state into a configuration that was never saved by the user.
     fn sync_initial_config(&self, config: &mut PowerChordConfig);
 
     fn set_battery_charge_limit_80(
@@ -21,7 +28,8 @@ pub trait VendorExtension: Send {
         read_only: bool,
     ) -> Result<(), CoreError>;
 
-    // Battery-only implementations leave cooling and other controls to firmware.
+    // Battery-only implementations leave cooling to firmware. Controls a provider does not have
+    // are refused, so a request can never appear to succeed.
     fn set_fan_mode(&mut self, _: FanMode, _: bool) -> Result<(), CoreError> {
         Ok(())
     }
@@ -29,46 +37,32 @@ pub trait VendorExtension: Send {
         Ok(())
     }
     fn set_usb_off_charging(&mut self, _: UsbOffCharging, _: bool) -> Result<(), CoreError> {
-        Ok(())
+        Err(unsupported())
     }
     fn set_lcd_overdrive(&mut self, _: bool, _: bool) -> Result<(), CoreError> {
-        Ok(())
+        Err(unsupported())
     }
     fn set_boot_sound(&mut self, _: bool, _: bool) -> Result<(), CoreError> {
-        Ok(())
+        Err(unsupported())
     }
     fn set_keyboard(&mut self, _: &KeyboardConfig, _: bool) -> Result<(), CoreError> {
-        Ok(())
+        Err(unsupported())
     }
     fn restore_safe_defaults(&mut self, _: bool) {}
 }
 
-/// Prefer explicit percentage thresholds over firmware-defined conservation mode.
+pub(crate) fn unsupported() -> CoreError {
+    CoreError::InvalidParameter("bu cihaz bu denetimi desteklemiyor".to_string())
+}
+
+/// Charge limiting through standard kernel interfaces, for machines without a vendor provider.
 pub struct GenericLaptopExtension {
-    paths: Vec<PathBuf>,
-    on: &'static str,
-    off: &'static str,
+    limit: ChargeLimit,
 }
 
 impl GenericLaptopExtension {
     pub fn probe(root: &Path) -> Option<Self> {
-        for (dir, prefix, attr, on, off) in [
-            ("class/power_supply", "BAT", "charge_control_end_threshold", "80", "100"),
-            ("bus/platform/drivers/ideapad_acpi", "", "conservation_mode", "1", "0"),
-        ] {
-            let Ok(entries) = fs::read_dir(root.join(dir)) else {
-                continue;
-            };
-            let paths: Vec<_> = entries.flatten()
-                .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
-                .map(|entry| entry.path().join(attr))
-                .filter(|path| path.is_file())
-                .collect();
-            if !paths.is_empty() {
-                return Some(Self { paths, on, off });
-            }
-        }
-        None
+        ChargeLimit::probe(root).map(|limit| Self { limit })
     }
 }
 
@@ -81,9 +75,14 @@ impl VendorExtension for GenericLaptopExtension {
         caps.has_battery_charge_limit = true;
     }
 
+    fn charge_limit_info(&self) -> Option<ChargeLimitInfo> {
+        Some(self.limit.info())
+    }
+
     fn sync_initial_config(&self, config: &mut PowerChordConfig) {
-        config.battery_charge_limit_80 = self.paths.iter()
-            .all(|path| read_trimmed(path).as_deref() == Some(self.on));
+        if let Some(enabled) = self.limit.info().enabled {
+            config.battery_charge_limit_80 = enabled;
+        }
     }
 
     fn set_battery_charge_limit_80(
@@ -91,30 +90,18 @@ impl VendorExtension for GenericLaptopExtension {
         enabled: bool,
         read_only: bool,
     ) -> Result<(), CoreError> {
-        if !read_only {
-            for path in &self.paths {
-                fs::write(path, if enabled { self.on } else { self.off })?;
-            }
+        if read_only {
+            return Ok(());
         }
-        Ok(())
+        self.limit.set(enabled).map_err(CoreError::InvalidParameter)
     }
-}
-
-#[derive(Debug, Clone)]
-enum BatteryLimitPath {
-    /// `powerchord_acer_wmi` / `linuwu_sense` `nitro_sense/battery_limiter` (`"1"` / `"0"`).
-    SenseLimiter(PathBuf),
-    /// Mainline `acer-wmi-battery` `health_mode` (`"1"` / `"0"`).
-    HealthMode(PathBuf),
-    /// Standard power_supply `charge_behaviour` (`"inhibit-charge"` / `"auto"`).
-    ChargeBehaviour(PathBuf),
 }
 
 /// Acer Nitro / Predator WMI vendor extension speaking the `powerchord_acer_wmi` sysfs protocol.
 pub struct AcerNitroExtension {
     sense_dir: Option<PathBuf>,
     rgb_dir: Option<PathBuf>,
-    battery_limit_path: Option<BatteryLimitPath>,
+    battery_limit: Option<ChargeLimit>,
     /// Last `(cpu_pct, gpu_pct)` written to `fan_speed` to deduplicate redundant WMI/EC calls.
     last_fan_pair: Option<(u8, u8)>,
     custom_fan_active: bool,
@@ -139,28 +126,20 @@ impl AcerNitroExtension {
         let rgb_candidate = acer_platform.join("four_zoned_kb");
         let rgb_dir = rgb_candidate.is_dir().then_some(rgb_candidate);
 
-        let battery_limit_path = sense_dir
+        let health_mode = sense_dir
             .as_ref()
-            .map(|d| d.join("battery_limiter"))
-            .filter(|p| p.exists())
-            .map(BatteryLimitPath::SenseLimiter)
-            .or_else(|| find_acer_wmi_battery_health_mode(sysfs_root))
-            .or_else(|| {
-                if acer_platform.is_dir() {
-                    find_charge_behaviour_path(sysfs_root)
-                } else {
-                    None
-                }
-            });
+            .and_then(|d| ChargeLimit::vendor_switch(d.join("battery_limiter")))
+            .or_else(|| find_acer_wmi_battery_health_mode(sysfs_root));
 
-        if sense_dir.is_none() && rgb_dir.is_none() && battery_limit_path.is_none() {
+        if sense_dir.is_none() && rgb_dir.is_none() && health_mode.is_none() {
             return None;
         }
+        let battery_limit = health_mode.or_else(|| ChargeLimit::probe(sysfs_root));
 
         Some(Self {
             sense_dir,
             rgb_dir,
-            battery_limit_path,
+            battery_limit,
             last_fan_pair: None,
             custom_fan_active: false,
         })
@@ -171,9 +150,30 @@ impl AcerNitroExtension {
         path.exists().then_some(path)
     }
 
+    /// Writes one attribute and checks what the driver reports afterwards. The driver shows `-1`
+    /// for firmware answers it does not recognise; those cannot be verified and are accepted.
+    fn write_toggle(&self, name: &str, value: &str, read_only: bool) -> Result<(), CoreError> {
+        let path = self
+            .sense_file(name)
+            .filter(|p| is_writable_attr(p))
+            .ok_or_else(unsupported)?;
+        if read_only {
+            return Ok(());
+        }
+        sysfs_write(&path, value)?;
+        match read_trimmed(&path) {
+            Some(seen) if seen != value && !seen.is_empty() && seen != "-1" => {
+                Err(CoreError::InvalidParameter(format!(
+                    "{name}: istenen {value}, geri okunan {seen}"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn rgb_file(&self, name: &str) -> Option<PathBuf> {
         let path = self.rgb_dir.as_ref()?.join(name);
-        path.exists().then_some(path)
+        is_writable_attr(&path).then_some(path)
     }
 
     fn write_sysfs(path: &Path, value: &str, read_only: bool) -> Result<(), CoreError> {
@@ -215,38 +215,31 @@ impl VendorExtension for AcerNitroExtension {
                 caps.has_independent_fans = true;
                 caps.has_custom_fan_curve = true;
             }
-            if dir.join("usb_charging").exists() {
+            if is_writable_attr(&dir.join("usb_charging")) {
                 caps.has_usb_off_charging = true;
             }
-            if dir.join("lcd_override").exists() {
+            if is_writable_attr(&dir.join("lcd_override")) {
                 caps.has_lcd_overdrive = true;
             }
-            if dir.join("boot_animation_sound").exists() {
+            if is_writable_attr(&dir.join("boot_animation_sound")) {
                 caps.has_boot_sound = true;
             }
         }
-        if self.battery_limit_path.is_some() {
+        if self.battery_limit.is_some() {
             caps.has_battery_charge_limit = true;
         }
-        if self.rgb_dir.is_some() {
+        if self.rgb_file("per_zone_mode").is_some() {
             caps.has_four_zone_rgb = true;
         }
     }
 
+    fn charge_limit_info(&self) -> Option<ChargeLimitInfo> {
+        self.battery_limit.as_ref().map(ChargeLimit::info)
+    }
+
     fn sync_initial_config(&self, config: &mut PowerChordConfig) {
-        if let Some(ref limit_path) = self.battery_limit_path {
-            match limit_path {
-                BatteryLimitPath::SenseLimiter(p) | BatteryLimitPath::HealthMode(p) => {
-                    if let Some(val) = read_trimmed(p) {
-                        config.battery_charge_limit_80 = val == "1";
-                    }
-                }
-                BatteryLimitPath::ChargeBehaviour(p) => {
-                    if let Some(val) = read_trimmed(p) {
-                        config.battery_charge_limit_80 = val.contains("[inhibit-charge]");
-                    }
-                }
-            }
+        if let Some(enabled) = self.charge_limit_info().and_then(|i| i.enabled) {
+            config.battery_charge_limit_80 = enabled;
         }
 
         if let Some(p) = self.sense_file("usb_charging") {
@@ -316,20 +309,11 @@ impl VendorExtension for AcerNitroExtension {
         enabled: bool,
         read_only: bool,
     ) -> Result<(), CoreError> {
-        let Some(ref target) = self.battery_limit_path else {
-            return Ok(());
-        };
+        let limit = self.battery_limit.as_ref().ok_or_else(unsupported)?;
         if read_only {
             return Ok(());
         }
-        match target {
-            BatteryLimitPath::SenseLimiter(p) | BatteryLimitPath::HealthMode(p) => {
-                Self::write_sysfs(p, if enabled { "1" } else { "0" }, false)
-            }
-            BatteryLimitPath::ChargeBehaviour(p) => {
-                Self::write_sysfs(p, if enabled { "inhibit-charge" } else { "auto" }, false)
-            }
-        }
+        limit.set(enabled).map_err(CoreError::InvalidParameter)
     }
 
     fn set_usb_off_charging(
@@ -337,39 +321,21 @@ impl VendorExtension for AcerNitroExtension {
         mode: UsbOffCharging,
         read_only: bool,
     ) -> Result<(), CoreError> {
-        let Some(path) = self.sense_file("usb_charging") else {
-            return Ok(());
-        };
-        if read_only {
-            return Ok(());
-        }
         let val = match mode {
             UsbOffCharging::Off => "0",
             UsbOffCharging::Limit10 => "10",
             UsbOffCharging::Limit20 => "20",
             UsbOffCharging::Limit30 => "30",
         };
-        Self::write_sysfs(&path, val, false)
+        self.write_toggle("usb_charging", val, read_only)
     }
 
     fn set_lcd_overdrive(&mut self, enabled: bool, read_only: bool) -> Result<(), CoreError> {
-        let Some(path) = self.sense_file("lcd_override") else {
-            return Ok(());
-        };
-        if read_only {
-            return Ok(());
-        }
-        Self::write_sysfs(&path, if enabled { "1" } else { "0" }, false)
+        self.write_toggle("lcd_override", if enabled { "1" } else { "0" }, read_only)
     }
 
     fn set_boot_sound(&mut self, enabled: bool, read_only: bool) -> Result<(), CoreError> {
-        let Some(path) = self.sense_file("boot_animation_sound") else {
-            return Ok(());
-        };
-        if read_only {
-            return Ok(());
-        }
-        Self::write_sysfs(&path, if enabled { "1" } else { "0" }, false)
+        self.write_toggle("boot_animation_sound", if enabled { "1" } else { "0" }, read_only)
     }
 
     fn set_keyboard(
@@ -377,52 +343,35 @@ impl VendorExtension for AcerNitroExtension {
         keyboard: &KeyboardConfig,
         read_only: bool,
     ) -> Result<(), CoreError> {
+        let file = match keyboard.effect {
+            RgbEffect::Static | RgbEffect::Off => "per_zone_mode",
+            RgbEffect::Breathing | RgbEffect::Wave => "four_zone_mode",
+        };
+        let path = self.rgb_file(file).ok_or_else(unsupported)?;
         if read_only {
             return Ok(());
         }
 
-        if let Some(timeout_path) = self.sense_file("backlight_timeout") {
-            let _ = Self::write_sysfs(
-                &timeout_path,
-                if keyboard.timeout_30s { "1" } else { "0" },
-                false,
-            );
-        }
-
         let brightness = keyboard.brightness.min(100);
-        match keyboard.effect {
+        let payload = match keyboard.effect {
+            // Exact 6-char hex WITHOUT '#' prefix required by kernel parser.
             RgbEffect::Static => {
-                if let Some(path) = self.rgb_file("per_zone_mode") {
-                    let z1 = normalize_hex6(&keyboard.zones[0]);
-                    let z2 = normalize_hex6(&keyboard.zones[1]);
-                    let z3 = normalize_hex6(&keyboard.zones[2]);
-                    let z4 = normalize_hex6(&keyboard.zones[3]);
-                    // Exact 6-char hex WITHOUT '#' prefix required by kernel parser.
-                    let payload = format!("{z1},{z2},{z3},{z4},{brightness}");
-                    Self::write_sysfs(&path, &payload, false)?;
-                }
+                let [z1, z2, z3, z4] = keyboard.zones.each_ref().map(|z| normalize_hex6(z));
+                format!("{z1},{z2},{z3},{z4},{brightness}")
             }
-            RgbEffect::Off => {
-                if let Some(path) = self.rgb_file("per_zone_mode") {
-                    Self::write_sysfs(&path, "000000,000000,000000,000000,0", false)?;
-                }
-            }
+            RgbEffect::Off => "000000,000000,000000,000000,0".to_string(),
             RgbEffect::Breathing => {
-                if let Some(path) = self.rgb_file("four_zone_mode") {
-                    let (r, g, b) = hex_to_rgb(&keyboard.zones[0]);
-                    let payload = format!("1,0,{brightness},0,{r},{g},{b}");
-                    Self::write_sysfs(&path, &payload, false)?;
-                }
+                let (r, g, b) = hex_to_rgb(&keyboard.zones[0]);
+                format!("1,0,{brightness},0,{r},{g},{b}")
             }
-            RgbEffect::Wave => {
-                if let Some(path) = self.rgb_file("four_zone_mode") {
-                    // Kernel requires mode=3, direction!=0, and RGB=0,0,0.
-                    let payload = format!("3,5,{brightness},1,0,0,0");
-                    Self::write_sysfs(&path, &payload, false)?;
-                }
-            }
+            // Kernel requires mode=3, direction!=0, and RGB=0,0,0.
+            RgbEffect::Wave => format!("3,5,{brightness},1,0,0,0"),
+        };
+        Self::write_sysfs(&path, &payload, false)?;
+        if self.sense_file("backlight_timeout").is_some() {
+            let timeout = if keyboard.timeout_30s { "1" } else { "0" };
+            self.write_toggle("backlight_timeout", timeout, false)?;
         }
-
         Ok(())
     }
 
@@ -438,31 +387,12 @@ impl VendorExtension for AcerNitroExtension {
     }
 }
 
-fn find_acer_wmi_battery_health_mode(sysfs_root: &Path) -> Option<BatteryLimitPath> {
+fn find_acer_wmi_battery_health_mode(sysfs_root: &Path) -> Option<ChargeLimit> {
     let dir = sysfs_root.join("bus/wmi/drivers/acer-wmi-battery");
     let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let candidate = entry.path().join("health_mode");
-        if candidate.exists() {
-            return Some(BatteryLimitPath::HealthMode(candidate));
-        }
-    }
-    None
-}
-
-fn find_charge_behaviour_path(sysfs_root: &Path) -> Option<BatteryLimitPath> {
-    let ps_dir = sysfs_root.join("class/power_supply");
-    let entries = fs::read_dir(ps_dir).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("BAT") || name.starts_with("CMB") {
-            let candidate = entry.path().join("charge_behaviour");
-            if candidate.exists() {
-                return Some(BatteryLimitPath::ChargeBehaviour(candidate));
-            }
-        }
-    }
-    None
+    entries
+        .flatten()
+        .find_map(|entry| ChargeLimit::vendor_switch(entry.path().join("health_mode")))
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
