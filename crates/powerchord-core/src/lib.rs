@@ -1,6 +1,7 @@
 pub mod acer;
 pub mod backend;
 pub mod chord;
+pub mod clock;
 pub mod config;
 pub mod device;
 pub mod display;
@@ -13,6 +14,7 @@ pub mod telemetry;
 pub use acer::{normalize_hex6, AcerNitroExtension, GenericLaptopExtension, VendorExtension};
 pub use backend::{CoreError, HardwareBackend};
 pub use chord::{ChordId, ChordProfile, CpuEpp, DgpuPolicy, FanMode, PlatformProfile};
+pub use clock::{Clock, SystemClock};
 pub use config::{
     AutomationConfig, KeyboardConfig, PowerChordConfig, RgbEffect, ThemeId, UsbOffCharging,
 };
