@@ -18,6 +18,8 @@ pub struct Hold {
     pub application_id: String,
     /// Unique bus name of the client. The bus never reuses these.
     pub owner: String,
+    /// User who was allowed to place the hold, and must still be.
+    pub uid: u32,
     /// Interface the client used, which is where it listens for `ProfileReleased`.
     pub interface: &'static str,
 }
@@ -48,7 +50,7 @@ impl HoldTable {
         profile: &str,
         reason: String,
         application_id: String,
-        owner: String,
+        (owner, uid): (String, u32),
         interface: &'static str,
     ) -> Result<u32, HoldError> {
         let profile = match profile {
@@ -77,6 +79,7 @@ impl HoldTable {
             reason,
             application_id,
             owner,
+            uid,
             interface,
         });
         Ok(cookie)
@@ -101,6 +104,14 @@ impl HoldTable {
         self.holds.len() != before
     }
 
+    /// Removes and returns the listed holds. Cookies of holds that have ended are ignored.
+    pub fn revoke(&mut self, cookies: &[u32]) -> Vec<Hold> {
+        let revoked = |hold: &Hold| cookies.contains(&hold.cookie);
+        let (ended, kept) = std::mem::take(&mut self.holds).into_iter().partition(revoked);
+        self.holds = kept;
+        ended
+    }
+
     pub fn take_all(&mut self) -> Vec<Hold> {
         std::mem::take(&mut self.holds)
     }
@@ -117,7 +128,7 @@ mod tests {
     use super::*;
 
     fn add(table: &mut HoldTable, profile: &str, owner: &str) -> Result<u32, HoldError> {
-        table.add(profile, "test".into(), "app".into(), owner.into(), "iface")
+        table.add(profile, "test".into(), "app".into(), (owner.into(), 1000), "iface")
     }
 
     #[test]
@@ -157,7 +168,7 @@ mod tests {
     fn counts_and_text_are_bounded() {
         let mut table = HoldTable::default();
         let long = "x".repeat(MAX_TEXT_BYTES + 1);
-        let result = table.add(PERFORMANCE, long, String::new(), ":1.1".into(), "iface");
+        let result = table.add(PERFORMANCE, long, String::new(), (":1.1".into(), 1000), "iface");
         assert_eq!(result, Err(HoldError::TextTooLong));
         for client in 0..MAX_HOLDS / MAX_HOLDS_PER_CLIENT {
             for _ in 0..MAX_HOLDS_PER_CLIENT {

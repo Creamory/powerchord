@@ -591,12 +591,15 @@ impl LinuxStandardBackend {
     // ---- processes ---------------------------------------------------------------------------
 
     /// Remembers who the listed PIDs are, so a later release request cannot hit a reused PID.
-    pub(super) fn remember_dgpu_processes(&mut self, processes: &[DgpuProcess]) {
+    pub(super) fn remember_dgpu_processes(&mut self, processes: &mut [DgpuProcess]) {
         self.power.process_ids = processes
             .iter()
             .filter_map(|p| Some((p.pid, ProcessIdentity::read(&self.proc_root, p.pid)?)))
             .filter(|(pid, id)| processes.iter().any(|p| p.pid == *pid && p.name == id.name))
             .collect();
+        for process in processes {
+            process.start_time = self.power.process_ids.get(&process.pid).map(|id| id.start_ticks);
+        }
     }
 
     pub(super) fn terminate_dgpu_process(
@@ -608,6 +611,10 @@ impl LinuxStandardBackend {
         terminate_verified(&self.proc_root, pid, expected, owner).map_err(|err| match err {
             TerminateError::Gone => CoreError::ProcessNotFound(pid),
             TerminateError::NotOwner => not_owned(pid),
+            TerminateError::NoPidfd(err) => CoreError::InvalidParameter(format!(
+                "PID {pid} güvenle sonlandırılamıyor: çekirdek veya sistem kısıtlamaları pidfd \
+                 kullanımına izin vermiyor ({err}); süreci kendiniz kapatın"
+            )),
             TerminateError::Io(err) => CoreError::Io(err),
         })
     }

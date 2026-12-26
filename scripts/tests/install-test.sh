@@ -75,7 +75,36 @@ cat >"$tmp/path/busctl" <<'FAKE'
 #!/usr/bin/env bash
 echo "busctl $*" >>"$FAKE/log"
 FAKE
-chmod +x "$tmp/path/systemctl" "$tmp/path/busctl"
+# Just enough DKMS and modules for install-acer-driver.sh, which has its own detailed tests.
+cat >"$tmp/path/dkms" <<'FAKE'
+#!/usr/bin/env bash
+status=$FAKE/dkms
+case $1 in
+  status) cat "$status" 2>/dev/null || true ;;
+  add) echo "powerchord-acer-wmi/0.1.0: added" >"$status" ;;
+  install) echo "powerchord-acer-wmi/0.1.0, 7.4, x86_64: installed" >"$status" ;;
+  remove) rm "$status" ;;
+esac
+FAKE
+cat >"$tmp/path/modprobe" <<'FAKE'
+#!/usr/bin/env bash
+modules=$POWERCHORD_TEST_ROOT/sys/module
+if [[ $1 == -r ]]; then rmdir "$modules/$2"; else mkdir -p "$modules/$1"; fi
+FAKE
+printf '#!/bin/sh\n' >"$tmp/path/make"
+# Fails or, with INSTALL_SIGNAL, is interrupted while copying a file that matches FAIL_FILE.
+real_install=$(command -v install)
+export real_install
+cat >"$tmp/path/install" <<'FAKE'
+#!/usr/bin/env bash
+# shellcheck disable=SC2053
+if [[ -n ${FAIL_FILE:-} && "$*" == $FAIL_FILE ]]; then
+  [[ -z ${INSTALL_SIGNAL:-} ]] || kill -"$INSTALL_SIGNAL" "$PPID"
+  exit 1
+fi
+exec "$real_install" "$@"
+FAKE
+chmod +x "$tmp/path/"*
 export PATH="$tmp/path:$PATH" POWERCHORD_SETTLE_SECONDS=0 POWERCHORD_BIN_SOURCE="$tmp/bin"
 
 PPD=power-profiles-daemon.service
@@ -110,6 +139,7 @@ expect() {
   [[ $(flags "$1") == "$2" ]] || fail "$1 is '$(flags "$1")', expected '$2'"
 }
 run_install() { "$repo/scripts/install.sh" --prebuilt "$@" >"$tmp/output" 2>&1; }
+run_acer() { "$repo/scripts/install-acer-driver.sh" "$@" >"$tmp/output" 2>&1; }
 run_uninstall() { "$repo/scripts/uninstall.sh" "$@" >"$tmp/output" 2>&1; }
 installed_version() { cat "$POWERCHORD_TEST_ROOT/usr/bin/powerchordd" 2>/dev/null || echo none; }
 expect_clean() {
@@ -356,5 +386,110 @@ run_install --no-init || fail "install"
 run_uninstall --no-init || fail "uninstall"
 expect_clean
 [[ ! -e $FAKE/log ]] || fail "systemctl was called"
+
+begin no-init-is-a-transaction
+new_file="*powerchord-autostart.desktop*" # one of the last files
+FAIL_FILE=$new_file run_install --no-init && fail "ignored a copy that failed"
+[[ -z $(find "$POWERCHORD_TEST_ROOT" -type f) ]] || fail "files are left behind"
+expect_clean
+run_install --no-init || fail "install"
+version 2
+for signal in "" TERM INT HUP; do
+  INSTALL_SIGNAL=$signal FAIL_FILE=$new_file run_install --no-init && fail "ignored: ${signal:-failure}"
+  [[ $(cat "$POWERCHORD_TEST_ROOT/usr/bin/"*) == $'1\n1\n1' ]] || fail "mixed versions after ${signal:-failure}"
+  [[ ! -e $POWERCHORD_TEST_ROOT/var/lib/powerchord ]] || fail "state is left behind"
+  [[ -z $(find "$POWERCHORD_TEST_ROOT" -name "*.powerchord-new") ]] || fail "temporary file left"
+done
+# After a power loss the next failure still returns to the files from before.
+power_loss() {
+  { INSTALL_SIGNAL=KILL FAIL_FILE=$new_file run_install --no-init; } 2>/dev/null && fail "survived"
+  [[ $(installed_version) == 2 ]] || fail "was not interrupted halfway"
+}
+power_loss
+FAIL_FILE=$new_file run_install --no-init && fail "ignored a copy that failed"
+[[ $(cat "$POWERCHORD_TEST_ROOT/usr/bin/"*) == $'1\n1\n1' ]] || fail "original files lost"
+power_loss
+run_install --no-init || fail "retry"
+[[ $(cat "$POWERCHORD_TEST_ROOT/usr/bin/"*) == $'2\n2\n2' ]] || fail "retry did not complete"
+[[ ! -e $POWERCHORD_TEST_ROOT/var/lib/powerchord ]] || fail "state is left behind"
+version 1
+run_install --no-init || fail "downgrade"
+version 2
+power_loss
+run_uninstall --no-init || fail "uninstall after a power loss"
+expect_clean
+[[ ! -e $FAKE/log ]] || fail "systemctl was called"
+
+begin no-init-and-systemd-transactions-do-not-mix
+run_install --no-init || fail "install"
+mkdir -p "$POWERCHORD_TEST_ROOT/usr/lib/systemd/system"
+echo packaged >"$POWERCHORD_TEST_ROOT/usr/lib/systemd/system/powerchordd.service"
+version 2
+power_loss
+# Continuing with systemd first completes the rollback of the files.
+FAIL_ON="restart powerchordd.service" run_install && fail "succeeded"
+[[ $(installed_version) == 1 ]] || fail "original files lost"
+[[ $(cat "$POWERCHORD_TEST_ROOT/usr/lib/systemd/system/powerchordd.service") == packaged ]] || fail "unit lost"
+expect "$PPD" "installed enabled active"
+{ KILL_ON="stop $PPD" run_install; } 2>/dev/null && fail "survived"
+run_install --no-init && fail "took over a transaction that manages services"
+[[ $(installed_version) == 2 ]] || fail "changed files"
+run_uninstall || fail "uninstall"
+expect "$PPD" "installed enabled active"
+expect_clean
+
+# DAMX conflicts with the daemon and with the Acer driver. It returns with the last of them.
+DAMX=damx-daemon.service
+begin_damx() {
+  begin "$1"
+  unit "$DAMX" installed enabled active
+  mkdir -p "$POWERCHORD_TEST_ROOT/sys/class/dmi/id" "$POWERCHORD_TEST_ROOT/sys/module/linuwu_sense" \
+    "$POWERCHORD_TEST_ROOT/run/systemd/system"
+  echo Acer >"$POWERCHORD_TEST_ROOT/sys/class/dmi/id/sys_vendor"
+}
+for installed_first in run_install run_acer; do
+  for removed_first in daemon driver; do
+    begin_damx "damx-$installed_first-$removed_first"
+    "$installed_first" || fail "first install"
+    run_install || fail "install"
+    run_acer || fail "driver install"
+    expect "$DAMX" "installed enabled masked"
+    if [[ $removed_first == daemon ]]; then
+      run_uninstall || fail "uninstall"
+      grep -q "$DAMX" "$tmp/output" || fail "does not say that DAMX stays off"
+      expect "$PPD" "installed enabled active"
+      expect "$DAMX" "installed enabled masked"
+      run_uninstall --purge || fail "second uninstall"
+      expect "$DAMX" "installed enabled masked"
+      run_acer --rollback || fail "driver rollback"
+    else
+      run_acer --rollback || fail "driver rollback"
+      expect "$DAMX" "installed enabled masked"
+      run_uninstall || fail "uninstall"
+    fi
+    expect "$DAMX" "installed enabled active"
+    expect "$PPD" "installed enabled active"
+    expect_clean
+  done
+done
+
+begin_damx damx-with-a-driver-from-the-first-release
+run_install || fail "install"
+mkdir -p "$POWERCHORD_TEST_ROOT/etc/modprobe.d"
+touch "$POWERCHORD_TEST_ROOT/etc/modprobe.d/powerchord-acer.conf"
+run_uninstall || fail "uninstall"
+expect "$DAMX" "installed enabled masked"
+run_acer --rollback || fail "driver rollback"
+expect "$DAMX" "installed enabled active"
+expect_clean
+
+begin_damx damx-and-files-installed-without-systemd
+run_acer || fail "driver install"
+run_install --no-init || fail "install"
+run_acer --rollback || fail "driver rollback"
+expect "$DAMX" "installed enabled masked"
+run_uninstall || fail "uninstall"
+expect "$DAMX" "installed enabled active"
+expect_clean
 
 echo "Installer scenarios passed."

@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -16,6 +15,7 @@ use crate::display::{is_internal_panel_name, DisplayReport, DisplayReportSlot};
 use crate::fan::FanCurve;
 use crate::gpu::{enumerate_gpus, GpuDevice, GpuRole};
 use crate::nvml::{NvmlApi, NvmlClient, NvmlLoader, NvmlTelemetry};
+use crate::process::effective_uid;
 use crate::sensors::{
     self, GpuPower, SampleScope, SampleStatus, SensorClass, SensorTelemetry, SensorTracker,
 };
@@ -182,8 +182,7 @@ impl LinuxStandardBackend {
     /// Creates a backend targeting real `/sys` and `/proc`.
     /// Automatically enforces `read_only = true` if the current process is not root (`uid != 0`).
     pub fn new(config_path: Option<PathBuf>, requested_read_only: bool) -> Self {
-        let uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000);
-        let read_only = requested_read_only || uid != 0;
+        let read_only = requested_read_only || effective_uid() != 0;
         Self::with_roots(
             PathBuf::from("/sys"),
             PathBuf::from("/proc"),
@@ -422,6 +421,7 @@ impl LinuxStandardBackend {
                     "Sistem / masaüstü bileşeni".to_string()
                 },
                 releasable,
+                start_time: None,
             });
         }
         found
@@ -458,6 +458,7 @@ impl LinuxStandardBackend {
                                 "Sistem / masaüstü bileşeni".to_string()
                             },
                             releasable,
+                            start_time: None,
                         },
                     );
                 }
@@ -814,8 +815,8 @@ impl LinuxStandardBackend {
                             self.device.dgpu_model = name.clone();
                         }
                     }
-                    let processes = self.merge_dgpu_processes(nvml_tel.as_ref());
-                    self.remember_dgpu_processes(&processes);
+                    let mut processes = self.merge_dgpu_processes(nvml_tel.as_ref());
+                    self.remember_dgpu_processes(&mut processes);
                     for proc_info in &processes {
                         dgpu_wake_reasons.push(format!(
                             "{} (PID {}, {} MB VRAM) dGPU'yu açık tutuyor",

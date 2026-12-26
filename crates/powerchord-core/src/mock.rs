@@ -147,6 +147,7 @@ impl MockNitro16Backend {
                 vram_mb: 145,
                 note: "Donanım hızlandırma / WebGL bağlamı".to_string(),
                 releasable: true,
+                start_time: None,
             });
             reasons.push("discord-phoenix (PID 1939, 145 MB VRAM) dGPU'yu açık tutuyor".to_string());
         }
@@ -159,6 +160,7 @@ impl MockNitro16Backend {
                     vram_mb: 5120,
                     note: "Vulkan 3D Oyun Yükü".to_string(),
                     releasable: false,
+                    start_time: None,
                 });
                 reasons.push("Aktif oyun iş yükü RTX 4060 kullanıyor".to_string());
                 true
@@ -170,6 +172,7 @@ impl MockNitro16Backend {
                     vram_mb: 6840,
                     note: "CUDA Yerel LLM Çıkarımı".to_string(),
                     releasable: false,
+                    start_time: None,
                 });
                 reasons.push("Yerel LLM çıkarımı RTX 4060 üzerinde çalışıyor".to_string());
                 true

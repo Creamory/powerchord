@@ -10,6 +10,7 @@ pub mod cooling;
 pub mod cpu;
 pub mod device;
 pub mod diagnostics;
+mod directory;
 pub mod display;
 pub mod fan;
 pub mod gpu;

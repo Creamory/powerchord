@@ -101,8 +101,30 @@ replace_file() {
   mv -f -- "$root$3.powerchord-new" "$root$3"
 }
 
+# Runs the given rollback, however the script ends before it is told otherwise.
+roll_back_on_exit() {
+  rollback=$1
+  on_exit() {
+    local code=$?
+    trap - EXIT
+    trap '' INT TERM HUP
+    set +e
+    echo "Installation failed, restoring the previous state." >&2
+    "$rollback"
+    exit "$((code ? code : 1))"
+  }
+  trap on_exit EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+}
+
 if ((!init)); then
+  begin_file_transaction
+  roll_back_on_exit rollback_file_transaction
   powerchord_files replace_file
+  trap - EXIT INT TERM HUP
+  commit_transaction
   cat <<NOTE
 Files installed. No service was changed. Next steps:
   - Reload the D-Bus configuration or reboot.
@@ -116,19 +138,7 @@ fi
 # Both abort here, before any change, when systemd does not report a clear state.
 plan_services "${POWERCHORD_CONFLICTS[@]}"
 begin_transaction
-on_exit() {
-  local code=$?
-  trap - EXIT
-  trap '' INT TERM HUP
-  set +e
-  echo "Installation failed, restoring the previous state." >&2
-  rollback_transaction
-  exit "$((code ? code : 1))"
-}
-trap on_exit EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+roll_back_on_exit rollback_transaction
 
 record_services
 powerchord_files replace_file

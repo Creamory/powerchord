@@ -6,14 +6,13 @@ mod socket;
 #[cfg(test)]
 mod test_bus;
 
-use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
+use powerchord_core::process::effective_uid;
 use powerchord_core::{
     CoreError, FanRestoreOutcome, HardwareBackend, LinuxStandardBackend, MockNitro16Backend,
     PowerChordConfig,
@@ -69,10 +68,6 @@ struct Args {
     restore_firmware_fans: bool,
 }
 
-fn current_uid() -> u32 {
-    fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000)
-}
-
 fn apply_request(backend: &mut dyn HardwareBackend, request: IpcRequest) -> IpcResponse {
     let result = match request {
         IpcRequest::GetSnapshot => Ok(()),
@@ -94,7 +89,9 @@ fn apply_request(backend: &mut dyn HardwareBackend, request: IpcRequest) -> IpcR
         IpcRequest::SetLcdOverdrive { enabled } => backend.set_lcd_overdrive(enabled),
         IpcRequest::SetBootSound { enabled } => backend.set_boot_sound(enabled),
         IpcRequest::SetTheme { theme } => backend.set_theme(theme),
-        IpcRequest::ReleaseDgpuProcess { pid } => backend.release_dgpu_process(pid),
+        IpcRequest::ReleaseDgpuProcess { pid, start_time } => backend
+            .confirm_dgpu_process(pid, start_time)
+            .and_then(|()| backend.release_dgpu_process(pid)),
         IpcRequest::ResetGpuClocks => backend.reset_gpu_clocks(),
         IpcRequest::SetSimHdmi { connected } => backend.set_sim_hdmi(connected),
         IpcRequest::SetSimDiscordHog { enabled } => backend.set_sim_discord_hog(enabled),
@@ -210,7 +207,7 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         .config
         .unwrap_or_else(PowerChordConfig::default_config_path);
 
-    let uid = current_uid();
+    let uid = effective_uid();
     // Before the backend, which applies the saved profile to the hardware on creation.
     // Every desktop user may connect to the root daemon; `auth` decides what they may do.
     let socket_mode = if uid == 0 { 0o666 } else { 0o600 };
