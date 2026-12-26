@@ -33,6 +33,8 @@ const SETTLE: Duration = Duration::from_millis(1500);
 /// Second look after a topology change, in case the compositor took longer than `SETTLE`.
 const RECHECK: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
+/// Failed looks at the desktop in a row before another client may try instead.
+const MAX_WRITER_FAILURES: u32 = 3;
 
 /// Cheap fingerprint of everything that requires the display to be looked at again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -102,7 +104,8 @@ impl TopologySource for DrmTopology {
     }
 }
 
-/// Exclusive right to change and report displays, one holder per user.
+/// Exclusive right to change and report displays, one holder per user. A session that cannot do
+/// either does not keep it. An open [`PendingSwitch`] does: only this client can settle it.
 ///
 /// This is an advisory `flock`: the kernel drops it when the holder exits or crashes, so a
 /// leftover file never blocks anyone. The other client keeps polling and takes over.
@@ -163,6 +166,11 @@ impl WriterLock {
             self.held = Some(file);
         }
         self.held.is_some()
+    }
+
+    /// Lets another client take over.
+    pub fn release(&mut self) {
+        self.held = None;
     }
 }
 
@@ -258,6 +266,8 @@ pub struct SessionSync {
     observe_at: Option<Instant>,
     recheck: bool,
     failures: u32,
+    /// The lock was given up because the desktop cannot be read; taken again for each retry.
+    stepped_back: bool,
     user_override: bool,
     seen: Option<Seen>,
     /// Outcome of the last attempt; stays valid while the mode does not change.
@@ -286,6 +296,7 @@ impl SessionSync {
             observe_at: None,
             recheck: false,
             failures: 0,
+            stepped_back: false,
             user_override: false,
             seen: None,
             last: None,
@@ -315,6 +326,7 @@ impl SessionSync {
     fn start_over(&mut self) {
         self.request = None;
         self.last_topology = None;
+        self.stepped_back = false;
         // The new writer has looked at the desktop since; the old state is not ours to restore.
         self.pending = None;
     }
@@ -328,28 +340,29 @@ impl SessionSync {
     /// One cheap step; call it every second or two. Returns a report whenever the desktop was
     /// looked at, and `None` when there was nothing to do or another client is the writer.
     pub fn poll(&mut self, now: Instant, request: &SyncRequest) -> Option<DisplayReport> {
+        let DesktopSession::Supported(backend) = self.session else {
+            return self.poll_unsupported(now, request);
+        };
+        if self.stepped_back {
+            self.note_changes(now, request);
+            if !self.is_due(now) {
+                return None;
+            }
+        }
         if !self.lock.hold() {
             // Start over if the lock becomes available: the state below would be outdated.
             self.start_over();
             return None;
         }
+        self.stepped_back = false;
         self.note_changes(now, request);
         if self.pending.is_some() {
             return self.settle(now);
         }
-
-        if self.apply_at.is_some_and(|at| now < at) {
+        if !self.is_due(now) {
             return None;
         }
         let apply = self.apply_at.take().is_some();
-        if !apply && self.observe_at.is_some_and(|at| now < at) {
-            return None;
-        }
-
-        let DesktopSession::Supported(backend) = self.session else {
-            self.observe_at = Some(now + OBSERVE_INTERVAL);
-            return Some(self.unsupported_report(request));
-        };
         let result = if apply && wants_switch(request) && !self.user_override {
             self.apply(backend, now, request)
         } else {
@@ -369,6 +382,10 @@ impl SessionSync {
                 if apply {
                     self.apply_at = Some(retry);
                 }
+                if self.failures >= MAX_WRITER_FAILURES {
+                    self.lock.release();
+                    self.stepped_back = true;
+                }
                 Some(DisplayReport::new(
                     backend,
                     request.target_hz,
@@ -377,6 +394,26 @@ impl SessionSync {
                 ))
             }
         }
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        match (self.apply_at, self.observe_at) {
+            (Some(at), _) | (None, Some(at)) => now >= at,
+            (None, None) => true,
+        }
+    }
+
+    /// Without displays to manage, the lock is only taken to make sure that no other client is
+    /// at work, and given back at once.
+    fn poll_unsupported(&mut self, now: Instant, request: &SyncRequest) -> Option<DisplayReport> {
+        if self.request.as_ref() == Some(request) && self.observe_at.is_some_and(|at| now < at) {
+            return None;
+        }
+        self.request = Some(request.clone());
+        self.observe_at = Some(now + OBSERVE_INTERVAL);
+        let alone = self.lock.hold();
+        self.lock.release();
+        alone.then(|| self.unsupported_report(request))
     }
 
     fn note_changes(&mut self, now: Instant, request: &SyncRequest) {

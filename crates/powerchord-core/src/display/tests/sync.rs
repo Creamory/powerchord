@@ -423,6 +423,80 @@ fn only_one_client_writes_and_the_other_takes_over() {
 }
 
 #[test]
+fn a_session_without_displays_does_not_block_the_real_one() {
+    let mut headless = Rig::new(panel());
+    headless.sync = SessionSync::new(
+        DesktopSession::Unsupported(String::new()),
+        Box::new(headless.desktop.clone()),
+        Box::new(headless.topology.clone()),
+        WriterLock::in_dir(&headless.dir.0),
+    );
+    assert_eq!(headless.poll().unwrap().status, DisplaySyncStatus::Unsupported);
+    assert!(headless.run(60).is_some(), "keeps reporting while alone");
+
+    let mut desktop = Rig::sharing(Arc::clone(&headless.dir), panel());
+    assert_eq!(desktop.poll().unwrap().status, DisplaySyncStatus::Applied);
+    assert_eq!(headless.run(120), None, "talks over the real writer");
+}
+
+#[test]
+fn a_writer_that_cannot_read_the_desktop_steps_back() {
+    let mut app = Rig::new(panel());
+    let mut agent = Rig::sharing(Arc::clone(&app.dir), panel());
+    app.desktop.edit(|s| s.broken = true);
+    app.poll();
+    assert_eq!(agent.poll(), None, "one failure is not persistent");
+    app.run(60);
+    assert_eq!(agent.poll().unwrap().status, DisplaySyncStatus::Applied);
+
+    app.desktop.edit(|s| s.broken = false);
+    assert_eq!(app.run(600), None);
+    assert_eq!(app.desktop.switches(), 0);
+    drop(agent);
+    assert_eq!(app.poll().unwrap().status, DisplaySyncStatus::Applied);
+}
+
+#[test]
+fn two_blind_clients_do_not_defeat_the_backoff() {
+    let app = Rig::new(panel());
+    let agent = Rig::sharing(Arc::clone(&app.dir), panel());
+    let mut both = [app, agent];
+    for rig in &both {
+        rig.desktop.edit(|s| s.broken = true);
+    }
+    for _ in 0..2400 {
+        for rig in &mut both {
+            rig.now += Duration::from_millis(1500);
+            rig.poll();
+        }
+    }
+    let attempts: usize = both.iter().map(|r| r.desktop.edit(|s| s.commands.len())).sum();
+    assert!(attempts <= 45, "{attempts} queries in an hour");
+}
+
+#[test]
+fn a_request_change_is_followed_at_once_after_stepping_back() {
+    let mut rig = Rig::new(panel());
+    rig.desktop.edit(|s| s.broken = true);
+    rig.poll();
+    rig.run(600);
+    rig.desktop.edit(|s| s.broken = false);
+    rig.request.target_hz = 120;
+    assert_eq!(rig.poll().unwrap().status, DisplaySyncStatus::Applied);
+}
+
+#[test]
+fn an_open_switch_is_not_handed_over() {
+    let mut rig = silent_rig(Reaction::Disable, 1);
+    let mut other = Rig::sharing(Arc::clone(&rig.dir), docked());
+    rig.run(600);
+    assert_eq!(other.poll(), None);
+    rig.desktop.edit(|s| s.break_after = None);
+    rig.run(400);
+    assert_eq!(rig.desktop.outputs(), docked());
+}
+
+#[test]
 fn lock_survives_stale_files_and_notices_replacement() {
     let dir = TempDir::new();
     let path = dir.0.join("powerchord-display.lock");
