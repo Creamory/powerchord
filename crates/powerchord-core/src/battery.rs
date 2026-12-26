@@ -376,17 +376,17 @@ impl ChargeLimit {
             }
             let failure = match write_verified(&target.path, value, |p| self.read(p)) {
                 WriteResult::Confirmed => None,
-                // Cannot be verified (vendor "unknown"); the driver accepted the write.
-                WriteResult::Mismatch(Some(seen))
+                // Vendor "unknown": the driver accepted the write, and the state is reported as
+                // unverified as long as it cannot be read.
+                WriteResult::Unverified if self.kind == ChargeLimitKind::VendorHealthMode => None,
+                WriteResult::Mismatch(seen)
                     if self.kind == ChargeLimitKind::VendorHealthMode
                         && self.is_on(&seen).is_none() =>
                 {
                     None
                 }
-                WriteResult::Mismatch(seen) => Some(format!(
-                    "istenen {value}, geri okunan {}",
-                    seen.as_deref().unwrap_or("bilinmiyor")
-                )),
+                WriteResult::Mismatch(seen) => Some(format!("istenen {value}, geri okunan {seen}")),
+                WriteResult::Unverified => Some(format!("{value} yazıldı ama geri okunamadı")),
                 WriteResult::Failed(err) => Some(err),
             };
             if let Some(why) = failure {

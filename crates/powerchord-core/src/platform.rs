@@ -9,6 +9,7 @@ use crate::chord::PlatformProfile;
 use crate::control::{
     bracketed_choice, control_id, is_writable_attr, list_choices, read_trimmed, read_u64,
     write_verified, ControlRange, ControlState, ControlStatus, ControlValue, WriteResult,
+    UNVERIFIED,
 };
 
 const READ_ONLY: &str = "salt-okunur mod: yazılmadı";
@@ -63,7 +64,7 @@ pub(crate) fn apply_platform_profile(
     );
     state.requested = Some(profile.to_string().into());
     state.choices = profile_choices(root);
-    state.observed = read_trimmed(&path).map(Into::into);
+    state.observed = read_trimmed(&path).filter(|v| !v.is_empty()).map(Into::into);
 
     if let Err(why) = validate_platform_profile(root, profile) {
         return state.finish(ControlStatus::Unsupported, Some(why));
@@ -98,12 +99,14 @@ pub(crate) fn apply_platform_profile(
                 return state.finish(ControlStatus::Applied, reason);
             }
             WriteResult::Mismatch(observed) => {
-                let why = format!(
-                    "istenen {candidate}, geri okunan {}",
-                    observed.as_deref().unwrap_or("bilinmiyor")
-                );
-                state.observed = observed.map(Into::into);
+                let why = format!("istenen {candidate}, geri okunan {observed}");
+                state.observed = Some(observed.into());
                 return state.finish(ControlStatus::Mismatch, Some(why));
+            }
+            // Some firmware answers reads of this attribute with EINVAL.
+            WriteResult::Unverified => {
+                state.observed = None;
+                return state.finish(ControlStatus::Unverified, Some(UNVERIFIED.to_string()));
             }
             WriteResult::Failed(err) => refusals.push(format!("'{candidate}' reddedildi: {err}")),
         }
@@ -287,7 +290,7 @@ impl DeepPowerSave {
             match written {
                 Err(err) => WriteResult::Failed(err),
                 Ok(_) if now.as_ref() == Some(&value) => WriteResult::Confirmed,
-                Ok(_) => WriteResult::Mismatch(now.clone()),
+                Ok(_) => now.clone().map_or(WriteResult::Unverified, WriteResult::Mismatch),
             }
         };
         self.remember(key, enabled, Some(current), now.as_ref(), &result);
@@ -303,11 +306,11 @@ pub(crate) fn finish_write(mut state: ControlState, result: WriteResult) -> Cont
             state.finish(ControlStatus::Applied, None)
         }
         WriteResult::Mismatch(observed) => {
-            let why = format!(
-                "yazılan değer korunmadı, geri okunan {}",
-                observed.as_deref().unwrap_or("bilinmiyor")
-            );
+            let why = format!("yazılan değer korunmadı, geri okunan {observed}");
             state.finish(ControlStatus::Mismatch, Some(why))
+        }
+        WriteResult::Unverified => {
+            state.finish(ControlStatus::Unverified, Some(UNVERIFIED.to_string()))
         }
         WriteResult::Failed(err) => {
             state.finish(ControlStatus::Failed, Some(format!("yazılamadı: {err}")))
@@ -512,5 +515,17 @@ mod tests {
         write_file(&audio, "");
         deep.apply(&t.sys, true, false, None);
         assert_eq!(fault::write_count(), attempts);
+    }
+
+    #[test]
+    fn unreadable_platform_profile_is_unknown_not_a_mismatch() {
+        // Seen on a Lenovo: the profile attribute answers reads with EINVAL.
+        let (t, path) = profile_tree("pp-einval", "low-power balanced", "");
+        fault::inject(&path, Fault::Ignore);
+        let state = apply_platform_profile(&t.sys, PlatformProfile::Balanced, false);
+        assert_ne!(state.status, ControlStatus::Mismatch);
+        assert_ne!(state.status, ControlStatus::Applied);
+        assert!(!state.is_problem());
+        assert_eq!((state.observed, state.applied), (None, None));
     }
 }

@@ -7,6 +7,7 @@ use crate::acer::{unsupported, AcerNitroExtension, GenericLaptopExtension, Vendo
 use crate::backend::{CoreError, HardwareBackend};
 use crate::chord::{ChordId, ChordProfile, DgpuPolicy, FanMode};
 use crate::config::{AutomationConfig, KeyboardConfig, PowerChordConfig, ThemeId, UsbOffCharging};
+use crate::control::control_id;
 use crate::device::{DeviceCapabilities, DeviceInfo};
 use crate::display::is_internal_panel_name;
 use crate::fan::{FanCurve, FanCurveState};
@@ -18,7 +19,9 @@ use crate::telemetry::{
 
 mod power;
 
-use power::{dgpu_model_label, external_outputs, find_dgpu_audio, PowerRuntime};
+use power::{
+    dgpu_model_label, external_outputs, find_dgpu_audio, on_off, setting_name, PowerRuntime,
+};
 
 const NON_RELEASABLE_PROCESS_NAMES: &[&str] = &[
     "kwin_wayland",
@@ -391,7 +394,11 @@ impl LinuxStandardBackend {
             let _ = ext.set_fan_mode(profile.fan_mode, self.read_only);
             if self.capabilities.has_lcd_overdrive {
                 let result = ext.set_lcd_overdrive(profile.lcd_overdrive, self.read_only);
-                self.record_lcd_overdrive(profile.lcd_overdrive, &result);
+                self.record_vendor_control(
+                    control_id::LCD_OVERDRIVE,
+                    on_off(profile.lcd_overdrive),
+                    &result,
+                );
             }
         }
     }
@@ -964,7 +971,9 @@ impl HardwareBackend for LinuxStandardBackend {
         let mut kb = keyboard;
         kb.brightness = kb.brightness.min(100);
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
-        ext.set_keyboard(&kb, self.read_only)?;
+        let result = ext.set_keyboard(&kb, self.read_only);
+        self.record_vendor_control(control_id::KEYBOARD, &setting_name(&kb.effect), &result);
+        result?;
         self.config.keyboard = kb;
         self.persist_config();
         Ok(())
@@ -972,7 +981,9 @@ impl HardwareBackend for LinuxStandardBackend {
 
     fn set_usb_off_charging(&mut self, mode: UsbOffCharging) -> Result<(), CoreError> {
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
-        ext.set_usb_off_charging(mode, self.read_only)?;
+        let result = ext.set_usb_off_charging(mode, self.read_only);
+        self.record_vendor_control(control_id::USB_OFF_CHARGING, &setting_name(&mode), &result);
+        result?;
         self.config.usb_off_charging = mode;
         self.persist_config();
         Ok(())
@@ -980,7 +991,9 @@ impl HardwareBackend for LinuxStandardBackend {
 
     fn set_lcd_overdrive(&mut self, enabled: bool) -> Result<(), CoreError> {
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
-        ext.set_lcd_overdrive(enabled, self.read_only)?;
+        let result = ext.set_lcd_overdrive(enabled, self.read_only);
+        self.record_vendor_control(control_id::LCD_OVERDRIVE, on_off(enabled), &result);
+        result?;
         self.config.lcd_overdrive = enabled;
         self.config.active_profile_mut().lcd_overdrive = enabled;
         self.persist_config();
@@ -989,7 +1002,9 @@ impl HardwareBackend for LinuxStandardBackend {
 
     fn set_boot_sound(&mut self, enabled: bool) -> Result<(), CoreError> {
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
-        ext.set_boot_sound(enabled, self.read_only)?;
+        let result = ext.set_boot_sound(enabled, self.read_only);
+        self.record_vendor_control(control_id::BOOT_SOUND, on_off(enabled), &result);
+        result?;
         self.config.boot_sound = enabled;
         self.persist_config();
         Ok(())

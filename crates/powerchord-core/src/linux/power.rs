@@ -8,7 +8,7 @@ use crate::acer::unsupported;
 use crate::battery::{read_battery_summary, BatterySummary, ChargeLimitInfo};
 use crate::control::{
     control_id, monotonic_now, sysfs_write, total_time_asleep, write_verified, ControlReport,
-    ControlState, ControlStatus, ResumeDetector,
+    ControlState, ControlStatus, ResumeDetector, WriteResult,
 };
 use crate::cpu::{self, CpuPowerMonitor};
 use crate::gpu::{
@@ -93,12 +93,18 @@ impl PowerRuntime {
     }
 }
 
-fn on_off(value: bool) -> &'static str {
+pub(super) fn on_off(value: bool) -> &'static str {
     if value {
         "on"
     } else {
         "off"
     }
+}
+
+/// Name of a setting as it is spelled in the configuration file and on the wire.
+pub(super) fn setting_name(value: &impl serde::Serialize) -> String {
+    let value = serde_json::to_value(value).unwrap_or_default();
+    value.as_str().unwrap_or_default().to_string()
 }
 
 impl LinuxStandardBackend {
@@ -229,16 +235,38 @@ impl LinuxStandardBackend {
         }
     }
 
-    pub(super) fn record_lcd_overdrive(&mut self, enabled: bool, result: &Result<(), CoreError>) {
-        let mut state = ControlState::new(control_id::LCD_OVERDRIVE, "panel", "switch", "vendor");
-        state.requested = Some(on_off(enabled).into());
+    /// Publishes the outcome of a request made through the vendor provider.
+    pub(super) fn record_vendor_control(
+        &mut self,
+        id: &str,
+        requested: &str,
+        result: &Result<(), CoreError>,
+    ) {
+        let caps = &self.capabilities;
+        let (device, supported) = match id {
+            control_id::LCD_OVERDRIVE => ("panel", caps.has_lcd_overdrive),
+            control_id::USB_OFF_CHARGING => ("usb", caps.has_usb_off_charging),
+            control_id::BOOT_SOUND => ("firmware", caps.has_boot_sound),
+            _ => ("keyboard", caps.has_four_zone_rgb),
+        };
+        if !supported {
+            return;
+        }
+        let mut state = ControlState::new(id, device, "choice", "vendor");
+        state.requested = Some(requested.into());
         state.selected = state.requested.clone();
+        let unverified = self.vendor.as_ref().is_some_and(|v| v.is_unverified(id));
         let state = match result {
-            Ok(()) => {
-                state.applied = state.requested.clone();
-                state.finish(ControlStatus::Applied, None)
-            }
             Err(err) => state.finish(ControlStatus::Failed, Some(err.to_string())),
+            Ok(()) if self.read_only => {
+                let why = "salt-okunur mod: yazılmadı".to_string();
+                state.finish(ControlStatus::ReadOnly, Some(why))
+            }
+            Ok(()) if unverified => finish_write(state, WriteResult::Unverified),
+            Ok(()) => {
+                state.observed = state.requested.clone();
+                finish_write(state, WriteResult::Confirmed)
+            }
         };
         self.power.publish(vec![state]);
     }
@@ -556,7 +584,10 @@ impl LinuxStandardBackend {
         let explicit = info.kind == crate::battery::ChargeLimitKind::PercentThreshold;
         let note = (!explicit)
             .then(|| "şarjın durduğu yüzdeyi firmware belirler; %80 olmayabilir".to_string());
-        Some(if state.observed == state.requested {
+        Some(if state.observed.is_none() {
+            let why = "bataryanın durumu okunamıyor veya bataryalar birbirinden farklı";
+            state.finish(ControlStatus::Unverified, Some(why.to_string()))
+        } else if state.observed == state.requested {
             state.selected = state.requested.clone();
             state.applied = state.requested.clone();
             state.finish(ControlStatus::Applied, note)

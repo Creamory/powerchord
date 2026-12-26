@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::chord::CpuEpp;
 use crate::control::{
     control_id, is_writable_attr, list_choices, read_trimmed, read_u64, write_verified,
-    ControlState, ControlStatus, ControlValue, WriteResult,
+    ControlState, ControlStatus, ControlValue, WriteResult, UNVERIFIED,
 };
 
 fn cpufreq_policies(root: &Path) -> Vec<PathBuf> {
@@ -50,6 +50,7 @@ struct PolicyTally {
     failures: BTreeSet<String>,
     selected: BTreeSet<String>,
     mismatch: bool,
+    unverified: bool,
     /// Policies looked at, and those that offer the choice at all.
     seen: usize,
     covered: usize,
@@ -65,6 +66,7 @@ impl PolicyTally {
             failures: BTreeSet::new(),
             selected: BTreeSet::new(),
             mismatch: false,
+            unverified: false,
             seen: 0,
             covered: 0,
         }
@@ -86,11 +88,9 @@ impl PolicyTally {
                 WriteResult::Confirmed => {}
                 WriteResult::Mismatch(observed) => {
                     self.mismatch = true;
-                    self.failures.insert(format!(
-                        "istenen {value}, geri okunan {}",
-                        observed.as_deref().unwrap_or("bilinmiyor")
-                    ));
+                    self.failures.insert(format!("istenen {value}, geri okunan {observed}"));
                 }
+                WriteResult::Unverified => self.unverified = true,
                 WriteResult::Failed(err) => {
                     self.failures.insert(format!("{value} yazılamadı: {err}"));
                 }
@@ -118,6 +118,8 @@ impl PolicyTally {
             (ControlStatus::Unsupported, Some(unsupported.to_string()))
         } else if read_only {
             (ControlStatus::ReadOnly, Some("salt-okunur mod: yazılmadı".to_string()))
+        } else if failures.is_empty() && self.unverified {
+            (ControlStatus::Unverified, Some(UNVERIFIED.to_string()))
         } else if failures.is_empty() {
             self.state.applied = self.state.selected.clone();
             coverage(self.covered, self.seen)
@@ -278,7 +280,7 @@ pub(crate) fn apply_boost(root: &Path, enabled: bool, read_only: bool) -> Contro
     state.source = sources.join(", ");
 
     let mut failures = BTreeSet::new();
-    let mut mismatch = false;
+    let (mut mismatch, mut unverified) = (false, false);
     let mut observed = BTreeSet::new();
     for (path, on, off, name) in &switches {
         if !read_only {
@@ -286,8 +288,9 @@ pub(crate) fn apply_boost(root: &Path, enabled: bool, read_only: bool) -> Contro
                 WriteResult::Confirmed => {}
                 WriteResult::Mismatch(_) => {
                     mismatch = true;
-                    failures.insert(format!("{name}: yazılan değer geri okunamadı"));
+                    failures.insert(format!("{name}: yazılan değer korunmadı"));
                 }
+                WriteResult::Unverified => unverified = true,
                 WriteResult::Failed(err) => {
                     failures.insert(format!("{name}: {err}"));
                 }
@@ -306,6 +309,9 @@ pub(crate) fn apply_boost(root: &Path, enabled: bool, read_only: bool) -> Contro
             ControlStatus::ReadOnly,
             Some("salt-okunur mod: yazılmadı".to_string()),
         );
+    }
+    if failures.is_empty() && unverified {
+        return state.finish(ControlStatus::Unverified, Some(UNVERIFIED.to_string()));
     }
     if failures.is_empty() {
         state.applied = state.selected.clone();

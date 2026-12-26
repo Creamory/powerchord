@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -5,7 +6,7 @@ use crate::backend::CoreError;
 use crate::battery::{ChargeLimit, ChargeLimitInfo};
 use crate::chord::FanMode;
 use crate::config::{KeyboardConfig, PowerChordConfig, RgbEffect, UsbOffCharging};
-use crate::control::{is_writable_attr, sysfs_write};
+use crate::control::{control_id, is_writable_attr, sysfs_write};
 use crate::device::DeviceCapabilities;
 
 /// Pluggable vendor-specific extension layered on top of `LinuxStandardBackend`.
@@ -49,6 +50,10 @@ pub trait VendorExtension: Send {
         Err(unsupported())
     }
     fn restore_safe_defaults(&mut self, _: bool) {}
+    /// Whether the last accepted write of a control (see `control_id`) could not be confirmed.
+    fn is_unverified(&self, _control: &str) -> bool {
+        false
+    }
 }
 
 pub(crate) fn unsupported() -> CoreError {
@@ -105,6 +110,8 @@ pub struct AcerNitroExtension {
     /// Last `(cpu_pct, gpu_pct)` written to `fan_speed` to deduplicate redundant WMI/EC calls.
     last_fan_pair: Option<(u8, u8)>,
     custom_fan_active: bool,
+    /// Controls whose last write the driver accepted without telling what is in force.
+    unverified: BTreeSet<&'static str>,
 }
 
 impl AcerNitroExtension {
@@ -142,6 +149,7 @@ impl AcerNitroExtension {
             battery_limit,
             last_fan_pair: None,
             custom_fan_active: false,
+            unverified: BTreeSet::new(),
         })
     }
 
@@ -151,8 +159,14 @@ impl AcerNitroExtension {
     }
 
     /// Writes one attribute and checks what the driver reports afterwards. The driver shows `-1`
-    /// for firmware answers it does not recognise; those cannot be verified and are accepted.
-    fn write_toggle(&self, name: &str, value: &str, read_only: bool) -> Result<(), CoreError> {
+    /// for firmware answers it does not recognise; those are accepted but noted as unverified.
+    fn write_toggle(
+        &mut self,
+        control: &'static str,
+        name: &str,
+        value: &str,
+        read_only: bool,
+    ) -> Result<(), CoreError> {
         let path = self
             .sense_file(name)
             .filter(|p| is_writable_attr(p))
@@ -161,14 +175,17 @@ impl AcerNitroExtension {
             return Ok(());
         }
         sysfs_write(&path, value)?;
-        match read_trimmed(&path) {
-            Some(seen) if seen != value && !seen.is_empty() && seen != "-1" => {
-                Err(CoreError::InvalidParameter(format!(
+        let seen = read_trimmed(&path).filter(|seen| !seen.is_empty() && seen != "-1");
+        match seen {
+            Some(seen) if seen != value => {
+                return Err(CoreError::InvalidParameter(format!(
                     "{name}: istenen {value}, geri okunan {seen}"
                 )))
             }
-            _ => Ok(()),
-        }
+            Some(_) => self.unverified.remove(control),
+            None => self.unverified.insert(control),
+        };
+        Ok(())
     }
 
     fn rgb_file(&self, name: &str) -> Option<PathBuf> {
@@ -327,15 +344,17 @@ impl VendorExtension for AcerNitroExtension {
             UsbOffCharging::Limit20 => "20",
             UsbOffCharging::Limit30 => "30",
         };
-        self.write_toggle("usb_charging", val, read_only)
+        self.write_toggle(control_id::USB_OFF_CHARGING, "usb_charging", val, read_only)
     }
 
     fn set_lcd_overdrive(&mut self, enabled: bool, read_only: bool) -> Result<(), CoreError> {
-        self.write_toggle("lcd_override", if enabled { "1" } else { "0" }, read_only)
+        let value = if enabled { "1" } else { "0" };
+        self.write_toggle(control_id::LCD_OVERDRIVE, "lcd_override", value, read_only)
     }
 
     fn set_boot_sound(&mut self, enabled: bool, read_only: bool) -> Result<(), CoreError> {
-        self.write_toggle("boot_animation_sound", if enabled { "1" } else { "0" }, read_only)
+        let value = if enabled { "1" } else { "0" };
+        self.write_toggle(control_id::BOOT_SOUND, "boot_animation_sound", value, read_only)
     }
 
     fn set_keyboard(
@@ -370,9 +389,15 @@ impl VendorExtension for AcerNitroExtension {
         Self::write_sysfs(&path, &payload, false)?;
         if self.sense_file("backlight_timeout").is_some() {
             let timeout = if keyboard.timeout_30s { "1" } else { "0" };
-            self.write_toggle("backlight_timeout", timeout, false)?;
+            self.write_toggle(control_id::KEYBOARD, "backlight_timeout", timeout, false)?;
         }
+        // The colours have no readback, whatever the timeout reported.
+        self.unverified.insert(control_id::KEYBOARD);
         Ok(())
+    }
+
+    fn is_unverified(&self, control: &str) -> bool {
+        self.unverified.contains(control)
     }
 
     fn restore_safe_defaults(&mut self, read_only: bool) {

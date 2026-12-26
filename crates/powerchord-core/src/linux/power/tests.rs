@@ -834,3 +834,48 @@ fn idle_battery_without_adapter_data_does_not_switch_profiles() {
     assert_eq!(b.snapshot().active_chord, ChordId::Low);
     assert!(!b.snapshot().telemetry.on_ac_power);
 }
+
+#[test]
+fn vendor_switch_without_a_usable_readback_is_unverified() {
+    for answer in ["-1", ""] {
+        let t = TempTree::new("e2e-unverified");
+        let lcd = t.sys.join("devices/platform/acer-wmi/nitro_sense/lcd_override");
+        write_file(&lcd, answer);
+        fault::inject(&lcd, fault::Fault::Ignore);
+        let mut b = backend(&t, &FakeDriver::default(), None, false);
+        b.set_chord(ChordId::Max).unwrap();
+        let state = control(&b, control_id::LCD_OVERDRIVE);
+        assert_eq!(state.status, ControlStatus::Unverified);
+        assert_eq!(state.applied, None);
+        assert!(!b.snapshot().telemetry.warnings.iter().any(|w| w.contains("lcd")));
+
+        // A driver that does answer is believed again.
+        fault::clear();
+        b.set_lcd_overdrive(true).unwrap();
+        assert_eq!(control(&b, control_id::LCD_OVERDRIVE).status, ControlStatus::Applied);
+    }
+}
+
+#[test]
+fn every_vendor_control_reports_whether_it_was_confirmed() {
+    let t = TempTree::new("e2e-vendor");
+    let acer = t.sys.join("devices/platform/acer-wmi");
+    write_file(&acer.join("nitro_sense/usb_charging"), "0");
+    write_file(&acer.join("nitro_sense/boot_animation_sound"), "-1");
+    let limiter = acer.join("nitro_sense/battery_limiter");
+    write_file(&limiter, "-1");
+    write_file(&acer.join("four_zoned_kb/per_zone_mode"), "");
+    let mut b = backend(&t, &FakeDriver::default(), None, false);
+    fault::inject(&acer.join("nitro_sense/boot_animation_sound"), fault::Fault::Ignore);
+    fault::inject(&limiter, fault::Fault::Ignore);
+    b.set_usb_off_charging(UsbOffCharging::Limit30).unwrap();
+    b.set_boot_sound(true).unwrap();
+    b.set_keyboard(KeyboardConfig::default()).unwrap();
+    b.set_battery_charge_limit_80(true).unwrap();
+    let usb = control(&b, control_id::USB_OFF_CHARGING);
+    assert_eq!((usb.status, usb.applied), (ControlStatus::Applied, Some("limit30".into())));
+    for id in [control_id::BOOT_SOUND, control_id::KEYBOARD, control_id::BATTERY_CHARGE_LIMIT] {
+        let state = control(&b, id);
+        assert_eq!((state.status, state.applied), (ControlStatus::Unverified, None), "{id}");
+    }
+}
