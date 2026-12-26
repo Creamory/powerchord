@@ -9,6 +9,8 @@ fan control to firmware. A passing build alone says nothing about that control.
 | Standard BAT thresholds | Temporary sysfs tests for 80/100 and read-only mode | ASUS, ThinkPad, MSI and dual-battery laptops exposing the attribute |
 | IdeaPad / Legion | Temporary sysfs conservation switch tests | Record firmware behavior and actual charge ceiling |
 | Sensor discovery | Limited hwmon names and channel assumptions | Intel, AMD, ARM, fanless, multiple hwmon chips and thermal zones |
+| CPU and GPU power | Reference limits and partial NVML discovery | Compare supported ranges, requests and readback on AC and battery |
+| Display modes | Internal panel mode planning | Fractional rates, mixed monitors, docking and session readback |
 | Hybrid graphics | NVIDIA-oriented implementation | AMD/Intel graphics, no dGPU, external monitor, runtime suspend |
 | Desktop | Tray-only launch observed without a WebKit child | Open, close, reopen, quit, login and display refresh after resume |
 | Packaging | Staged Arch package files and shell syntax checked | Fresh install, upgrade, interrupted install and removal |

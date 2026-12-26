@@ -4,7 +4,7 @@ Reports and pull requests in English or Turkish are welcome. For a hardware repo
 
 ## Local checks
 
-For the full release check, install Python 3, run `npm --prefix apps/powerchord-gui ci` and then `./scripts/verify.sh`. See the [compatibility matrix](docs/COMPATIBILITY.md) and [Turkish development handoff](docs/DEVIR.md).
+For the full release check, install Python 3, run `npm --prefix apps/powerchord-gui ci` and then `./scripts/verify.sh`. See the [compatibility matrix](docs/COMPATIBILITY.md) and [development handoff](docs/HANDOFF.md).
 
 Install the [desktop prerequisites](README.md#quick-start). From the repository root, run the frontend build before Cargo so Tauri has assets to embed.
 

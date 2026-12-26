@@ -99,6 +99,9 @@ These are configurable targets for the reference laptop. Actual power draw and a
 
 ## Going further
 
+- [Engineering handoff and device-specific power and display requirements](docs/HANDOFF.md)
+- [Hardware compatibility and release evidence](docs/COMPATIBILITY.md)
+
 - [Run a simulated workload, inspect real telemetry or troubleshoot the connection](docs/GUIDE.md)
 - [Explore the Rust daemon, Unix socket and Tauri/Svelte frontend](docs/ARCHITECTURE.md)
 - [Run tests and contribute hardware reports](CONTRIBUTING.md) · [Report a security concern](SECURITY.md)

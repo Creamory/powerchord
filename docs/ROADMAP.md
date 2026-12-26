@@ -56,3 +56,14 @@ Unprivileged user-space workspace with zero changes to `/sys`, `/etc`, or `/usr`
 
 All five phases are complete. See [installation and CLI examples](../README.md#system-installation)
 and [Hyprland/Sway session setup](../README.md#hyprland-and-sway).
+
+## Phases 6–10 — Planned
+
+See the [engineering handoff](HANDOFF.md) for acceptance tests and the
+[compatibility matrix](COMPATIBILITY.md) for device evidence.
+
+- [ ] 6. Sensor discovery and safe fan recovery
+- [ ] 7. Per-device CPU and GPU power limits, display modes and batteries
+- [ ] 8. Authorization and installation recovery
+- [ ] 9. Distribution packaging and continuous integration
+- [ ] 10. Community validation and release candidate

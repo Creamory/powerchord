@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ $EUID != 0 || -z ${SUDO_USER:-} || ${SUDO_UID:-0} == 0 ]]; then
-  echo "Kullanım: sudo $0 [--prebuilt]" >&2
+  echo "Usage: sudo $0 [--prebuilt]" >&2
   exit 1
 fi
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -22,11 +22,11 @@ case "$*" in
     '
     ;;
   --prebuilt) ;;
-  *) echo "Kullanım: sudo $0 [--prebuilt]" >&2; exit 1 ;;
+  *) echo "Usage: sudo $0 [--prebuilt]" >&2; exit 1 ;;
 esac
 
 check_source() {
-  [[ -f $2 && -s $2 ]] || { echo "Eksik dosya: $2" >&2; exit 1; }
+  [[ -f $2 && -s $2 ]] || { echo "Missing file: $2" >&2; exit 1; }
 }
 powerchord_files check_source
 powerchord_dest=
