@@ -11,6 +11,12 @@ Type=simple
 ExecStart=/usr/bin/powerchordd --backend linux
 # Also runs after SIGKILL, abort or OOM, where the daemon cannot restore the fans itself.
 ExecStopPost=/usr/bin/powerchordd --restore-firmware-fans
+# The daemon reports every completed control step, normally once a second. If that stops, it is
+# killed, so that ExecStopPost= can return the fans. No request may block for this long.
+WatchdogSec=30
+NotifyAccess=main
+# A stuck daemon cannot answer SIGTERM either. Do not leave the fans alone for the default 90 s.
+TimeoutStopSec=15
 Restart=on-failure
 RestartSec=3
 RuntimeDirectory=powerchord
