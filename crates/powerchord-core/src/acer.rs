@@ -2,9 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::backend::CoreError;
-use crate::chord::FanMode;
 use crate::config::{KeyboardConfig, PowerChordConfig, RgbEffect, UsbOffCharging};
 use crate::device::DeviceCapabilities;
+use crate::fan::FanCommand;
+use crate::sensors::{SensorClass, SensorQuantity, VendorHwmonMap};
 
 /// Pluggable vendor-specific extension layered on top of `LinuxStandardBackend`.
 ///
@@ -22,12 +23,17 @@ pub trait VendorExtension: Send {
     ) -> Result<(), CoreError>;
 
     // Battery-only implementations leave cooling and other controls to firmware.
-    fn set_fan_mode(&mut self, _: FanMode, _: bool) -> Result<(), CoreError> {
+    /// Whether a writable fan interface with a known protocol was found.
+    fn has_fan_control(&self) -> bool {
+        false
+    }
+    /// Applies `command` and confirms it by readback. Does nothing if it is already in effect.
+    /// After an error the fan state is unknown and the next call must write again.
+    fn apply_fan_command(&mut self, _: FanCommand, _: bool) -> Result<(), CoreError> {
         Ok(())
     }
-    fn apply_custom_fan_speeds(&mut self, _: u8, _: u8, _: bool) -> Result<(), CoreError> {
-        Ok(())
-    }
+    /// Forces the next `apply_fan_command` to write even if the readback already matches.
+    fn invalidate_fan_state(&mut self) {}
     fn set_usb_off_charging(&mut self, _: UsbOffCharging, _: bool) -> Result<(), CoreError> {
         Ok(())
     }
@@ -40,7 +46,6 @@ pub trait VendorExtension: Send {
     fn set_keyboard(&mut self, _: &KeyboardConfig, _: bool) -> Result<(), CoreError> {
         Ok(())
     }
-    fn restore_safe_defaults(&mut self, _: bool) {}
 }
 
 /// Prefer explicit percentage thresholds over firmware-defined conservation mode.
@@ -110,14 +115,30 @@ enum BatteryLimitPath {
     ChargeBehaviour(PathBuf),
 }
 
+/// Channel meaning of the `acer` hwmon device, as defined by acer-wmi (mainline and the bundled
+/// driver share the tables): temp1 CPU, temp2 GPU, temp3 external, fan1 CPU, fan2 GPU.
+pub const HWMON_MAP: VendorHwmonMap = VendorHwmonMap {
+    driver: "acer",
+    class: |quantity, index| match (quantity, index) {
+        (SensorQuantity::Temperature, 1) => Some(SensorClass::CpuPackage),
+        (SensorQuantity::Temperature, 2) => Some(SensorClass::Gpu),
+        (SensorQuantity::Temperature, 3) => Some(SensorClass::Board),
+        (SensorQuantity::FanSpeed, 1) => Some(SensorClass::CpuFan),
+        (SensorQuantity::FanSpeed, 2) => Some(SensorClass::GpuFan),
+        _ => None,
+    },
+};
+
 /// Acer Nitro / Predator WMI vendor extension speaking the `powerchord_acer_wmi` sysfs protocol.
 pub struct AcerNitroExtension {
     sense_dir: Option<PathBuf>,
     rgb_dir: Option<PathBuf>,
     battery_limit_path: Option<BatteryLimitPath>,
-    /// Last `(cpu_pct, gpu_pct)` written to `fan_speed` to deduplicate redundant WMI/EC calls.
+    /// `fan_speed`, if it existed and spoke the `"cpu,gpu"` protocol when probed.
+    fan_path: Option<PathBuf>,
+    /// Last `(cpu_pct, gpu_pct)` written to `fan_speed` and confirmed by readback, to avoid
+    /// redundant WMI/EC calls. `None` when the hardware state is unknown.
     last_fan_pair: Option<(u8, u8)>,
-    custom_fan_active: bool,
 }
 
 impl AcerNitroExtension {
@@ -157,12 +178,21 @@ impl AcerNitroExtension {
             return None;
         }
 
+        let fan_path = sense_dir
+            .as_ref()
+            .map(|dir| dir.join("fan_speed"))
+            .filter(|path| match fs::read_to_string(path) {
+                Ok(text) => parse_fan_pair(&text).is_some(),
+                // Present but momentarily unreadable: keep it, so that fans can be restored.
+                Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+            });
+
         Some(Self {
             sense_dir,
             rgb_dir,
             battery_limit_path,
+            fan_path,
             last_fan_pair: None,
-            custom_fan_active: false,
         })
     }
 
@@ -186,20 +216,30 @@ impl AcerNitroExtension {
         Ok(())
     }
 
-    fn write_fan_pair(&mut self, cpu_pct: u8, gpu_pct: u8, read_only: bool) -> Result<(), CoreError> {
-        if self.last_fan_pair == Some((cpu_pct, gpu_pct)) {
-            return Ok(());
-        }
-        let Some(path) = self.sense_file("fan_speed") else {
+    fn write_fan_pair(&mut self, pair: (u8, u8)) -> Result<(), CoreError> {
+        // The interface can disappear with the driver. That is an error rather than success: the
+        // driver does not reset the fans when it is unloaded.
+        let Some(path) = &self.fan_path else {
             return Ok(());
         };
-        if read_only {
-            self.last_fan_pair = Some((cpu_pct, gpu_pct));
+        let read_back = || -> std::io::Result<Option<(u8, u8)>> {
+            fs::read_to_string(path).map(|text| parse_fan_pair(&text))
+        };
+        if self.last_fan_pair == Some(pair) && matches!(read_back(), Ok(Some(p)) if p == pair) {
             return Ok(());
         }
-        let payload = format!("{cpu_pct},{gpu_pct}");
-        Self::write_sysfs(&path, &payload, false)?;
-        self.last_fan_pair = Some((cpu_pct, gpu_pct));
+        self.last_fan_pair = None;
+        if !path.exists() {
+            return Err(CoreError::Io(std::io::ErrorKind::NotFound.into()));
+        }
+        Self::write_sysfs(path, &format!("{},{}", pair.0, pair.1), false)?;
+        let actual = read_back()?;
+        if actual != Some(pair) {
+            return Err(CoreError::InvalidParameter(format!(
+                "fan_speed geri okuması uyuşmuyor (istenen {pair:?}, okunan {actual:?})"
+            )));
+        }
+        self.last_fan_pair = Some(pair);
         Ok(())
     }
 }
@@ -210,11 +250,11 @@ impl VendorExtension for AcerNitroExtension {
     }
 
     fn augment_capabilities(&self, caps: &mut DeviceCapabilities) {
+        if self.fan_path.is_some() {
+            caps.has_independent_fans = true;
+            caps.has_custom_fan_curve = true;
+        }
         if let Some(ref dir) = self.sense_dir {
-            if dir.join("fan_speed").exists() {
-                caps.has_independent_fans = true;
-                caps.has_custom_fan_curve = true;
-            }
             if dir.join("usb_charging").exists() {
                 caps.has_usb_off_charging = true;
             }
@@ -279,36 +319,26 @@ impl VendorExtension for AcerNitroExtension {
         }
     }
 
-    fn set_fan_mode(&mut self, mode: FanMode, read_only: bool) -> Result<(), CoreError> {
-        match mode {
-            FanMode::Auto => {
-                self.custom_fan_active = false;
-                self.write_fan_pair(0, 0, read_only)
-            }
-            FanMode::Max => {
-                self.custom_fan_active = true;
-                self.write_fan_pair(100, 100, read_only)
-            }
-            FanMode::Custom => {
-                self.custom_fan_active = true;
-                // Next `tick()` will compute and apply curve-based speeds.
-                self.last_fan_pair = None;
-                Ok(())
-            }
-        }
+    fn has_fan_control(&self) -> bool {
+        self.fan_path.is_some()
     }
 
-    fn apply_custom_fan_speeds(
+    fn apply_fan_command(
         &mut self,
-        cpu_pct: u8,
-        gpu_pct: u8,
+        command: FanCommand,
         read_only: bool,
     ) -> Result<(), CoreError> {
-        // Clamp active custom curve output to 1..=100 because `0` means "Auto" in the kernel driver.
-        let safe_cpu = cpu_pct.clamp(1, 100);
-        let safe_gpu = gpu_pct.clamp(1, 100);
-        self.custom_fan_active = true;
-        self.write_fan_pair(safe_cpu, safe_gpu, read_only)
+        if read_only {
+            return Ok(());
+        }
+        // The driver takes 0 as "firmware controls this fan", also for a single fan, so an
+        // explicit 0 % becomes the lowest manual duty.
+        let raw = |duty: Option<u8>| duty.map_or(0, |pct| pct.clamp(1, 100));
+        self.write_fan_pair((raw(command.cpu), raw(command.gpu)))
+    }
+
+    fn invalidate_fan_state(&mut self) {
+        self.last_fan_pair = None;
     }
 
     fn set_battery_charge_limit_80(
@@ -425,17 +455,6 @@ impl VendorExtension for AcerNitroExtension {
 
         Ok(())
     }
-
-    fn restore_safe_defaults(&mut self, read_only: bool) {
-        if read_only || !self.custom_fan_active {
-            return;
-        }
-        if let Some(path) = self.sense_file("fan_speed") {
-            let _ = fs::write(path, "0,0");
-            self.last_fan_pair = Some((0, 0));
-            self.custom_fan_active = false;
-        }
-    }
 }
 
 fn find_acer_wmi_battery_health_mode(sysfs_root: &Path) -> Option<BatteryLimitPath> {
@@ -463,6 +482,13 @@ fn find_charge_behaviour_path(sysfs_root: &Path) -> Option<BatteryLimitPath> {
         }
     }
     None
+}
+
+/// Parses the driver's `"cpu,gpu"` duty pair.
+fn parse_fan_pair(text: &str) -> Option<(u8, u8)> {
+    let (cpu, gpu) = text.trim().split_once(',')?;
+    let duty = |s: &str| s.trim().parse::<u8>().ok().filter(|pct| *pct <= 100);
+    Some((duty(cpu)?, duty(gpu)?))
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -563,24 +589,49 @@ mod tests {
     }
 
     #[test]
-    fn fan_curve_writes_clamped_format_and_deduplicates_identical_pairs() {
+    fn fan_commands_are_deduplicated_against_the_readback() {
         let (base, sysfs) = make_fake_acer_sysfs("fan");
         let fan_path = sysfs.join("devices/platform/acer-wmi/nitro_sense/fan_speed");
+        let read = || fs::read_to_string(&fan_path).unwrap();
         let mut ext = AcerNitroExtension::probe(&sysfs).unwrap();
+        let command = |cpu, gpu| FanCommand { cpu, gpu };
 
-        ext.apply_custom_fan_speeds(0, 45, false).unwrap();
-        // 0 is clamped to 1 because kernel interprets 0 as Auto.
-        assert_eq!(fs::read_to_string(&fan_path).unwrap(), "1,45");
+        // 0 % is not "auto", which the kernel spells 0.
+        ext.apply_fan_command(command(Some(0), Some(45)), false).unwrap();
+        assert_eq!(read(), "1,45");
+        // The driver prints a trailing newline, which also shows whether we wrote again.
+        fs::write(&fan_path, "1,45\n").unwrap();
+        ext.apply_fan_command(command(Some(1), Some(45)), false).unwrap();
+        assert_eq!(read(), "1,45\n");
+        // Same request, but something else changed the fans.
+        fs::write(&fan_path, "0,0\n").unwrap();
+        ext.apply_fan_command(command(Some(1), Some(45)), false).unwrap();
+        assert_eq!(read(), "1,45");
+        // Same request and readback, but the firmware may have been reset.
+        fs::write(&fan_path, "1,45\n").unwrap();
+        ext.invalidate_fan_state();
+        ext.apply_fan_command(command(Some(1), Some(45)), false).unwrap();
+        assert_eq!(read(), "1,45");
 
-        // Overwrite sentinel on disk; calling with same (1,45) must NOT rewrite!
-        fs::write(&fan_path, "SENTINEL").unwrap();
-        ext.apply_custom_fan_speeds(1, 45, false).unwrap();
-        assert_eq!(fs::read_to_string(&fan_path).unwrap(), "SENTINEL");
+        ext.apply_fan_command(command(Some(50), None), false).unwrap();
+        assert_eq!(read(), "50,0", "one fan can be left to the firmware");
+        ext.apply_fan_command(FanCommand::FIRMWARE, true).unwrap();
+        assert_eq!(read(), "50,0", "read-only mode writes nothing");
+        ext.apply_fan_command(FanCommand::FIRMWARE, false).unwrap();
+        assert_eq!(read(), "0,0");
 
-        // Restore safe defaults resets to Auto ("0,0").
-        ext.restore_safe_defaults(false);
-        assert_eq!(fs::read_to_string(&fan_path).unwrap(), "0,0");
+        let _ = fs::remove_dir_all(&base);
+    }
 
+    #[test]
+    fn an_unknown_fan_protocol_is_never_written() {
+        let (base, sysfs) = make_fake_acer_sysfs("fan-proto");
+        let fan_path = sysfs.join("devices/platform/acer-wmi/nitro_sense/fan_speed");
+        fs::write(&fan_path, "auto").unwrap();
+        let mut ext = AcerNitroExtension::probe(&sysfs).unwrap();
+        assert!(!ext.has_fan_control());
+        ext.apply_fan_command(FanCommand::FIRMWARE, false).unwrap();
+        assert_eq!(fs::read_to_string(&fan_path).unwrap(), "auto");
         let _ = fs::remove_dir_all(&base);
     }
 
