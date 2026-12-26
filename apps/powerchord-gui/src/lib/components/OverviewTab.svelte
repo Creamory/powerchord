@@ -100,7 +100,11 @@
         <div>
           <h3 class="card-title">dGPU · {snapshot.device.dgpu_model}</h3>
           <div class="dgpu-heading">
-            <span class="metric-value">{t.gpu_temp_c.toFixed(1)}°C</span>
+            <span class="metric-value">
+              {t.dgpu_power_state === "d3-cold"
+                ? "Uykuda (0W)"
+                : `${t.gpu_temp_c.toFixed(1)}°C`}
+            </span>
             <span
               class={["badge", t.dgpu_power_state === "d3-cold" ? "good" : "warn"]}
             >

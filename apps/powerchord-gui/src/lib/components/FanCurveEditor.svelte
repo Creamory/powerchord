@@ -6,6 +6,7 @@
     curve: FanCurve;
     currentTemp: number;
     accentColor?: string;
+    disabled?: boolean;
     onchange: (next: FanCurve) => void;
   }
 
@@ -14,6 +15,7 @@
     curve,
     currentTemp,
     accentColor = "var(--accent)",
+    disabled = false,
     onchange,
   }: Props = $props();
 
@@ -28,6 +30,15 @@
 
   let svgEl: SVGSVGElement | undefined = $state();
   let dragIndex: number | null = $state(null);
+  let draftPoints: FanPoint[] = $state([]);
+
+  // Sync incoming curve props ONLY when the user is not actively dragging a point.
+  $effect(() => {
+    const incoming = curve.points;
+    if (dragIndex === null) {
+      draftPoints = incoming.map((p) => ({ ...p }));
+    }
+  });
 
   function xForTemp(t: number): number {
     return PAD_L + ((t - MIN_T) / (MAX_T - MIN_T)) * (W - PAD_L - PAD_R);
@@ -48,15 +59,15 @@
   }
 
   const polylinePoints = $derived(
-    curve.points.map((p) => `${xForTemp(p.temp_c)},${yForSpeed(p.speed_pct)}`).join(" "),
+    draftPoints.map((p) => `${xForTemp(p.temp_c)},${yForSpeed(p.speed_pct)}`).join(" "),
   );
 
   const areaPath = $derived.by(() => {
-    if (curve.points.length === 0) return "";
-    const first = curve.points[0];
-    const last = curve.points[curve.points.length - 1];
+    if (draftPoints.length === 0) return "";
+    const first = draftPoints[0];
+    const last = draftPoints[draftPoints.length - 1];
     const baseY = yForSpeed(0);
-    const segs = curve.points
+    const segs = draftPoints
       .map((p) => `L ${xForTemp(p.temp_c)} ${yForSpeed(p.speed_pct)}`)
       .join(" ");
     return `M ${xForTemp(first.temp_c)} ${baseY} ${segs} L ${xForTemp(last.temp_c)} ${baseY} Z`;
@@ -71,38 +82,49 @@
     };
   }
 
-  function updatePoint(idx: number, temp_c: number, speed_pct: number) {
-    const points: FanPoint[] = curve.points.map((p, i) =>
+  function computeUpdatedPoints(idx: number, temp_c: number, speed_pct: number): FanPoint[] {
+    const points: FanPoint[] = draftPoints.map((p, i) =>
       i === idx ? { temp_c, speed_pct } : { ...p },
     );
-    // Keep neighbors separated by at least 2°C so curve remains strictly monotonic.
     if (idx > 0) {
       points[idx].temp_c = Math.max(points[idx - 1].temp_c + 2, points[idx].temp_c);
     }
     if (idx < points.length - 1) {
       points[idx].temp_c = Math.min(points[idx + 1].temp_c - 2, points[idx].temp_c);
     }
-    onchange({ ...curve, points });
+    return points;
+  }
+
+  function commitDraft(points: FanPoint[]) {
+    draftPoints = points;
+    onchange({ ...curve, points: points.map((p) => ({ ...p })) });
   }
 
   function handlePointerDown(idx: number, ev: PointerEvent) {
+    if (disabled) return;
     dragIndex = idx;
     (ev.currentTarget as Element).setPointerCapture?.(ev.pointerId);
   }
 
   function handlePointerMove(ev: PointerEvent) {
-    if (dragIndex === null) return;
+    if (disabled || dragIndex === null) return;
     const pt = pointerToSvg(ev);
     if (!pt) return;
-    updatePoint(dragIndex, tempForX(pt.x), speedForY(pt.y));
+    // Update local draft only — avoid IPC/disk write storms on every pixel.
+    draftPoints = computeUpdatedPoints(dragIndex, tempForX(pt.x), speedForY(pt.y));
   }
 
   function handlePointerUp() {
+    if (dragIndex === null) return;
+    const finalPoints = draftPoints.map((p) => ({ ...p }));
     dragIndex = null;
+    commitDraft(finalPoints);
   }
 
   function handleHandleKeydown(idx: number, ev: KeyboardEvent) {
-    const pt = curve.points[idx];
+    if (disabled) return;
+    const pt = draftPoints[idx];
+    if (!pt) return;
     let nextTemp = pt.temp_c;
     let nextSpeed = pt.speed_pct;
     if (ev.key === "ArrowUp") nextSpeed = Math.min(100, pt.speed_pct + 2);
@@ -111,11 +133,11 @@
     else if (ev.key === "ArrowLeft") nextTemp = Math.max(MIN_T, pt.temp_c - 1);
     else return;
     ev.preventDefault();
-    updatePoint(idx, nextTemp, nextSpeed);
+    commitDraft(computeUpdatedPoints(idx, nextTemp, nextSpeed));
   }
 
   function handleBackgroundClick(ev: MouseEvent) {
-    if (!svgEl || dragIndex !== null || curve.points.length === 0) return;
+    if (disabled || !svgEl || dragIndex !== null || draftPoints.length === 0) return;
     const rect = svgEl.getBoundingClientRect();
     const x = ((ev.clientX - rect.left) / rect.width) * W;
     const y = ((ev.clientY - rect.top) / rect.height) * H;
@@ -123,26 +145,30 @@
     const targetSpeed = speedForY(y);
     let bestIdx = 0;
     let bestDist = Infinity;
-    for (let i = 0; i < curve.points.length; i++) {
-      const dist = Math.abs(curve.points[i].temp_c - targetTemp);
+    for (let i = 0; i < draftPoints.length; i++) {
+      const dist = Math.abs(draftPoints[i].temp_c - targetTemp);
       if (dist < bestDist) {
         bestDist = dist;
         bestIdx = i;
       }
     }
-    updatePoint(bestIdx, targetTemp, targetSpeed);
+    commitDraft(computeUpdatedPoints(bestIdx, targetTemp, targetSpeed));
   }
 
   const tempTicks = [35, 50, 65, 80, 95];
   const speedTicks = [0, 25, 50, 75, 100];
 </script>
 
-<div class="curve-card">
+<div class={["curve-card", disabled && "disabled"]}>
   <div class="curve-header">
     <div>
       <h4>{title}</h4>
       <span class="muted small">
-        Noktayı sürükle veya grafikte tıkla · Histerezis: {curve.hysteresis_c}°C
+        {#if disabled}
+          Özel fan eğrisi bu backend için Faz 3 Acer WMI sürücüsüyle aktifleşir.
+        {:else}
+          Noktayı sürükle veya grafikte tıkla · Histerezis: {curve.hysteresis_c}°C
+        {/if}
       </span>
     </div>
     <span class="badge mono">{Math.round(currentTemp)}°C</span>
@@ -187,7 +213,6 @@
       </text>
     {/each}
 
-    <!-- Live temperature guide line -->
     <line
       x1={xForTemp(Math.max(MIN_T, Math.min(MAX_T, currentTemp)))}
       x2={xForTemp(Math.max(MIN_T, Math.min(MAX_T, currentTemp)))}
@@ -207,7 +232,7 @@
       stroke-linejoin="round"
     />
 
-    {#each curve.points as pt, i}
+    {#each draftPoints as pt, i}
       <circle
         cx={xForTemp(pt.temp_c)}
         cy={yForSpeed(pt.speed_pct)}
@@ -217,7 +242,8 @@
         stroke-width="2.5"
         class="handle"
         role="slider"
-        tabindex="0"
+        tabindex={disabled ? -1 : 0}
+        aria-disabled={disabled}
         aria-label={`${title} nokta ${i + 1} (${pt.temp_c}°C)`}
         aria-valuemin={0}
         aria-valuemax={100}
@@ -230,7 +256,7 @@
   </svg>
 
   <div class="point-list">
-    {#each curve.points as pt, i}
+    {#each draftPoints as pt, i}
       <div class="point-chip mono">
         <span>N{i + 1}:</span>
         <strong>{pt.temp_c}°C → %{pt.speed_pct}</strong>
@@ -245,6 +271,10 @@
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
     padding: 12px;
+  }
+
+  .curve-card.disabled {
+    opacity: 0.6;
   }
 
   .curve-header {
@@ -272,6 +302,10 @@
     user-select: none;
     touch-action: none;
     cursor: crosshair;
+  }
+
+  .curve-card.disabled .curve-svg {
+    cursor: not-allowed;
   }
 
   .grid-line {

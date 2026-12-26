@@ -92,18 +92,55 @@ pub enum IpcResponse {
     Error { message: String },
 }
 
-/// Resolves the default Unix Domain Socket path:
-/// `$XDG_RUNTIME_DIR/powerchord.sock`, or `/tmp/powerchord-$UID.sock` if unset.
-pub fn default_socket_path() -> PathBuf {
+pub const SYSTEM_SOCKET_PATH: &str = "/run/powerchord/powerchord.sock";
+
+fn current_uid() -> u32 {
+    std::fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .unwrap_or(1000)
+}
+
+fn user_runtime_socket_path() -> PathBuf {
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         if !runtime_dir.is_empty() {
             return PathBuf::from(runtime_dir).join("powerchord.sock");
         }
     }
-    let uid = std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(0);
-    PathBuf::from(format!("/tmp/powerchord-{uid}.sock"))
+    PathBuf::from(format!("/tmp/powerchord-{}.sock", current_uid()))
+}
+
+/// Resolves the socket path used by `powerchordd` when binding:
+/// `POWERCHORD_SOCKET` -> `/run/powerchord/powerchord.sock` (if root) -> `$XDG_RUNTIME_DIR/powerchord.sock`.
+pub fn default_daemon_socket_path() -> PathBuf {
+    if let Some(override_path) = std::env::var_os("POWERCHORD_SOCKET") {
+        if !override_path.is_empty() {
+            return PathBuf::from(override_path);
+        }
+    }
+    if current_uid() == 0 {
+        return PathBuf::from(SYSTEM_SOCKET_PATH);
+    }
+    user_runtime_socket_path()
+}
+
+/// Resolves the socket path used by clients (CLI & GUI):
+/// `POWERCHORD_SOCKET` -> `/run/powerchord/powerchord.sock` (if it exists) -> `$XDG_RUNTIME_DIR/powerchord.sock`.
+pub fn resolve_client_socket_path() -> PathBuf {
+    if let Some(override_path) = std::env::var_os("POWERCHORD_SOCKET") {
+        if !override_path.is_empty() {
+            return PathBuf::from(override_path);
+        }
+    }
+    let system_path = Path::new(SYSTEM_SOCKET_PATH);
+    if system_path.exists() {
+        return system_path.to_path_buf();
+    }
+    user_runtime_socket_path()
+}
+
+/// Backward-compatible alias resolving the client socket path.
+pub fn default_socket_path() -> PathBuf {
+    resolve_client_socket_path()
 }
 
 /// Sends a single NDJSON request over a Unix Domain Socket and waits for one response line.
@@ -193,5 +230,26 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[test]
+    fn socket_path_respects_env_override_and_fallback() {
+        // Test helper using pure inputs to avoid process-wide env races across threads.
+        let prev = std::env::var_os("POWERCHORD_SOCKET");
+        std::env::set_var("POWERCHORD_SOCKET", "/tmp/custom-powerchord-test.sock");
+        assert_eq!(
+            default_daemon_socket_path(),
+            PathBuf::from("/tmp/custom-powerchord-test.sock")
+        );
+        assert_eq!(
+            resolve_client_socket_path(),
+            PathBuf::from("/tmp/custom-powerchord-test.sock")
+        );
+        match prev {
+            Some(v) => std::env::set_var("POWERCHORD_SOCKET", v),
+            None => std::env::remove_var("POWERCHORD_SOCKET"),
+        }
+        let fallback = user_runtime_socket_path();
+        assert!(fallback.to_string_lossy().ends_with("powerchord.sock"));
     }
 }

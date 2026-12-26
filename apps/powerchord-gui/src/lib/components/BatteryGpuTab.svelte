@@ -41,11 +41,16 @@
           <div>
             <strong>%80 Pil Koruma Sınırı</strong>
             <div class="muted small">
-              Sürekli prizde kullanımda pil hücre ömrünü uzatmak için şarjı %80'de durdurur.
+              {#if snapshot.capabilities.has_battery_charge_limit}
+                Sürekli prizde kullanımda pil hücre ömrünü uzatmak için şarjı %80'de durdurur.
+              {:else}
+                Bu özellik Faz 3 Acer WMI sürücüsüyle veya desteklenen donanımda aktifleşir.
+              {/if}
             </div>
           </div>
           <input
             type="checkbox"
+            disabled={!snapshot.capabilities.has_battery_charge_limit}
             checked={snapshot.config.battery_charge_limit_80}
             onchange={(ev) =>
               onSetBatteryLimit((ev.currentTarget as HTMLInputElement).checked)}
@@ -176,16 +181,17 @@
                 <td class="mono">{proc.vram_mb} MB</td>
                 <td class="muted">{proc.note}</td>
                 <td>
-                  {#if proc.pid === 1939}
+                  {#if proc.releasable}
                     <button
                       type="button"
                       class="btn btn-primary btn-sm"
+                      disabled={snapshot.read_only}
                       onclick={() => onReleaseProcess(proc.pid)}
                     >
                       Uyut / Serbest Bırak
                     </button>
                   {:else}
-                    <span class="badge">Aktif İş Yükü</span>
+                    <span class="badge">Sistem / Korunan</span>
                   {/if}
                 </td>
               </tr>
@@ -196,67 +202,69 @@
     {/if}
   </section>
 
-  <section class="card sim-card">
-    <div class="sim-header">
-      <div>
-        <h3 class="card-title">Faz 1 Test Paneli</h3>
-        <h2 class="heading">Simülasyon Test Senaryoları</h2>
-      </div>
-      <span class="badge">MockNitro16Backend</span>
-    </div>
-
-    <div class="sim-grid">
-      <div class="sim-control">
-        <span class="muted small">HDMI-A-2 Bağlantısı</span>
-        <button
-          type="button"
-          class={sim.hdmi_connected ? "btn btn-primary" : "btn"}
-          aria-pressed={sim.hdmi_connected}
-          onclick={() => onSetSimHdmi(!sim.hdmi_connected)}
-        >
-          {sim.hdmi_connected ? "HDMI Takılı (Çıkar)" : "HDMI Çıkarıldı (Tak)"}
-        </button>
+  {#if snapshot.is_mock}
+    <section class="card sim-card">
+      <div class="sim-header">
+        <div>
+          <h3 class="card-title">Faz 1 Test Paneli</h3>
+          <h2 class="heading">Simülasyon Test Senaryoları</h2>
+        </div>
+        <span class="badge">MockNitro16Backend</span>
       </div>
 
-      <div class="sim-control">
-        <span class="muted small">Discord GPU Süreci (PID 1939)</span>
-        <button
-          type="button"
-          class={sim.discord_gpu_hog ? "btn btn-primary" : "btn"}
-          aria-pressed={sim.discord_gpu_hog}
-          onclick={() => onSetSimDiscord(!sim.discord_gpu_hog)}
-        >
-          {sim.discord_gpu_hog ? "Discord Açık (Kapat)" : "Discord Kapalı (Aç)"}
-        </button>
-      </div>
+      <div class="sim-grid">
+        <div class="sim-control">
+          <span class="muted small">HDMI-A-2 Bağlantısı</span>
+          <button
+            type="button"
+            class={sim.hdmi_connected ? "btn btn-primary" : "btn"}
+            aria-pressed={sim.hdmi_connected}
+            onclick={() => onSetSimHdmi(!sim.hdmi_connected)}
+          >
+            {sim.hdmi_connected ? "HDMI Takılı (Çıkar)" : "HDMI Çıkarıldı (Tak)"}
+          </button>
+        </div>
 
-      <div class="sim-control">
-        <span class="muted small">Güç Kaynağı</span>
-        <button
-          type="button"
-          class={sim.on_ac_power ? "btn" : "btn btn-primary"}
-          aria-pressed={!sim.on_ac_power}
-          onclick={() => onSetSimAc(!sim.on_ac_power)}
-        >
-          {sim.on_ac_power ? "Şarjda (Pile Geç)" : "Pilde (Şarja Tak)"}
-        </button>
-      </div>
+        <div class="sim-control">
+          <span class="muted small">Discord GPU Süreci (PID 1939)</span>
+          <button
+            type="button"
+            class={sim.discord_gpu_hog ? "btn btn-primary" : "btn"}
+            aria-pressed={sim.discord_gpu_hog}
+            onclick={() => onSetSimDiscord(!sim.discord_gpu_hog)}
+          >
+            {sim.discord_gpu_hog ? "Discord Açık (Kapat)" : "Discord Kapalı (Aç)"}
+          </button>
+        </div>
 
-      <label class="sim-control">
-        <span class="muted small">Simüle Edilen İş Yükü</span>
-        <select
-          value={sim.workload}
-          onchange={(ev) =>
-            onSetSimWorkload((ev.currentTarget as HTMLSelectElement).value as MockWorkload)}
-        >
-          <option value="idle">Boşta (Idle)</option>
-          <option value="moderate">Orta Yük (Moderate)</option>
-          <option value="gaming">Oyun (Gaming)</option>
-          <option value="local-llm">Yerel LLM (Ollama/llama.cpp)</option>
-        </select>
-      </label>
-    </div>
-  </section>
+        <div class="sim-control">
+          <span class="muted small">Güç Kaynağı</span>
+          <button
+            type="button"
+            class={sim.on_ac_power ? "btn" : "btn btn-primary"}
+            aria-pressed={!sim.on_ac_power}
+            onclick={() => onSetSimAc(!sim.on_ac_power)}
+          >
+            {sim.on_ac_power ? "Şarjda (Pile Geç)" : "Pilde (Şarja Tak)"}
+          </button>
+        </div>
+
+        <label class="sim-control">
+          <span class="muted small">Simüle Edilen İş Yükü</span>
+          <select
+            value={sim.workload}
+            onchange={(ev) =>
+              onSetSimWorkload((ev.currentTarget as HTMLSelectElement).value as MockWorkload)}
+          >
+            <option value="idle">Boşta (Idle)</option>
+            <option value="moderate">Orta Yük (Moderate)</option>
+            <option value="gaming">Oyun (Gaming)</option>
+            <option value="local-llm">Yerel LLM (Ollama/llama.cpp)</option>
+          </select>
+        </label>
+      </div>
+    </section>
+  {/if}
 </div>
 
 <style>

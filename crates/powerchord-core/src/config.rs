@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,8 @@ pub struct PowerChordConfig {
     pub usb_off_charging: UsbOffCharging,
     pub lcd_overdrive: bool,
     pub boot_sound: bool,
+    #[serde(default)]
+    pub allow_pcie_remove: bool,
     pub theme: ThemeId,
     pub automation: AutomationConfig,
     pub keyboard: KeyboardConfig,
@@ -106,6 +109,7 @@ impl Default for PowerChordConfig {
             usb_off_charging: UsbOffCharging::Limit20,
             lcd_overdrive: false,
             boot_sound: false,
+            allow_pcie_remove: false,
             theme: ThemeId::SlateDark,
             automation: AutomationConfig::default(),
             keyboard: KeyboardConfig::default(),
@@ -115,8 +119,14 @@ impl Default for PowerChordConfig {
 }
 
 impl PowerChordConfig {
-    /// Returns the default user configuration path (`~/.config/powerchord/config.toml`).
+    /// Returns the default configuration path:
+    /// `/etc/powerchord/config.toml` when running as root (`uid == 0`),
+    /// otherwise `$XDG_CONFIG_HOME/powerchord/config.toml` (`~/.config/powerchord/config.toml`).
     pub fn default_config_path() -> PathBuf {
+        let uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000);
+        if uid == 0 {
+            return PathBuf::from("/etc/powerchord/config.toml");
+        }
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
             return PathBuf::from(xdg).join("powerchord").join("config.toml");
         }
@@ -144,15 +154,24 @@ impl PowerChordConfig {
         Ok(cfg)
     }
 
-    /// Atomically-friendly TOML config persistence creating parent directories if needed.
+    /// Atomically writes TOML config by flushing to a sibling temp file and renaming.
     pub fn save_to_path(&self, path: &Path) -> Result<(), CoreError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent)?;
         let serialized = toml::to_string_pretty(self)?;
-        fs::write(path, serialized)?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+        fs::write(&tmp_path, serialized)?;
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -202,6 +221,11 @@ mod tests {
         let loaded = PowerChordConfig::load_from_path(&path).unwrap();
 
         assert_eq!(loaded, cfg);
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.toml".to_string()]);
         let _ = fs::remove_dir_all(&dir);
     }
 

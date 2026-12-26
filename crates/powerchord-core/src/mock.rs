@@ -106,6 +106,7 @@ impl MockNitro16Backend {
                 name: "discord-phoenix".to_string(),
                 vram_mb: 145,
                 note: "Donanım hızlandırma / WebGL bağlamı".to_string(),
+                releasable: true,
             });
             reasons.push("discord-phoenix (PID 1939, 145 MB VRAM) dGPU'yu açık tutuyor".to_string());
         }
@@ -117,6 +118,7 @@ impl MockNitro16Backend {
                     name: "cyber-benchmark".to_string(),
                     vram_mb: 5120,
                     note: "Vulkan 3D Oyun Yükü".to_string(),
+                    releasable: false,
                 });
                 reasons.push("Aktif oyun iş yükü RTX 4060 kullanıyor".to_string());
                 true
@@ -127,6 +129,7 @@ impl MockNitro16Backend {
                     name: "llama-server".to_string(),
                     vram_mb: 6840,
                     note: "CUDA Yerel LLM Çıkarımı".to_string(),
+                    releasable: false,
                 });
                 reasons.push("Yerel LLM çıkarımı RTX 4060 üzerinde çalışıyor".to_string());
                 true
@@ -432,6 +435,7 @@ impl HardwareBackend for MockNitro16Backend {
             sim: self.sim.clone(),
             backend_name: "MockNitro16Backend".to_string(),
             is_mock: true,
+            read_only: false,
             tick_count: self.tick_count,
         }
     }
@@ -503,6 +507,8 @@ impl HardwareBackend for MockNitro16Backend {
         self.config.active_chord = chord;
         let overdrive = self.config.profile(chord).lcd_overdrive;
         self.config.lcd_overdrive = overdrive;
+        self.cpu_curve_state.reset();
+        self.gpu_curve_state.reset();
         self.persist_config();
         self.recompute_derived_instant();
         Ok(())
@@ -510,6 +516,8 @@ impl HardwareBackend for MockNitro16Backend {
 
     fn set_fan_mode(&mut self, mode: FanMode) -> Result<(), CoreError> {
         self.config.active_profile_mut().fan_mode = mode;
+        self.cpu_curve_state.reset();
+        self.gpu_curve_state.reset();
         self.persist_config();
         let (cpu_pct, gpu_pct) = self.compute_fan_targets();
         self.cpu_fan_pct = cpu_pct;

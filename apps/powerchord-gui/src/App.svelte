@@ -123,9 +123,17 @@
 
     <div class="topbar-meta">
       <span class={["badge", connection === "daemon" ? "good" : "accent"]}>
-        {connection === "daemon"
-          ? "Servis Bağlı (Simülasyon)"
-          : "Gömülü Simülasyon"}
+        {#if connection === "daemon" && snapshot}
+          {#if snapshot.is_mock}
+            Servis Bağlı (Simülasyon)
+          {:else if snapshot.read_only}
+            Servis Bağlı (Salt-Okunur)
+          {:else}
+            Servis Bağlı (Linux)
+          {/if}
+        {:else}
+          Gömülü Simülasyon
+        {/if}
       </span>
       {#if snapshot}
         <span class="badge mono">

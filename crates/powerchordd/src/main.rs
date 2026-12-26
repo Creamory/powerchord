@@ -1,22 +1,50 @@
+mod dbus_bridge;
+
 use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::Parser;
-use powerchord_core::{HardwareBackend, MockNitro16Backend, PowerChordConfig};
-use powerchord_ipc::{default_socket_path, IpcRequest, IpcResponse};
+use clap::{Parser, ValueEnum};
+use powerchord_core::{
+    HardwareBackend, LinuxStandardBackend, MockNitro16Backend, PowerChordConfig,
+};
+use powerchord_ipc::{default_daemon_socket_path, IpcRequest, IpcResponse};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum BackendArg {
+    Auto,
+    Linux,
+    Mock,
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "powerchordd", about = "PowerChord background control daemon")]
 struct Args {
-    /// Run with the virtual Acer Nitro 16 AN16-41 simulator (Phase 1 default).
-    #[arg(long, default_value_t = true)]
+    /// Hardware backend selection (`auto`, `linux`, or `mock`).
+    #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+    backend: BackendArg,
+
+    /// Shortcut for `--backend mock`.
+    #[arg(long, default_value_t = false)]
     mock: bool,
+
+    /// Run Linux backend in read-only mode (no sysfs/NVML writes).
+    #[arg(long, default_value_t = false)]
+    read_only: bool,
+
+    /// Disable the UPower.PowerProfiles D-Bus bridge.
+    #[arg(long, default_value_t = false)]
+    no_dbus: bool,
+
+    /// Bind D-Bus bridge to the Session Bus instead of System Bus (useful for testing).
+    #[arg(long, default_value_t = false)]
+    dbus_session: bool,
 
     /// Override Unix Domain Socket path.
     #[arg(long)]
@@ -28,6 +56,10 @@ struct Args {
 }
 
 type SharedBackend = Arc<Mutex<Box<dyn HardwareBackend>>>;
+
+fn current_uid() -> u32 {
+    fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000)
+}
 
 fn apply_request(backend: &mut dyn HardwareBackend, request: IpcRequest) -> IpcResponse {
     let result = match request {
@@ -147,7 +179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
-    let socket_path = args.socket.unwrap_or_else(default_socket_path);
+    let socket_path = args.socket.unwrap_or_else(default_daemon_socket_path);
     let config_path = args
         .config
         .unwrap_or_else(PowerChordConfig::default_config_path);
@@ -161,17 +193,76 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::remove_file(&socket_path)?;
     }
 
-    let _use_mock = args.mock;
-    let backend: SharedBackend = Arc::new(Mutex::new(Box::new(MockNitro16Backend::new(Some(
-        config_path.clone(),
-    )))));
+    let uid = current_uid();
+    let selected_backend = if args.mock {
+        BackendArg::Mock
+    } else {
+        args.backend
+    };
 
+    let (backend_box, mode_label): (Box<dyn HardwareBackend>, &'static str) = match selected_backend
+    {
+        BackendArg::Mock => (
+            Box::new(MockNitro16Backend::new(Some(config_path.clone()))),
+            "mock",
+        ),
+        BackendArg::Linux => {
+            if uid != 0 && !args.read_only {
+                warn!("root yetkisi yok; LinuxStandardBackend otomatik salt-okunur modda başlatılıyor");
+            }
+            (
+                Box::new(LinuxStandardBackend::new(
+                    Some(config_path.clone()),
+                    args.read_only,
+                )),
+                "linux",
+            )
+        }
+        BackendArg::Auto => {
+            if PathBuf::from("/sys/class/power_supply").exists() {
+                if uid != 0 && !args.read_only {
+                    warn!("root yetkisi yok; LinuxStandardBackend otomatik salt-okunur modda başlatılıyor");
+                }
+                (
+                    Box::new(LinuxStandardBackend::new(
+                        Some(config_path.clone()),
+                        args.read_only,
+                    )),
+                    "linux",
+                )
+            } else {
+                (
+                    Box::new(MockNitro16Backend::new(Some(config_path.clone()))),
+                    "mock",
+                )
+            }
+        }
+    };
+
+    let backend: SharedBackend = Arc::new(Mutex::new(backend_box));
     let listener = UnixListener::bind(&socket_path)?;
+    if uid == 0 {
+        // Allow desktop user clients to reach the root daemon socket.
+        let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666));
+    }
+
     info!(
+        backend = mode_label,
+        read_only = args.read_only || (mode_label == "linux" && uid != 0),
         socket = %socket_path.display(),
         config = %config_path.display(),
-        "powerchordd started in mock simulation mode"
+        "powerchordd started"
     );
+
+    // Keep the D-Bus connection alive for the lifetime of the daemon if enabled.
+    let _dbus_conn = if !args.no_dbus && (uid == 0 || args.dbus_session) {
+        dbus_bridge::start_dbus_bridge(Arc::clone(&backend), args.dbus_session).await
+    } else {
+        if !args.no_dbus {
+            info!("root olmadığı için System D-Bus köprüsü atlandı (--dbus-session ile test edilebilir)");
+        }
+        None
+    };
 
     let ticker_backend = Arc::clone(&backend);
     let ticker = tokio::spawn(async move {

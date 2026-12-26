@@ -89,6 +89,7 @@ export interface DgpuProcess {
   name: string;
   vram_mb: number;
   note: string;
+  releasable: boolean;
 }
 
 export interface SimScenarioState {
@@ -128,6 +129,7 @@ export interface SystemSnapshot {
   sim: SimScenarioState;
   backend_name: string;
   is_mock: boolean;
+  read_only: boolean;
   tick_count: number;
 }
 

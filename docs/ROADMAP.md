@@ -15,12 +15,18 @@ Unprivileged user-space workspace with zero changes to `/sys`, `/etc`, or `/usr`
 - [x] Tauri v2 + Svelte 5 + TypeScript desktop GUI with 3 themes (`Slate Dark`, `Nitro Clean`, `Daylight`), 4 Turkish tabs, interactive SVG fan curve editor, dGPU wake-blocker table, and system tray
 - [x] Automated unit tests, clippy check, frontend typecheck/build, workspace build, and end-to-end daemon smoke test
 
-## Phase 2 — Standard Linux Power & dGPU Control
-- [ ] `amd-pstate-epp` and CPU boost sysfs writer
-- [ ] `platform_profile` integration
-- [ ] NVIDIA NVML TGP Watt cap control (`45W..140W`)
-- [ ] RTX 4060 RTD3 runtime PM watcher and process blocker inspection
-- [ ] `org.freedesktop.UPower.PowerProfiles` D-Bus bridge
+## Phase 2 — Standard Linux Power & dGPU Control (Completed)
+- [x] Phase 1 hardening fixes (`custom-protocol` standalone GUI, destroy-on-close tray WebView with 0 MB background RAM, drag draft guards, `proc.releasable` & capability-gated UI, atomic config save, root/user socket paths, hysteresis reset)
+- [x] `LinuxStandardBackend` with injectable `sysfs_root` / `proc_root` and safe automatic `read_only` mode when unprivileged
+- [x] Dynamic DMI/CPU/GPU/DRM connector discovery (`HDMI-A-2` live status)
+- [x] `amd-pstate-epp` governor-before-EPP ordering and AMD/Intel CPU boost handling
+- [x] `platform_profile` and deep power save (`pcie_aspm`, `snd_hda_intel`) integration
+- [x] System battery filtering (skips wireless headset/mouse batteries) and `current_now * voltage_now` Watt calculation
+- [x] NVIDIA RTD3 `runtime_status` guard (never calls NVML when suspended) + runtime `libloading` NVML wrapper with locked-clock fallback for mobile VBIOS
+- [x] `/proc/[pid]/fd` + NVML dGPU process watcher with safe `releasable` filtering (`SIGTERM`) and optional `allow_pcie_remove` infrastructure
+- [x] `org.freedesktop.UPower.PowerProfiles` / `net.hadess.PowerProfiles` D-Bus bridge (`zbus`) with graceful fallback when `power-profiles-daemon` is active
+- [x] `packaging/systemd/powerchordd.service` unit template
+- [x] Fake-sysfs unit tests + live unprivileged read-only hardware smoke test on Acer Nitro AN16-41
 
 ## Phase 3 — Acer Nitro 16 Kernel 7.4+ WMI/DKMS Layer
 - [ ] Safe DKMS / WMI integration verified against Kernel 7.4+

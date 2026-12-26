@@ -137,9 +137,10 @@ fn print_snapshot(snap: &SystemSnapshot) {
         snap.active_chord
     );
     println!(
-        "  Backend       : {}{}",
+        "  Backend       : {}{}{}",
         snap.backend_name,
-        if snap.is_mock { " [sim]" } else { "" }
+        if snap.is_mock { " [sim]" } else { "" },
+        if snap.read_only { " [salt-okunur]" } else { "" }
     );
     println!(
         "  CPU           : {:.1} °C  |  Yük {:.0}%  |  EPP {}  |  Boost {}",
@@ -148,10 +149,21 @@ fn print_snapshot(snap: &SystemSnapshot) {
         profile.cpu_epp,
         if profile.cpu_boost { "açık" } else { "kapalı" }
     );
-    println!(
-        "  dGPU (RTX4060): {:.1} °C  |  Yük {:.0}%  |  {}  |  TGP {}W",
-        t.gpu_temp_c, t.gpu_usage_pct, dgpu_label, profile.dgpu_tgp_limit_w
-    );
+    if t.dgpu_power_state == DgpuPowerState::D3Cold {
+        println!(
+            "  dGPU ({})  : {}  |  TGP {}W",
+            snap.device.dgpu_model, dgpu_label, profile.dgpu_tgp_limit_w
+        );
+    } else {
+        println!(
+            "  dGPU ({})  : {:.1} °C  |  Yük {:.0}%  |  {}  |  TGP {}W",
+            snap.device.dgpu_model,
+            t.gpu_temp_c,
+            t.gpu_usage_pct,
+            dgpu_label,
+            profile.dgpu_tgp_limit_w
+        );
+    }
     println!(
         "  Fanlar        : Mod {}  |  CPU {} RPM ({}%)  |  GPU {} RPM ({}%)",
         profile.fan_mode, t.cpu_fan_rpm, t.cpu_fan_pct, t.gpu_fan_rpm, t.gpu_fan_pct
@@ -164,13 +176,21 @@ fn print_snapshot(snap: &SystemSnapshot) {
         eta
     );
     println!("  Ekran Yenileme: {} Hz", t.active_refresh_hz);
-    println!(
-        "  Simülasyon    : HDMI={}  Discord={}  AC={}  Yük={}",
-        if snap.sim.hdmi_connected { "on" } else { "off" },
-        if snap.sim.discord_gpu_hog { "on" } else { "off" },
-        if snap.sim.on_ac_power { "on" } else { "off" },
-        snap.sim.workload
-    );
+    if snap.is_mock {
+        println!(
+            "  Simülasyon    : HDMI={}  Discord={}  AC={}  Yük={}",
+            if snap.sim.hdmi_connected { "on" } else { "off" },
+            if snap.sim.discord_gpu_hog { "on" } else { "off" },
+            if snap.sim.on_ac_power { "on" } else { "off" },
+            snap.sim.workload
+        );
+    } else if !snap.capabilities.dgpu_wired_outputs.is_empty() {
+        println!(
+            "  dGPU Çıkışları: {} (bağlı: {})",
+            snap.capabilities.dgpu_wired_outputs.join(", "),
+            if snap.sim.hdmi_connected { "evet" } else { "hayır" }
+        );
+    }
     if !t.dgpu_processes.is_empty() {
         println!("  dGPU Süreçleri:");
         for proc_info in &t.dgpu_processes {

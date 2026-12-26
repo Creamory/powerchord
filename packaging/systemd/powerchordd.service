@@ -1,0 +1,17 @@
+[Unit]
+Description=PowerChord Laptop Power, Fan and Hybrid dGPU Control Daemon
+After=multi-user.target dbus.service
+Conflicts=power-profiles-daemon.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/powerchordd --backend linux
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=powerchord
+ConfigurationDirectory=powerchord
+ProtectSystem=strict
+ReadWritePaths=/sys /etc/powerchord /run/powerchord
+
+[Install]
+WantedBy=multi-user.target

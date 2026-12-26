@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -6,11 +7,11 @@ use powerchord_core::{
     AutomationConfig, ChordId, ChordProfile, FanCurve, FanMode, HardwareBackend, KeyboardConfig,
     MockNitro16Backend, MockWorkload, PowerChordConfig, SystemSnapshot, ThemeId, UsbOffCharging,
 };
-use powerchord_ipc::{default_socket_path, send_request, IpcRequest, IpcResponse};
+use powerchord_ipc::{resolve_client_socket_path, send_request, IpcRequest, IpcResponse};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 /// Combined state returned to the Svelte frontend, including connection source.
 #[derive(Debug, Clone, Serialize)]
@@ -22,22 +23,39 @@ pub struct GuiStateResponse {
 
 pub struct AppState {
     embedded: Arc<Mutex<MockNitro16Backend>>,
+    window_open: Arc<AtomicBool>,
+    daemon_connected: Arc<AtomicBool>,
+    quitting: Arc<AtomicBool>,
 }
 
 impl AppState {
     fn new() -> Self {
         let config_path = PowerChordConfig::default_config_path();
         let embedded = Arc::new(Mutex::new(MockNitro16Backend::new(Some(config_path))));
+        let window_open = Arc::new(AtomicBool::new(true));
+        let daemon_connected = Arc::new(AtomicBool::new(false));
+        let quitting = Arc::new(AtomicBool::new(false));
 
         let ticker = Arc::clone(&embedded);
+        let ticker_win = Arc::clone(&window_open);
+        let ticker_daemon = Arc::clone(&daemon_connected);
         thread::spawn(move || loop {
             thread::sleep(Duration::from_secs(1));
+            // Pause embedded simulator ticks while window is destroyed or daemon is active.
+            if !ticker_win.load(Ordering::Relaxed) || ticker_daemon.load(Ordering::Relaxed) {
+                continue;
+            }
             if let Ok(mut guard) = ticker.lock() {
                 guard.tick();
             }
         });
 
-        Self { embedded }
+        Self {
+            embedded,
+            window_open,
+            daemon_connected,
+            quitting,
+        }
     }
 
     fn apply_embedded(&self, request: IpcRequest) -> Result<SystemSnapshot, String> {
@@ -78,14 +96,21 @@ impl AppState {
     }
 
     fn dispatch(&self, request: IpcRequest) -> Result<GuiStateResponse, String> {
-        let socket = default_socket_path();
+        let socket = resolve_client_socket_path();
         match send_request(&socket, &request) {
-            Ok(IpcResponse::Ok { snapshot }) => Ok(GuiStateResponse {
-                snapshot: *snapshot,
-                connection: "daemon",
-            }),
-            Ok(IpcResponse::Error { message }) => Err(message),
+            Ok(IpcResponse::Ok { snapshot }) => {
+                self.daemon_connected.store(true, Ordering::Relaxed);
+                Ok(GuiStateResponse {
+                    snapshot: *snapshot,
+                    connection: "daemon",
+                })
+            }
+            Ok(IpcResponse::Error { message }) => {
+                self.daemon_connected.store(true, Ordering::Relaxed);
+                Err(message)
+            }
             Err(_) => {
+                self.daemon_connected.store(false, Ordering::Relaxed);
                 let snapshot = self.apply_embedded(request)?;
                 Ok(GuiStateResponse {
                     snapshot,
@@ -219,10 +244,39 @@ fn set_sim_workload(
     state.dispatch(IpcRequest::SetSimWorkload { workload })
 }
 
-fn show_main_window(app: &AppHandle) {
+fn attach_window_close_handler(app: &AppHandle, window: &tauri::WebviewWindow) {
+    let win_flag = Arc::clone(&app.state::<AppState>().window_open);
+    let win_clone = window.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            // Destroy WebView instead of hiding so background tray mode uses 0 MB WebView RAM.
+            api.prevent_close();
+            win_flag.store(false, Ordering::Relaxed);
+            let _ = win_clone.destroy();
+        }
+    });
+}
+
+fn show_or_create_main_window(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.window_open.store(true, Ordering::Relaxed);
+
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
+        let _ = window.set_focus();
+        return;
+    }
+
+    if let Ok(window) =
+        WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            .title("PowerChord")
+            .inner_size(1160.0, 760.0)
+            .min_inner_size(900.0, 620.0)
+            .resizable(true)
+            .build()
+    {
+        attach_window_close_handler(app, &window);
         let _ = window.set_focus();
     }
 }
@@ -277,8 +331,11 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                         chord: ChordId::MaxLlm,
                     });
                 }
-                "show" => show_main_window(app),
-                "quit" => app.exit(0),
+                "show" => show_or_create_main_window(app),
+                "quit" => {
+                    state.quitting.store(true, Ordering::Relaxed);
+                    app.exit(0);
+                }
                 _ => {}
             }
         })
@@ -289,7 +346,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 ..
             } = event
             {
-                show_main_window(tray.app_handle());
+                show_or_create_main_window(tray.app_handle());
             }
         });
 
@@ -305,9 +362,12 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 pub fn run() {
     let app_state = AppState::new();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(app_state)
         .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                attach_window_close_handler(app.handle(), &window);
+            }
             if let Err(err) = setup_tray(app.handle()) {
                 eprintln!("PowerChord tray icon could not be initialized: {err}");
             }
@@ -333,6 +393,15 @@ pub fn run() {
             set_sim_ac_power,
             set_sim_workload,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running PowerChord Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building PowerChord Tauri application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::ExitRequested { api, .. } = event {
+            let state = app_handle.state::<AppState>();
+            if !state.quitting.load(Ordering::Relaxed) {
+                api.prevent_exit();
+            }
+        }
+    });
 }

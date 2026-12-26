@@ -27,10 +27,15 @@
 
   const profile = $derived(snapshot.config.profiles[snapshot.active_chord]);
   const meta = $derived(CHORD_META[snapshot.active_chord]);
+  const caps = $derived(snapshot.capabilities);
 
   let pendingTgp = $state(90);
+  let isAdjustingTgp = $state(false);
   $effect(() => {
-    pendingTgp = profile.dgpu_tgp_limit_w;
+    const incoming = profile.dgpu_tgp_limit_w;
+    if (!isAdjustingTgp) {
+      pendingTgp = incoming;
+    }
   });
 
   function patchProfile(partial: Partial<ChordProfile>) {
@@ -155,12 +160,33 @@
           min="45"
           max="140"
           step="5"
+          disabled={!caps.has_dgpu_tgp_control}
           value={pendingTgp}
           aria-label="RTX 4060 TGP Watt sınırı"
+          onpointerdown={() => {
+            isAdjustingTgp = true;
+          }}
+          onfocus={() => {
+            isAdjustingTgp = true;
+          }}
           oninput={(ev) => {
+            isAdjustingTgp = true;
             pendingTgp = Number((ev.currentTarget as HTMLInputElement).value);
           }}
-          onchange={() => onSetTgp(pendingTgp)}
+          onpointerup={() => {
+            isAdjustingTgp = false;
+            onSetTgp(pendingTgp);
+          }}
+          onpointercancel={() => {
+            isAdjustingTgp = false;
+          }}
+          onblur={() => {
+            isAdjustingTgp = false;
+          }}
+          onchange={() => {
+            isAdjustingTgp = false;
+            onSetTgp(pendingTgp);
+          }}
         />
         <div class="slider-ticks mono muted">
           <span>45W</span>
@@ -172,11 +198,11 @@
       </div>
 
       <div class="preset-row">
-        <button type="button" class="btn btn-sm" onclick={() => onSetTgp(60)}>60W</button>
-        <button type="button" class="btn btn-sm" onclick={() => onSetTgp(70)}>70W</button>
-        <button type="button" class="btn btn-sm" onclick={() => onSetTgp(90)}>90W (LLM)</button>
-        <button type="button" class="btn btn-sm" onclick={() => onSetTgp(115)}>115W</button>
-        <button type="button" class="btn btn-sm" onclick={() => onSetTgp(140)}>140W (Oyun)</button>
+        <button type="button" class="btn btn-sm" disabled={!caps.has_dgpu_tgp_control} onclick={() => onSetTgp(60)}>60W</button>
+        <button type="button" class="btn btn-sm" disabled={!caps.has_dgpu_tgp_control} onclick={() => onSetTgp(70)}>70W</button>
+        <button type="button" class="btn btn-sm" disabled={!caps.has_dgpu_tgp_control} onclick={() => onSetTgp(90)}>90W (LLM)</button>
+        <button type="button" class="btn btn-sm" disabled={!caps.has_dgpu_tgp_control} onclick={() => onSetTgp(115)}>115W</button>
+        <button type="button" class="btn btn-sm" disabled={!caps.has_dgpu_tgp_control} onclick={() => onSetTgp(140)}>140W (Oyun)</button>
       </div>
     </section>
   </div>
@@ -190,6 +216,7 @@
       <div class="segmented" role="group" aria-label="Fan kontrol modu">
         <button
           type="button"
+          disabled={!caps.has_independent_fans}
           aria-pressed={profile.fan_mode === "auto"}
           onclick={() => onSetFanMode("auto")}
         >
@@ -197,6 +224,7 @@
         </button>
         <button
           type="button"
+          disabled={!caps.has_independent_fans}
           aria-pressed={profile.fan_mode === "max"}
           onclick={() => onSetFanMode("max")}
         >
@@ -204,6 +232,7 @@
         </button>
         <button
           type="button"
+          disabled={!caps.has_custom_fan_curve}
           aria-pressed={profile.fan_mode === "custom"}
           onclick={() => onSetFanMode("custom")}
         >
@@ -212,12 +241,19 @@
       </div>
     </div>
 
+    {#if !caps.has_independent_fans || !caps.has_custom_fan_curve}
+      <p class="muted small cap-note">
+        Bu özellik Faz 3 Acer WMI sürücüsüyle veya desteklenen donanımda aktifleşir.
+      </p>
+    {/if}
+
     <div class="grid-2 curve-grid">
       <FanCurveEditor
         title="CPU Fan Eğrisi (Ryzen 7 7840HS)"
         curve={profile.cpu_fan_curve}
         currentTemp={snapshot.telemetry.cpu_temp_c}
         accentColor="var(--accent)"
+        disabled={!caps.has_custom_fan_curve}
         onchange={(nextCpu) => onSetFanCurves(nextCpu, profile.gpu_fan_curve)}
       />
       <FanCurveEditor
@@ -225,6 +261,7 @@
         curve={profile.gpu_fan_curve}
         currentTemp={snapshot.telemetry.gpu_temp_c}
         accentColor="var(--good)"
+        disabled={!caps.has_custom_fan_curve}
         onchange={(nextGpu) => onSetFanCurves(profile.cpu_fan_curve, nextGpu)}
       />
     </div>
@@ -321,5 +358,9 @@
 
   .curve-grid {
     margin-top: 4px;
+  }
+
+  .cap-note {
+    margin: -6px 0 12px;
   }
 </style>

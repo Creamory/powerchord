@@ -1,0 +1,1296 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use crate::backend::{CoreError, HardwareBackend};
+use crate::chord::{ChordId, ChordProfile, CpuEpp, DgpuPolicy, FanMode, PlatformProfile};
+use crate::config::{AutomationConfig, KeyboardConfig, PowerChordConfig, ThemeId, UsbOffCharging};
+use crate::device::{DeviceCapabilities, DeviceInfo};
+use crate::fan::{FanCurve, FanCurveState};
+use crate::mock::{MAX_USER_TGP_W, MIN_USER_TGP_W};
+use crate::nvml::{NvmlClient, NvmlTelemetry};
+use crate::telemetry::{
+    DgpuPowerState, DgpuProcess, MockWorkload, SimScenarioState, SystemSnapshot, TelemetrySnapshot,
+};
+
+const NON_RELEASABLE_PROCESS_NAMES: &[&str] = &[
+    "kwin_wayland",
+    "xorg",
+    "xwayland",
+    "gnome-shell",
+    "hyprland",
+    "sway",
+    "nvidia-powerd",
+    "systemd",
+];
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CpuStatTotals {
+    total: u64,
+    idle: u64,
+}
+
+#[derive(Debug, Clone)]
+struct BatteryReading {
+    pct: f32,
+    power_w: f32,
+    estimated_hours_remaining: Option<f32>,
+    design_wh: f32,
+    on_ac_power: bool,
+}
+
+/// Standard Linux hardware backend reading/writing sysfs, procfs, and dynamic NVML.
+///
+/// Works safely in `read_only` mode when unprivileged (`uid != 0`) or explicitly requested.
+/// Accepts injectable `sysfs_root` and `proc_root` for deterministic unit testing.
+pub struct LinuxStandardBackend {
+    sysfs_root: PathBuf,
+    proc_root: PathBuf,
+    config_path: Option<PathBuf>,
+    config: PowerChordConfig,
+    read_only: bool,
+    enable_nvml: bool,
+    device: DeviceInfo,
+    capabilities: DeviceCapabilities,
+    dgpu_bdf: Option<String>,
+    dgpu_audio_bdf: Option<String>,
+    dgpu_card_name: Option<String>,
+    nvml: Option<NvmlClient>,
+    nvml_load_attempted: bool,
+    prev_cpu_stat: Option<CpuStatTotals>,
+    cpu_curve_state: FanCurveState,
+    gpu_curve_state: FanCurveState,
+    telemetry: TelemetrySnapshot,
+    last_note: Option<String>,
+    tick_count: u64,
+}
+
+impl LinuxStandardBackend {
+    /// Creates a backend targeting real `/sys` and `/proc`.
+    /// Automatically enforces `read_only = true` if the current process is not root (`uid != 0`).
+    pub fn new(config_path: Option<PathBuf>, requested_read_only: bool) -> Self {
+        let uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000);
+        let read_only = requested_read_only || uid != 0;
+        Self::with_roots(
+            PathBuf::from("/sys"),
+            PathBuf::from("/proc"),
+            config_path,
+            read_only,
+            true,
+        )
+    }
+
+    /// Creates a backend with explicit sysfs/procfs roots (used by fake-tree unit tests).
+    pub fn with_roots(
+        sysfs_root: PathBuf,
+        proc_root: PathBuf,
+        config_path: Option<PathBuf>,
+        read_only: bool,
+        enable_nvml: bool,
+    ) -> Self {
+        let config = match &config_path {
+            Some(path) => PowerChordConfig::load_from_path(path).unwrap_or_default(),
+            None => PowerChordConfig::default(),
+        };
+
+        let discovery = discover_hardware(&sysfs_root, &proc_root);
+
+        let initial_telemetry = TelemetrySnapshot {
+            cpu_temp_c: 0.0,
+            gpu_temp_c: 0.0,
+            cpu_usage_pct: 0.0,
+            gpu_usage_pct: 0.0,
+            cpu_fan_rpm: 0,
+            gpu_fan_rpm: 0,
+            cpu_fan_pct: 0,
+            gpu_fan_pct: 0,
+            dgpu_power_state: DgpuPowerState::D3Cold,
+            dgpu_power_w: 0.0,
+            dgpu_wake_reasons: Vec::new(),
+            dgpu_processes: Vec::new(),
+            battery_pct: 0.0,
+            battery_power_w: 0.0,
+            estimated_hours_remaining: None,
+            on_ac_power: true,
+            active_refresh_hz: config.active_profile().display_refresh_hz,
+            warnings: Vec::new(),
+        };
+
+        let mut backend = Self {
+            sysfs_root,
+            proc_root,
+            config_path,
+            config,
+            read_only,
+            enable_nvml,
+            device: discovery.device,
+            capabilities: discovery.capabilities,
+            dgpu_bdf: discovery.dgpu_bdf,
+            dgpu_audio_bdf: discovery.dgpu_audio_bdf,
+            dgpu_card_name: discovery.dgpu_card_name,
+            nvml: None,
+            nvml_load_attempted: false,
+            prev_cpu_stat: None,
+            cpu_curve_state: FanCurveState::new(),
+            gpu_curve_state: FanCurveState::new(),
+            telemetry: initial_telemetry,
+            last_note: None,
+            tick_count: 0,
+        };
+
+        backend.prev_cpu_stat = read_cpu_stat(&backend.proc_root);
+        backend.refresh_telemetry();
+        backend
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn last_note(&self) -> Option<&str> {
+        self.last_note.as_deref()
+    }
+
+    fn persist_config(&self) {
+        if let Some(path) = &self.config_path {
+            let _ = self.config.save_to_path(path);
+        }
+    }
+
+    fn ensure_nvml(&mut self) -> Option<&NvmlClient> {
+        if !self.enable_nvml {
+            return None;
+        }
+        if !self.nvml_load_attempted {
+            self.nvml_load_attempted = true;
+            self.nvml = NvmlClient::try_load();
+        }
+        self.nvml.as_ref()
+    }
+
+    fn write_sysfs_best_effort(&self, path: &Path, value: &str) {
+        if self.read_only || !path.exists() {
+            return;
+        }
+        let _ = fs::write(path, format!("{value}\n"));
+    }
+
+    fn read_dgpu_runtime_status(&self) -> Option<String> {
+        let bdf = self.dgpu_bdf.as_deref()?;
+        let path = self
+            .sysfs_root
+            .join("bus/pci/devices")
+            .join(bdf)
+            .join("power/runtime_status");
+        read_trimmed(&path)
+    }
+
+    fn connected_dgpu_outputs(&self) -> Vec<String> {
+        let Some(card_name) = self.dgpu_card_name.as_deref() else {
+            return Vec::new();
+        };
+        let drm_dir = self.sysfs_root.join("class/drm");
+        let Ok(entries) = fs::read_dir(drm_dir) else {
+            return Vec::new();
+        };
+        let prefix = format!("{card_name}-");
+        let mut connected = Vec::new();
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if let Some(conn) = fname.strip_prefix(&prefix) {
+                if let Some(status) = read_trimmed(&entry.path().join("status")) {
+                    if status == "connected" {
+                        connected.push(conn.to_string());
+                    }
+                }
+            }
+        }
+        connected.sort();
+        connected
+    }
+
+    fn scan_proc_nvidia_processes(&self) -> Vec<DgpuProcess> {
+        let Ok(entries) = fs::read_dir(&self.proc_root) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for entry in entries.flatten() {
+            let pid_str = entry.file_name().to_string_lossy().into_owned();
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            let fd_dir = entry.path().join("fd");
+            let Ok(fds) = fs::read_dir(fd_dir) else {
+                continue;
+            };
+            let mut uses_nvidia = false;
+            for fd in fds.flatten() {
+                if let Ok(target) = fs::read_link(fd.path()) {
+                    if target.to_string_lossy().starts_with("/dev/nvidia") {
+                        uses_nvidia = true;
+                        break;
+                    }
+                }
+            }
+            if !uses_nvidia {
+                continue;
+            }
+            let name =
+                read_trimmed(&entry.path().join("comm")).unwrap_or_else(|| format!("pid-{pid}"));
+            let releasable = is_releasable_process(&name);
+            found.push(DgpuProcess {
+                pid,
+                name,
+                vram_mb: 0,
+                note: if releasable {
+                    "Kullanıcı uygulaması (/dev/nvidia*)".to_string()
+                } else {
+                    "Sistem / masaüstü bileşeni".to_string()
+                },
+                releasable,
+            });
+        }
+        found
+    }
+
+    fn merge_dgpu_processes(&self, nvml_telemetry: Option<&NvmlTelemetry>) -> Vec<DgpuProcess> {
+        let mut by_pid: BTreeMap<u32, DgpuProcess> = BTreeMap::new();
+        for proc_info in self.scan_proc_nvidia_processes() {
+            by_pid.insert(proc_info.pid, proc_info);
+        }
+        if let Some(tel) = nvml_telemetry {
+            for (pid, vram_mb) in &tel.processes {
+                if let Some(existing) = by_pid.get_mut(pid) {
+                    existing.vram_mb = existing.vram_mb.max(*vram_mb);
+                } else {
+                    let name = read_trimmed(&self.proc_root.join(pid.to_string()).join("comm"))
+                        .unwrap_or_else(|| format!("pid-{pid}"));
+                    let releasable = is_releasable_process(&name);
+                    by_pid.insert(
+                        *pid,
+                        DgpuProcess {
+                            pid: *pid,
+                            name,
+                            vram_mb: *vram_mb,
+                            note: if releasable {
+                                "NVML GPU süreci".to_string()
+                            } else {
+                                "Sistem / masaüstü bileşeni".to_string()
+                            },
+                            releasable,
+                        },
+                    );
+                }
+            }
+        }
+        by_pid.into_values().collect()
+    }
+
+    fn apply_cpu_epp(&self, epp: CpuEpp) {
+        if self.read_only {
+            return;
+        }
+        let cpu_root = self.sysfs_root.join("devices/system/cpu");
+        let Ok(entries) = fs::read_dir(cpu_root) else {
+            return;
+        };
+
+        // AMD `amd-pstate-epp` kernel rule:
+        // - For `performance`: write governor `performance` then EPP `performance`.
+        // - For all other EPP targets: ALWAYS write governor `powersave` FIRST,
+        //   otherwise writing EPP fails with EINVAL/EBUSY.
+        let (target_gov, target_epp) = match epp {
+            CpuEpp::Performance => ("performance", "performance"),
+            CpuEpp::Power => ("powersave", "power"),
+            CpuEpp::BalancePower => ("powersave", "balance_power"),
+            CpuEpp::BalancePerformance => ("powersave", "balance_performance"),
+        };
+
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("cpu") || !name[3..].chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let cpufreq = entry.path().join("cpufreq");
+            let gov_path = cpufreq.join("scaling_governor");
+            let epp_path = cpufreq.join("energy_performance_preference");
+            if gov_path.exists() {
+                self.write_sysfs_best_effort(&gov_path, target_gov);
+            }
+            if epp_path.exists() {
+                self.write_sysfs_best_effort(&epp_path, target_epp);
+            }
+        }
+    }
+
+    fn apply_cpu_boost(&self, enabled: bool) {
+        if self.read_only {
+            return;
+        }
+        let amd_boost = self.sysfs_root.join("devices/system/cpu/cpufreq/boost");
+        if amd_boost.exists() {
+            self.write_sysfs_best_effort(&amd_boost, if enabled { "1" } else { "0" });
+        }
+        let intel_no_turbo = self
+            .sysfs_root
+            .join("devices/system/cpu/intel_pstate/no_turbo");
+        if intel_no_turbo.exists() {
+            // Intel `no_turbo` is inverted: 0 enables turbo, 1 disables turbo.
+            self.write_sysfs_best_effort(&intel_no_turbo, if enabled { "0" } else { "1" });
+        }
+    }
+
+    fn apply_platform_profile(&self, profile: PlatformProfile) {
+        if self.read_only {
+            return;
+        }
+        let choices_path = self.sysfs_root.join("firmware/acpi/platform_profile_choices");
+        let target_path = self.sysfs_root.join("firmware/acpi/platform_profile");
+        if !target_path.exists() {
+            return;
+        }
+        let desired = profile.to_string();
+        if let Some(choices_raw) = read_trimmed(&choices_path) {
+            let choices: Vec<&str> = choices_raw.split_whitespace().collect();
+            if !choices.is_empty() && !choices.contains(&desired.as_str()) {
+                return;
+            }
+        }
+        self.write_sysfs_best_effort(&target_path, &desired);
+    }
+
+    fn apply_deep_power_save(&self, enabled: bool) {
+        if self.read_only {
+            return;
+        }
+        let aspm_path = self.sysfs_root.join("module/pcie_aspm/parameters/policy");
+        if let Some(raw) = read_trimmed(&aspm_path) {
+            let cleaned: Vec<String> = raw
+                .split_whitespace()
+                .map(|s| s.trim_matches(|c| c == '[' || c == ']').to_string())
+                .collect();
+            let choice = if enabled {
+                if cleaned.iter().any(|c| c == "powersupersave") {
+                    Some("powersupersave")
+                } else if cleaned.iter().any(|c| c == "powersave") {
+                    Some("powersave")
+                } else {
+                    None
+                }
+            } else if cleaned.iter().any(|c| c == "default") {
+                Some("default")
+            } else {
+                None
+            };
+            if let Some(val) = choice {
+                self.write_sysfs_best_effort(&aspm_path, val);
+            }
+        }
+
+        let snd_path = self
+            .sysfs_root
+            .join("module/snd_hda_intel/parameters/power_save");
+        self.write_sysfs_best_effort(&snd_path, if enabled { "1" } else { "0" });
+    }
+
+    fn apply_dgpu_policy(&mut self, profile: &ChordProfile) {
+        if self.read_only {
+            return;
+        }
+        let Some(bdf) = self.dgpu_bdf.clone() else {
+            return;
+        };
+
+        let pci_dir = self.sysfs_root.join("bus/pci/devices").join(&bdf);
+        match profile.dgpu_policy {
+            DgpuPolicy::Sleep => {
+                if pci_dir.exists() {
+                    self.write_sysfs_best_effort(&pci_dir.join("power/control"), "auto");
+                }
+                if let Some(audio_bdf) = &self.dgpu_audio_bdf {
+                    let audio_dir = self.sysfs_root.join("bus/pci/devices").join(audio_bdf);
+                    self.write_sysfs_best_effort(&audio_dir.join("power/control"), "auto");
+                }
+                if self.config.allow_pcie_remove
+                    && pci_dir.exists()
+                    && self.connected_dgpu_outputs().is_empty()
+                    && self.scan_proc_nvidia_processes().is_empty()
+                    && read_trimmed(&pci_dir.join("power/runtime_status")).as_deref()
+                        != Some("suspended")
+                {
+                    self.write_sysfs_best_effort(&pci_dir.join("remove"), "1");
+                }
+            }
+            DgpuPolicy::OnDemand => {
+                if !pci_dir.exists() && self.config.allow_pcie_remove {
+                    self.write_sysfs_best_effort(&self.sysfs_root.join("bus/pci/rescan"), "1");
+                }
+                if pci_dir.exists() {
+                    self.write_sysfs_best_effort(&pci_dir.join("power/control"), "auto");
+                }
+            }
+            DgpuPolicy::Active => {
+                if !pci_dir.exists() && self.config.allow_pcie_remove {
+                    self.write_sysfs_best_effort(&self.sysfs_root.join("bus/pci/rescan"), "1");
+                }
+                if pci_dir.exists() {
+                    self.write_sysfs_best_effort(&pci_dir.join("power/control"), "on");
+                    if self.enable_nvml
+                        && read_trimmed(&pci_dir.join("power/runtime_status")).as_deref()
+                            == Some("active")
+                    {
+                        if let Some(nvml) = self.ensure_nvml() {
+                            match nvml.set_power_limit_or_clocks(&bdf, profile.dgpu_tgp_limit_w) {
+                                Ok(outcome) => {
+                                    self.last_note = Some(format!("NVML uygulandı: {outcome:?}"));
+                                }
+                                Err(err) => {
+                                    self.last_note = Some(format!("NVML uyarısı: {err}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_active_profile(&mut self) {
+        let profile = self.config.active_profile().clone();
+        if self.read_only {
+            self.last_note = Some(
+                "Salt-okunur mod aktif: profil bellekte güncellendi, /sys yazımı yapılmadı"
+                    .to_string(),
+            );
+            return;
+        }
+        self.apply_cpu_epp(profile.cpu_epp);
+        self.apply_cpu_boost(profile.cpu_boost);
+        self.apply_platform_profile(profile.platform_profile);
+        self.apply_deep_power_save(profile.deep_power_save);
+        self.apply_dgpu_policy(&profile);
+    }
+
+    fn refresh_telemetry(&mut self) {
+        let current_cpu = read_cpu_stat(&self.proc_root);
+        let cpu_usage_pct = match (self.prev_cpu_stat, current_cpu) {
+            (Some(prev), Some(curr)) => {
+                let d_total = curr.total.saturating_sub(prev.total);
+                let d_idle = curr.idle.saturating_sub(prev.idle);
+                if d_total > 0 {
+                    (((d_total.saturating_sub(d_idle)) as f32 / d_total as f32) * 100.0)
+                        .clamp(0.0, 100.0)
+                } else {
+                    self.telemetry.cpu_usage_pct
+                }
+            }
+            _ => 0.0,
+        };
+        if current_cpu.is_some() {
+            self.prev_cpu_stat = current_cpu;
+        }
+
+        let (cpu_temp_c, fan_rpms) = read_hwmon_cpu_and_fans(&self.sysfs_root);
+        let cpu_fan_rpm = fan_rpms.first().copied().unwrap_or(0);
+        let gpu_fan_rpm = fan_rpms.get(1).copied().unwrap_or(0);
+        let cpu_fan_pct = ((cpu_fan_rpm as f32 / 5400.0) * 100.0).round().clamp(0.0, 100.0) as u8;
+        let gpu_fan_pct = ((gpu_fan_rpm as f32 / 5400.0) * 100.0).round().clamp(0.0, 100.0) as u8;
+
+        let battery = read_battery_and_ac(&self.sysfs_root);
+        if battery.design_wh > 1.0 {
+            self.device.battery_design_wh = (battery.design_wh * 10.0).round() / 10.0;
+        }
+
+        let connected_outputs = self.connected_dgpu_outputs();
+        let mut dgpu_wake_reasons = Vec::new();
+        let mut warnings = Vec::new();
+
+        for output in &connected_outputs {
+            dgpu_wake_reasons.push(format!("{output} çıkışı doğrudan dGPU hattına bağlı"));
+            if self.config.active_chord == ChordId::Low {
+                warnings.push(format!(
+                    "{output} takılı olduğu için RTX 4060 uyuyamaz (D3cold engellendi)."
+                ));
+            } else {
+                warnings.push(format!("{output} bağlantısı dGPU çıkışını aktif tutuyor."));
+            }
+        }
+
+        // GOLDEN RULE: Check runtime_status FIRST. Never call NVML when suspended!
+        let runtime_status = self.read_dgpu_runtime_status();
+        let (dgpu_power_state, gpu_temp_c, gpu_usage_pct, dgpu_power_w, dgpu_processes) =
+            match runtime_status.as_deref() {
+                Some("active") => {
+                    let nvml_tel = if self.enable_nvml {
+                        if let Some(bdf) = self.dgpu_bdf.clone() {
+                            self.ensure_nvml().and_then(|n| n.query_telemetry(&bdf))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ref tel) = nvml_tel {
+                        if let Some(ref name) = tel.name {
+                            self.device.dgpu_model = name.clone();
+                        }
+                        if let Some(min_w) = tel.min_power_limit_w {
+                            self.device.dgpu_min_tgp_w = min_w;
+                        }
+                        if let Some(max_w) = tel.max_power_limit_w {
+                            self.device.dgpu_max_tgp_w = max_w;
+                        }
+                    }
+                    let processes = self.merge_dgpu_processes(nvml_tel.as_ref());
+                    for proc_info in &processes {
+                        dgpu_wake_reasons.push(format!(
+                            "{} (PID {}, {} MB VRAM) dGPU'yu açık tutuyor",
+                            proc_info.name, proc_info.pid, proc_info.vram_mb
+                        ));
+                    }
+                    let (t, u, w) = match nvml_tel {
+                        Some(tel) => (tel.temp_c, tel.gpu_usage_pct, tel.power_w),
+                        None => (0.0, 0.0, 0.0),
+                    };
+                    (DgpuPowerState::D0Active, t, u, w, processes)
+                }
+                // "suspended", missing PCI device (removed), or no dGPU -> D3Cold, ZERO NVML calls.
+                _ => (DgpuPowerState::D3Cold, 0.0, 0.0, 0.0, Vec::new()),
+            };
+
+        if self.read_only {
+            warnings.push(
+                "Salt-okunur kullanıcı modu: gerçek donanım sensörleri okunuyor, yazma işlemleri devre dışı."
+                    .to_string(),
+            );
+        }
+
+        self.telemetry = TelemetrySnapshot {
+            cpu_temp_c: (cpu_temp_c * 10.0).round() / 10.0,
+            gpu_temp_c: (gpu_temp_c * 10.0).round() / 10.0,
+            cpu_usage_pct: (cpu_usage_pct * 10.0).round() / 10.0,
+            gpu_usage_pct: (gpu_usage_pct * 10.0).round() / 10.0,
+            cpu_fan_rpm,
+            gpu_fan_rpm,
+            cpu_fan_pct,
+            gpu_fan_pct,
+            dgpu_power_state,
+            dgpu_power_w: (dgpu_power_w * 10.0).round() / 10.0,
+            dgpu_wake_reasons,
+            dgpu_processes,
+            battery_pct: (battery.pct * 10.0).round() / 10.0,
+            battery_power_w: (battery.power_w * 10.0).round() / 10.0,
+            estimated_hours_remaining: battery
+                .estimated_hours_remaining
+                .map(|h| (h * 10.0).round() / 10.0),
+            on_ac_power: battery.on_ac_power,
+            active_refresh_hz: self.config.active_profile().display_refresh_hz,
+            warnings,
+        };
+    }
+}
+
+struct DiscoveredHardware {
+    device: DeviceInfo,
+    capabilities: DeviceCapabilities,
+    dgpu_bdf: Option<String>,
+    dgpu_audio_bdf: Option<String>,
+    dgpu_card_name: Option<String>,
+}
+
+fn discover_hardware(sysfs_root: &Path, proc_root: &Path) -> DiscoveredHardware {
+    let vendor = read_trimmed(&sysfs_root.join("class/dmi/id/sys_vendor"))
+        .unwrap_or_else(|| "Linux".to_string());
+    let model = read_trimmed(&sysfs_root.join("class/dmi/id/product_name"))
+        .unwrap_or_else(|| "Laptop".to_string());
+    let cpu_model =
+        read_cpu_model(proc_root).unwrap_or_else(|| "Unknown CPU".to_string());
+
+    let mut igpu_model = "Entegre Grafik".to_string();
+    let mut dgpu_bdf: Option<String> = None;
+    let mut dgpu_card_name: Option<String> = None;
+    let mut dgpu_model = "Harici GPU Bulunamadı".to_string();
+
+    if let Ok(entries) = fs::read_dir(sysfs_root.join("class/drm")) {
+        let mut cards: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("card") && !name.contains('-') {
+                    Some((name, e.path()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        cards.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut amd_cards = Vec::new();
+        for (card_name, card_path) in cards {
+            let dev_link = card_path.join("device");
+            let dev_vendor = read_trimmed(&dev_link.join("vendor")).unwrap_or_default();
+            let bdf = fs::canonicalize(&dev_link)
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+
+            match dev_vendor.to_ascii_lowercase().as_str() {
+                "0x10de" => {
+                    dgpu_bdf = bdf;
+                    dgpu_card_name = Some(card_name);
+                    dgpu_model = "NVIDIA Discrete GPU".to_string();
+                }
+                "0x1002" => {
+                    amd_cards.push((card_name, bdf));
+                }
+                "0x8086" => {
+                    igpu_model = "Intel Integrated Graphics".to_string();
+                }
+                _ => {}
+            }
+        }
+
+        if !amd_cards.is_empty() {
+            igpu_model = "AMD Radeon Graphics".to_string();
+            if dgpu_bdf.is_none() && amd_cards.len() > 1 {
+                let (name, bdf) = amd_cards.remove(1);
+                dgpu_card_name = Some(name);
+                dgpu_bdf = bdf;
+                dgpu_model = "AMD Discrete GPU".to_string();
+            }
+        }
+    }
+
+    let dgpu_audio_bdf = dgpu_bdf.as_ref().and_then(|bdf| {
+        if let Some(prefix) = bdf.strip_suffix(".0") {
+            let audio = format!("{prefix}.1");
+            if sysfs_root.join("bus/pci/devices").join(&audio).exists() {
+                return Some(audio);
+            }
+        }
+        None
+    });
+
+    let mut dgpu_wired_outputs = Vec::new();
+    if let Some(ref card_name) = dgpu_card_name {
+        let prefix = format!("{card_name}-");
+        if let Ok(entries) = fs::read_dir(sysfs_root.join("class/drm")) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                if let Some(conn) = fname.strip_prefix(&prefix) {
+                    dgpu_wired_outputs.push(conn.to_string());
+                }
+            }
+        }
+        dgpu_wired_outputs.sort();
+    }
+
+    let has_dgpu = dgpu_bdf.is_some();
+    let (_, fan_rpms) = read_hwmon_cpu_and_fans(sysfs_root);
+    let _has_fans = !fan_rpms.is_empty();
+
+    DiscoveredHardware {
+        device: DeviceInfo {
+            vendor,
+            model,
+            cpu_model,
+            igpu_model,
+            dgpu_model,
+            dgpu_min_tgp_w: if has_dgpu { 45 } else { 0 },
+            dgpu_max_tgp_w: if has_dgpu { 140 } else { 0 },
+            battery_design_wh: 90.0,
+        },
+        capabilities: DeviceCapabilities {
+            has_dgpu,
+            has_dgpu_tgp_control: has_dgpu,
+            dgpu_wired_outputs,
+            // Phase 3 Acer WMI unlocks hardware fan curves, battery limit, RGB, USB charging, overdrive & boot sound.
+            has_independent_fans: false,
+            has_custom_fan_curve: false,
+            has_battery_charge_limit: false,
+            has_four_zone_rgb: false,
+            has_usb_off_charging: false,
+            has_lcd_overdrive: false,
+            has_boot_sound: false,
+            has_display_hz_control: false,
+        },
+        dgpu_bdf,
+        dgpu_audio_bdf,
+        dgpu_card_name,
+    }
+}
+
+fn is_releasable_process(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    !NON_RELEASABLE_PROCESS_NAMES
+        .iter()
+        .any(|blocked| lower == *blocked || lower.starts_with(blocked))
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+fn read_u64(path: &Path) -> Option<u64> {
+    read_trimmed(path)?.parse::<u64>().ok()
+}
+
+fn read_i64(path: &Path) -> Option<i64> {
+    read_trimmed(path)?.parse::<i64>().ok()
+}
+
+fn read_cpu_model(proc_root: &Path) -> Option<String> {
+    let content = fs::read_to_string(proc_root.join("cpuinfo")).ok()?;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("model name") {
+            if let Some((_, val)) = rest.split_once(':') {
+                return Some(val.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_cpu_stat(proc_root: &Path) -> Option<CpuStatTotals> {
+    let content = fs::read_to_string(proc_root.join("stat")).ok()?;
+    let line = content.lines().find(|l| l.starts_with("cpu "))?;
+    let fields: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+    if fields.len() < 4 {
+        return None;
+    }
+    let total: u64 = fields.iter().sum();
+    let idle = fields[3].saturating_add(fields.get(4).copied().unwrap_or(0));
+    Some(CpuStatTotals { total, idle })
+}
+
+fn read_hwmon_cpu_and_fans(sysfs_root: &Path) -> (f32, Vec<u16>) {
+    let hwmon_dir = sysfs_root.join("class/hwmon");
+    let Ok(entries) = fs::read_dir(hwmon_dir) else {
+        return (0.0, Vec::new());
+    };
+
+    let priority = ["k10temp", "zenpower", "coretemp", "acpitz"];
+    let mut best_rank = usize::MAX;
+    let mut best_temp = 0.0_f32;
+    let mut fans = Vec::new();
+
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let name = read_trimmed(&dir.join("name")).unwrap_or_default();
+        if let Some(rank) = priority.iter().position(|p| *p == name) {
+            if rank < best_rank {
+                if let Some(milli) = read_i64(&dir.join("temp1_input")) {
+                    best_rank = rank;
+                    best_temp = (milli as f32 / 1000.0).max(0.0);
+                }
+            }
+        }
+
+        if let Ok(files) = fs::read_dir(&dir) {
+            let mut local_fans: Vec<(String, u16)> = files
+                .flatten()
+                .filter_map(|f| {
+                    let fname = f.file_name().to_string_lossy().into_owned();
+                    if fname.starts_with("fan") && fname.ends_with("_input") {
+                        read_u64(&f.path()).map(|v| (fname, v.min(u16::MAX as u64) as u16))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            local_fans.sort_by(|a, b| a.0.cmp(&b.0));
+            if fans.is_empty() && !local_fans.is_empty() {
+                fans = local_fans.into_iter().map(|(_, rpm)| rpm).collect();
+            }
+        }
+    }
+
+    (best_temp, fans)
+}
+
+fn read_battery_and_ac(sysfs_root: &Path) -> BatteryReading {
+    let ps_dir = sysfs_root.join("class/power_supply");
+    let Ok(entries) = fs::read_dir(ps_dir) else {
+        return BatteryReading {
+            pct: 100.0,
+            power_w: 0.0,
+            estimated_hours_remaining: None,
+            design_wh: 90.0,
+            on_ac_power: true,
+        };
+    };
+
+    let mut on_ac_power = false;
+    let mut saw_mains = false;
+    let mut best_battery: Option<(i32, PathBuf)> = None;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = read_trimmed(&path.join("type")).unwrap_or_default();
+
+        if kind == "Mains" {
+            saw_mains = true;
+            if read_u64(&path.join("online")) == Some(1) {
+                on_ac_power = true;
+            }
+            continue;
+        }
+
+        if kind == "Battery" {
+            // Filter out wireless peripherals (e.g. steelseries_headset_battery_*, hid-*).
+            let scope = read_trimmed(&path.join("scope"));
+            if let Some(ref sc) = scope {
+                if sc != "System" {
+                    continue;
+                }
+            }
+            let priority = if name.starts_with("BAT") || name.starts_with("CMB") {
+                0
+            } else {
+                1
+            };
+            if best_battery.as_ref().is_none_or(|(p, _)| priority < *p) {
+                best_battery = Some((priority, path));
+            }
+        }
+    }
+
+    let Some((_, bat_path)) = best_battery else {
+        return BatteryReading {
+            pct: 100.0,
+            power_w: 0.0,
+            estimated_hours_remaining: None,
+            design_wh: 90.0,
+            on_ac_power: if saw_mains { on_ac_power } else { true },
+        };
+    };
+
+    let status = read_trimmed(&bat_path.join("status")).unwrap_or_default();
+    if !saw_mains {
+        on_ac_power = status != "Discharging";
+    }
+
+    let pct = read_u64(&bat_path.join("capacity"))
+        .map(|c| c.min(100) as f32)
+        .unwrap_or(0.0);
+
+    let voltage_uv = read_u64(&bat_path.join("voltage_now")).unwrap_or(0);
+    let voltage_design_uv = read_u64(&bat_path.join("voltage_min_design"))
+        .filter(|&v| v > 0)
+        .unwrap_or(voltage_uv);
+
+    let power_w = if let Some(pw_uw) = read_u64(&bat_path.join("power_now")) {
+        pw_uw as f32 / 1_000_000.0
+    } else if let Some(curr_ua) = read_i64(&bat_path.join("current_now")) {
+        (curr_ua.unsigned_abs() as f64 * voltage_uv as f64 / 1_000_000_000_000.0) as f32
+    } else {
+        0.0
+    };
+
+    let remaining_wh = if let Some(en_uwh) = read_u64(&bat_path.join("energy_now")) {
+        en_uwh as f32 / 1_000_000.0
+    } else if let Some(ch_uah) = read_u64(&bat_path.join("charge_now")) {
+        (ch_uah as f64 * voltage_uv as f64 / 1_000_000_000_000.0) as f32
+    } else {
+        0.0
+    };
+
+    let design_wh = if let Some(en_uwh) = read_u64(&bat_path.join("energy_full_design")) {
+        en_uwh as f32 / 1_000_000.0
+    } else if let Some(ch_uah) = read_u64(&bat_path.join("charge_full_design")) {
+        (ch_uah as f64 * voltage_design_uv as f64 / 1_000_000_000_000.0) as f32
+    } else {
+        90.0
+    };
+
+    let estimated_hours_remaining = if status == "Discharging" && power_w > 0.5 && remaining_wh > 0.0
+    {
+        Some((remaining_wh / power_w).clamp(0.1, 24.0))
+    } else {
+        None
+    };
+
+    BatteryReading {
+        pct,
+        power_w,
+        estimated_hours_remaining,
+        design_wh,
+        on_ac_power,
+    }
+}
+
+impl HardwareBackend for LinuxStandardBackend {
+    fn device_info(&self) -> &DeviceInfo {
+        &self.device
+    }
+
+    fn capabilities(&self) -> &DeviceCapabilities {
+        &self.capabilities
+    }
+
+    fn snapshot(&self) -> SystemSnapshot {
+        SystemSnapshot {
+            device: self.device.clone(),
+            capabilities: self.capabilities.clone(),
+            config: self.config.clone(),
+            active_chord: self.config.active_chord,
+            telemetry: self.telemetry.clone(),
+            sim: SimScenarioState {
+                hdmi_connected: !self.connected_dgpu_outputs().is_empty(),
+                discord_gpu_hog: false,
+                on_ac_power: self.telemetry.on_ac_power,
+                workload: MockWorkload::Idle,
+            },
+            backend_name: "LinuxStandardBackend".to_string(),
+            is_mock: false,
+            read_only: self.read_only,
+            tick_count: self.tick_count,
+        }
+    }
+
+    fn tick(&mut self) {
+        self.tick_count += 1;
+        self.refresh_telemetry();
+    }
+
+    fn set_chord(&mut self, chord: ChordId) -> Result<(), CoreError> {
+        self.config.active_chord = chord;
+        self.cpu_curve_state.reset();
+        self.gpu_curve_state.reset();
+        self.persist_config();
+        self.apply_active_profile();
+        self.refresh_telemetry();
+        Ok(())
+    }
+
+    fn set_fan_mode(&mut self, mode: FanMode) -> Result<(), CoreError> {
+        self.config.active_profile_mut().fan_mode = mode;
+        self.cpu_curve_state.reset();
+        self.gpu_curve_state.reset();
+        self.persist_config();
+        Ok(())
+    }
+
+    fn set_dgpu_tgp_limit(&mut self, watts: u16) -> Result<(), CoreError> {
+        if !(MIN_USER_TGP_W..=MAX_USER_TGP_W).contains(&watts) {
+            return Err(CoreError::InvalidParameter(format!(
+                "TGP limit must be between {MIN_USER_TGP_W}W and {MAX_USER_TGP_W}W"
+            )));
+        }
+        self.config.active_profile_mut().dgpu_tgp_limit_w = watts;
+        self.persist_config();
+        if !self.read_only {
+            if let Some(bdf) = self.dgpu_bdf.clone() {
+                if self.read_dgpu_runtime_status().as_deref() == Some("active") {
+                    if let Some(nvml) = self.ensure_nvml() {
+                        match nvml.set_power_limit_or_clocks(&bdf, watts) {
+                            Ok(outcome) => {
+                                self.last_note = Some(format!("NVML uygulandı: {outcome:?}"));
+                            }
+                            Err(err) => {
+                                self.last_note = Some(format!("NVML uyarısı: {err}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn update_chord_profile(&mut self, mut profile: ChordProfile) -> Result<(), CoreError> {
+        profile.dgpu_tgp_limit_w = profile
+            .dgpu_tgp_limit_w
+            .clamp(MIN_USER_TGP_W, MAX_USER_TGP_W);
+        profile.cpu_fan_curve.normalize();
+        profile.gpu_fan_curve.normalize();
+        let id = profile.id;
+        self.config.profiles.insert(id, profile);
+        self.persist_config();
+        if id == self.config.active_chord {
+            self.apply_active_profile();
+        }
+        self.refresh_telemetry();
+        Ok(())
+    }
+
+    fn set_fan_curves(
+        &mut self,
+        chord: ChordId,
+        cpu_curve: FanCurve,
+        gpu_curve: FanCurve,
+    ) -> Result<(), CoreError> {
+        let profile = self.config.profile_mut(chord);
+        profile.cpu_fan_curve = cpu_curve.normalized();
+        profile.gpu_fan_curve = gpu_curve.normalized();
+        profile.fan_mode = FanMode::Custom;
+        self.persist_config();
+        Ok(())
+    }
+
+    fn set_battery_charge_limit_80(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.config.battery_charge_limit_80 = enabled;
+        self.persist_config();
+        Ok(())
+    }
+
+    fn set_automation(&mut self, automation: AutomationConfig) -> Result<(), CoreError> {
+        self.config.automation = automation;
+        self.persist_config();
+        Ok(())
+    }
+
+    fn set_keyboard(&mut self, keyboard: KeyboardConfig) -> Result<(), CoreError> {
+        self.config.keyboard = keyboard;
+        self.persist_config();
+        Ok(())
+    }
+
+    fn set_usb_off_charging(&mut self, mode: UsbOffCharging) -> Result<(), CoreError> {
+        self.config.usb_off_charging = mode;
+        self.persist_config();
+        Ok(())
+    }
+
+    fn set_lcd_overdrive(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.config.lcd_overdrive = enabled;
+        self.persist_config();
+        Ok(())
+    }
+
+    fn set_boot_sound(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.config.boot_sound = enabled;
+        self.persist_config();
+        Ok(())
+    }
+
+    fn set_theme(&mut self, theme: ThemeId) -> Result<(), CoreError> {
+        self.config.theme = theme;
+        self.persist_config();
+        Ok(())
+    }
+
+    fn release_dgpu_process(&mut self, pid: u32) -> Result<(), CoreError> {
+        let proc_info = self
+            .telemetry
+            .dgpu_processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .cloned()
+            .ok_or(CoreError::ProcessNotFound(pid))?;
+
+        if !proc_info.releasable {
+            return Err(CoreError::InvalidParameter(format!(
+                "{} (PID {pid}) sistem süreci olduğu için sonlandırılamaz",
+                proc_info.name
+            )));
+        }
+
+        if self.read_only {
+            return Err(CoreError::InvalidParameter(
+                "Salt-okunur modda süreç sonlandırma devre dışı".to_string(),
+            ));
+        }
+
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if rc != 0 {
+            return Err(CoreError::Io(std::io::Error::last_os_error()));
+        }
+        self.refresh_telemetry();
+        Ok(())
+    }
+
+    fn set_sim_hdmi(&mut self, _connected: bool) -> Result<(), CoreError> {
+        Err(CoreError::InvalidParameter(
+            "Simülasyon komutları yalnızca mock backend üzerinde çalışır".to_string(),
+        ))
+    }
+
+    fn set_sim_discord_hog(&mut self, _enabled: bool) -> Result<(), CoreError> {
+        Err(CoreError::InvalidParameter(
+            "Simülasyon komutları yalnızca mock backend üzerinde çalışır".to_string(),
+        ))
+    }
+
+    fn set_sim_ac_power(&mut self, _on_ac: bool) -> Result<(), CoreError> {
+        Err(CoreError::InvalidParameter(
+            "Simülasyon komutları yalnızca mock backend üzerinde çalışır".to_string(),
+        ))
+    }
+
+    fn set_sim_workload(&mut self, _workload: MockWorkload) -> Result<(), CoreError> {
+        Err(CoreError::InvalidParameter(
+            "Simülasyon komutları yalnızca mock backend üzerinde çalışır".to_string(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_roots(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("powerchord-linux-{label}-{nanos}"));
+        let sysfs = base.join("sys");
+        let procfs = base.join("proc");
+        fs::create_dir_all(&sysfs).unwrap();
+        fs::create_dir_all(&procfs).unwrap();
+        (base, sysfs, procfs)
+    }
+
+    fn write_file(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn amd_pstate_epp_writes_governor_before_epp_and_handles_boost() {
+        let (base, sysfs, procfs) = make_temp_roots("epp");
+        let cpu0 = sysfs.join("devices/system/cpu/cpu0/cpufreq");
+        write_file(&cpu0.join("scaling_governor"), "performance\n");
+        write_file(&cpu0.join("energy_performance_preference"), "performance\n");
+        write_file(&sysfs.join("devices/system/cpu/cpufreq/boost"), "1\n");
+        write_file(&sysfs.join("devices/system/cpu/intel_pstate/no_turbo"), "0\n");
+        write_file(
+            &sysfs.join("firmware/acpi/platform_profile_choices"),
+            "low-power balanced performance\n",
+        );
+        write_file(&sysfs.join("firmware/acpi/platform_profile"), "balanced\n");
+
+        let mut backend = LinuxStandardBackend::with_roots(sysfs.clone(), procfs, None, false, false);
+        backend.set_chord(ChordId::Low).unwrap();
+
+        assert_eq!(read_trimmed(&cpu0.join("scaling_governor")).as_deref(), Some("powersave"));
+        assert_eq!(
+            read_trimmed(&cpu0.join("energy_performance_preference")).as_deref(),
+            Some("power")
+        );
+        // AMD boost off -> 0; Intel no_turbo inverted -> 1.
+        assert_eq!(
+            read_trimmed(&sysfs.join("devices/system/cpu/cpufreq/boost")).as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            read_trimmed(&sysfs.join("devices/system/cpu/intel_pstate/no_turbo")).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            read_trimmed(&sysfs.join("firmware/acpi/platform_profile")).as_deref(),
+            Some("low-power")
+        );
+
+        backend.set_chord(ChordId::Max).unwrap();
+        assert_eq!(
+            read_trimmed(&cpu0.join("scaling_governor")).as_deref(),
+            Some("performance")
+        );
+        assert_eq!(
+            read_trimmed(&cpu0.join("energy_performance_preference")).as_deref(),
+            Some("performance")
+        );
+        assert_eq!(
+            read_trimmed(&sysfs.join("devices/system/cpu/cpufreq/boost")).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            read_trimmed(&sysfs.join("devices/system/cpu/intel_pstate/no_turbo")).as_deref(),
+            Some("0")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn battery_skips_headset_and_computes_watts_from_current_and_voltage() {
+        let (base, sysfs, procfs) = make_temp_roots("batt");
+        let ps = sysfs.join("class/power_supply");
+
+        // Wireless headset battery (must be skipped!)
+        let headset = ps.join("steelseries_headset_battery_0003:1038:22A1.0002");
+        write_file(&headset.join("type"), "Battery\n");
+        write_file(&headset.join("scope"), "Device\n");
+        write_file(&headset.join("capacity"), "56\n");
+        write_file(&headset.join("status"), "Discharging\n");
+
+        // System AC offline
+        let ac = ps.join("ACAD");
+        write_file(&ac.join("type"), "Mains\n");
+        write_file(&ac.join("online"), "0\n");
+
+        // System BAT1 with current_now/charge_now/voltage_now (no power_now/energy_now)
+        let bat = ps.join("BAT1");
+        write_file(&bat.join("type"), "Battery\n");
+        write_file(&bat.join("capacity"), "80\n");
+        write_file(&bat.join("status"), "Discharging\n");
+        write_file(&bat.join("voltage_now"), "15000000\n"); // 15V
+        write_file(&bat.join("current_now"), "1000000\n"); // 1A -> 15W
+        write_file(&bat.join("charge_now"), "4000000\n"); // 4Ah -> 60Wh
+        write_file(&bat.join("charge_full_design"), "6000000\n"); // 6Ah * 15V -> 90Wh
+
+        let backend = LinuxStandardBackend::with_roots(sysfs, procfs, None, true, false);
+        let snap = backend.snapshot();
+        assert_eq!(snap.telemetry.battery_pct, 80.0);
+        assert!(!snap.telemetry.on_ac_power);
+        assert!((snap.telemetry.battery_power_w - 15.0).abs() < 0.05);
+        assert!((snap.telemetry.estimated_hours_remaining.unwrap() - 4.0).abs() < 0.05);
+        assert!((snap.device.battery_design_wh - 90.0).abs() < 0.1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detects_hdmi_connected_and_keeps_suspended_dgpu_d3cold_without_nvml() {
+        let (base, sysfs, procfs) = make_temp_roots("dgpu");
+        let dgpu_pci = sysfs.join("bus/pci/devices/0000:01:00.0");
+        write_file(&dgpu_pci.join("vendor"), "0x10de\n");
+        write_file(&dgpu_pci.join("power/runtime_status"), "suspended\n");
+        write_file(&dgpu_pci.join("power/control"), "auto\n");
+
+        let card2 = sysfs.join("class/drm/card2");
+        fs::create_dir_all(&card2).unwrap();
+        symlink(&dgpu_pci, card2.join("device")).unwrap();
+
+        let hdmi = sysfs.join("class/drm/card2-HDMI-A-2");
+        write_file(&hdmi.join("status"), "connected\n");
+
+        // HWMON k10temp sensor
+        write_file(&sysfs.join("class/hwmon/hwmon6/name"), "k10temp\n");
+        write_file(&sysfs.join("class/hwmon/hwmon6/temp1_input"), "48500\n");
+
+        let mut backend = LinuxStandardBackend::with_roots(sysfs, procfs, None, true, true);
+        backend.set_chord(ChordId::Low).unwrap();
+        let snap = backend.snapshot();
+
+        assert!(snap.capabilities.dgpu_wired_outputs.contains(&"HDMI-A-2".to_string()));
+        assert_eq!(snap.telemetry.dgpu_power_state, DgpuPowerState::D3Cold);
+        assert_eq!(snap.telemetry.dgpu_power_w, 0.0);
+        assert_eq!(snap.telemetry.cpu_temp_c, 48.5);
+        assert!(backend.nvml.is_none(), "NVML must NEVER be loaded when runtime_status is suspended");
+        assert!(snap
+            .telemetry
+            .warnings
+            .iter()
+            .any(|w| w.contains("HDMI-A-2")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn nvml_clock_cap_mapping_scales_linearly() {
+        assert_eq!(NvmlClient::watts_to_clock_cap_mhz(45), 900);
+        assert_eq!(NvmlClient::watts_to_clock_cap_mhz(140), 2400);
+        let mid = NvmlClient::watts_to_clock_cap_mhz(90);
+        assert!(mid > 1500 && mid < 1700);
+    }
+}

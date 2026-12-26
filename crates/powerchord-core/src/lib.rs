@@ -3,7 +3,9 @@ pub mod chord;
 pub mod config;
 pub mod device;
 pub mod fan;
+pub mod linux;
 pub mod mock;
+pub mod nvml;
 pub mod telemetry;
 
 pub use backend::{CoreError, HardwareBackend};
@@ -13,6 +15,7 @@ pub use config::{
 };
 pub use device::{DeviceCapabilities, DeviceInfo};
 pub use fan::{FanCurve, FanCurveState, FanPoint};
+pub use linux::LinuxStandardBackend;
 pub use mock::{MockNitro16Backend, MAX_USER_TGP_W, MIN_USER_TGP_W};
 pub use telemetry::{
     DgpuPowerState, DgpuProcess, MockWorkload, SimScenarioState, SystemSnapshot, TelemetrySnapshot,

@@ -31,6 +31,8 @@ pub struct DgpuProcess {
     pub name: String,
     pub vram_mb: u32,
     pub note: String,
+    #[serde(default)]
+    pub releasable: bool,
 }
 
 /// Simulated system workload selector for testing automations and thermals.
@@ -123,5 +125,7 @@ pub struct SystemSnapshot {
     pub sim: SimScenarioState,
     pub backend_name: String,
     pub is_mock: bool,
+    #[serde(default)]
+    pub read_only: bool,
     pub tick_count: u64,
 }

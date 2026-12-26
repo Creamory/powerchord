@@ -61,11 +61,28 @@ Pure Rust module that normalizes control points `(temp_c, speed_pct)`, performs 
 - **`max-llm`**: `balance_power` EPP, boost off (avoids heating the shared heatpipe during GPU-bound inference), `balanced` platform profile, dGPU `Active` (`90W` efficiency sweet spot), `165 Hz`, quiet sustainable custom fan curve.
 
 ### 4. Unix Domain Socket NDJSON IPC & Smart GUI Fallback
-- Protocol: newline-delimited JSON (`NDJSON`) over `$XDG_RUNTIME_DIR/powerchord.sock` (fallback `/tmp/powerchord-$UID.sock`).
-- Tauri v2 GUI tries `powerchordd` first so CLI and GUI stay synchronized in real time. If the daemon is unavailable, the GUI seamlessly falls back to an embedded `MockNitro16Backend` instance running inside `src-tauri` and surfaces the connection state (*Servis Bağlı (Simülasyon)* vs *Gömülü Simülasyon*) in the header bar.
+- Protocol: newline-delimited JSON (`NDJSON`) over Unix Domain Socket.
+  - Override: `POWERCHORD_SOCKET` env var.
+  - Root daemon bind path: `/run/powerchord/powerchord.sock` (with `0o666` permissions for desktop user access).
+  - User daemon bind path: `$XDG_RUNTIME_DIR/powerchord.sock` (fallback `/tmp/powerchord-$UID.sock`).
+  - Client resolution (`resolve_client_socket_path`): `POWERCHORD_SOCKET` -> `/run/powerchord/powerchord.sock` (if present) -> `$XDG_RUNTIME_DIR/powerchord.sock`.
+- Tauri v2 GUI tries `powerchordd` first so CLI and GUI stay synchronized in real time. If the daemon is unavailable, the GUI seamlessly falls back to an embedded `MockNitro16Backend` instance running inside `src-tauri` and surfaces the connection state (*Servis Bağlı (Linux)*, *Servis Bağlı (Salt-Okunur)*, *Servis Bağlı (Simülasyon)*, or *Gömülü Simülasyon*) in the header bar.
+- Standalone GUI builds enable `custom-protocol` by default so the binary loads bundled `dist/` assets with no Vite dev server required. Closing the main window destroys the WebView (0 MB background WebView RAM) while keeping the tray icon alive; clicking the tray icon recreates the window on demand.
 
-### 5. Phase 2 D-Bus Bridge Target
-In Phase 2, `powerchordd` will expose `net.hadess.PowerProfiles` / `org.freedesktop.UPower.PowerProfiles` over the system D-Bus so KDE Plasma, GNOME, and desktop power applets stay synchronized with active PowerChord modes.
+### 5. `UPower.PowerProfiles` D-Bus Bridge (Phase 2)
+`crates/powerchordd/src/dbus_bridge.rs` serves both `org.freedesktop.UPower.PowerProfiles` and legacy `net.hadess.PowerProfiles` over the System Bus (or Session Bus via `--dbus-session` for testing) using `zbus`:
+- `"power-saver"` <-> `ChordId::Low`
+- `"balanced"` <-> `ChordId::Medium`
+- `"performance"` <-> `ChordId::Max` (`MaxLlm` reports `"performance"`)
+If `power-profiles-daemon` already owns the bus name, `powerchordd` logs a warning and continues serving Unix socket IPC without crashing.
+
+### 6. Standard Linux Backend (`LinuxStandardBackend`)
+- Dependency-injected `sysfs_root` and `proc_root` for deterministic fake-sysfs unit testing.
+- Strict `amd-pstate-epp` ordering: write `scaling_governor = "powersave"` before setting `power`/`balance_power`/`balance_performance`; write `performance` for `CpuEpp::Performance`.
+- Supports both AMD `cpufreq/boost` and inverted Intel `intel_pstate/no_turbo`.
+- Filters out wireless peripheral batteries (`scope != "System"`) and computes wattage from `current_now * voltage_now` when `power_now` is absent.
+- Checks PCI `power/runtime_status` BEFORE touching NVML (`libnvidia-ml.so.1`, loaded dynamically via `libloading`) so suspended dGPUs are never woken up by polling.
+- Supports direct NVML power limits with locked-clock fallback on mobile VBIOSes returning `NotSupported`.
 
 ### 6. Multi-Distro & Compositor Roadmap
 - Display refresh rate and brightness adapters (Phase 4) will use modular compositor backends: KDE (`kscreen-doctor`), GNOME (Mutter D-Bus), Hyprland (`hyprctl`).
