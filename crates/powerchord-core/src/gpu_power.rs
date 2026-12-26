@@ -461,10 +461,11 @@ impl GpuPowerController {
     }
 
     /// The interface needed to ask the device is missing right now. Not remembered as a property
-    /// of the device: a driver may still be loading.
+    /// of the device: a driver may still be loading. Looked for again at the usual pace, and once
+    /// it is there the bounds are new, which makes a decision due.
     pub fn unavailable(&mut self, request: GpuPowerRequest, reason: String) {
         self.limits = None;
-        self.pending = true;
+        self.pending = false;
         self.publish(request, "", ControlStatus::Unsupported, Some(reason));
     }
 
@@ -1276,6 +1277,19 @@ pub(crate) mod tests {
         port.update(|l| l.max_mw = Some(80_000));
         c.release(&port).unwrap();
         assert_eq!(port.current(), 80_000);
+    }
+
+    #[test]
+    fn a_missing_interface_is_not_a_decision_due_on_every_tick() {
+        let (port, mut c) = (FakePort::new(35, 80, 80), controller());
+        c.unavailable(chosen(50), "none".into());
+        assert!(!c.decision_due());
+        c.request_apply();
+        assert!(c.decision_due());
+        c.unavailable(chosen(50), "none".into());
+        // Found again at the usual pace.
+        c.reconcile(&port, chosen(50), false);
+        assert_eq!(port.current(), 50_000);
     }
 
     #[test]
