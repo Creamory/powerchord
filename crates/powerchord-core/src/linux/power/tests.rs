@@ -590,13 +590,22 @@ fn releasing_a_listed_process_requires_the_same_process() {
     std::os::unix::fs::symlink("/dev/nvidia0", dir.join("fd/3")).unwrap();
     let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
     let mut b = backend(&t, &driver, None, false);
-    assert!(b.snapshot().telemetry.dgpu_processes.iter().any(|p| p.pid == 4_000_000));
+    let listed = b.snapshot().telemetry.dgpu_processes;
+    let seen = listed.iter().find(|p| p.pid == 4_000_000).unwrap().start_time;
+    assert_eq!(seen, Some(500));
     // Same PID and name, different process.
     write_file(&dir.join("stat"), &stat(900));
     assert!(matches!(
         b.release_dgpu_process(4_000_000),
         Err(CoreError::ProcessNotFound(4_000_000))
     ));
+
+    // After the next refresh the daemon knows the new process, but the user chose the old one.
+    b.confirm_dgpu_process(4_000_000, seen).unwrap();
+    b.tick();
+    assert!(b.confirm_dgpu_process(4_000_000, seen).is_err());
+    b.confirm_dgpu_process(4_000_000, Some(900)).unwrap();
+    b.confirm_dgpu_process(4_000_000, None).unwrap();
 }
 
 #[test]

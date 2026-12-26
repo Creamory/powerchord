@@ -188,8 +188,12 @@ impl Daemon {
         let mut response = {
             let mut backend = self.backend.lock().await;
             let response = match (access, request) {
-                (Access::OwnProcess, IpcRequest::ReleaseDgpuProcess { pid }) if uid != 0 => {
-                    let released = backend.release_dgpu_process_for(pid, uid);
+                (Access::OwnProcess, IpcRequest::ReleaseDgpuProcess { pid, start_time })
+                    if uid != 0 =>
+                {
+                    let released = backend
+                        .confirm_dgpu_process(pid, start_time)
+                        .and_then(|()| backend.release_dgpu_process_for(pid, uid));
                     crate::respond(backend.as_ref(), released)
                 }
                 (_, request) => crate::apply_request(backend.as_mut(), request),
@@ -375,6 +379,20 @@ mod tests {
         assert_eq!(limited.telemetry.cpu_temp_c, full.telemetry.cpu_temp_c);
         let text = serde_json::to_string(&limited).unwrap();
         assert!(!text.contains("Discord"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_release_must_name_the_listed_process() {
+        let daemon = daemon(&FakeSessions::with(&[ALICE]), Limits::default());
+        let full = snapshot(ask(&daemon, ALICE, &IpcRequest::GetSnapshot).await);
+        let pid = full.telemetry.dgpu_processes[0].pid;
+        for uid in [DAEMON, ALICE] {
+            let stale = IpcRequest::ReleaseDgpuProcess { pid, start_time: Some(1) };
+            assert!(matches!(ask(&daemon, uid, &stale).await, IpcResponse::Error { .. }));
+        }
+        let from_old_client = IpcRequest::ReleaseDgpuProcess { pid, start_time: None };
+        let after = snapshot(ask(&daemon, ALICE, &from_old_client).await);
+        assert!(after.telemetry.dgpu_processes.is_empty());
     }
 
     #[tokio::test]

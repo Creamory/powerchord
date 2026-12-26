@@ -75,6 +75,10 @@ pub enum IpcRequest {
     },
     ReleaseDgpuProcess {
         pid: u32,
+        /// [`DgpuProcess::start_time`](powerchord_core::DgpuProcess) of the process the user chose.
+        /// The daemon refuses if `pid` is another process by now. Older clients do not send it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_time: Option<u64>,
     },
     /// One-shot repair of a GPU clock lock left by an older version. Added after 0.1.0; older
     /// daemons answer with an "invalid JSON request" error.
@@ -298,6 +302,20 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[test]
+    fn process_start_time_is_optional_on_the_wire() {
+        let old = r#"{"cmd":"release_dgpu_process","pid":7}"#;
+        let request: IpcRequest = serde_json::from_str(old).unwrap();
+        assert_eq!(request, IpcRequest::ReleaseDgpuProcess { pid: 7, start_time: None });
+        assert_eq!(serde_json::to_string(&request).unwrap(), old);
+        let new = r#"{"cmd":"release_dgpu_process","pid":7,"start_time":99}"#;
+        let request: IpcRequest = serde_json::from_str(new).unwrap();
+        assert_eq!(request, IpcRequest::ReleaseDgpuProcess { pid: 7, start_time: Some(99) });
+        let process = r#"{"pid":7,"name":"game","vram_mb":1,"note":""}"#;
+        let process: powerchord_core::DgpuProcess = serde_json::from_str(process).unwrap();
+        assert_eq!(process.start_time, None);
     }
 
     #[test]

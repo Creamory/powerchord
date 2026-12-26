@@ -421,6 +421,7 @@ impl LinuxStandardBackend {
                     "Sistem / masaüstü bileşeni".to_string()
                 },
                 releasable,
+                start_time: None,
             });
         }
         found
@@ -457,6 +458,7 @@ impl LinuxStandardBackend {
                                 "Sistem / masaüstü bileşeni".to_string()
                             },
                             releasable,
+                            start_time: None,
                         },
                     );
                 }
@@ -813,8 +815,8 @@ impl LinuxStandardBackend {
                             self.device.dgpu_model = name.clone();
                         }
                     }
-                    let processes = self.merge_dgpu_processes(nvml_tel.as_ref());
-                    self.remember_dgpu_processes(&processes);
+                    let mut processes = self.merge_dgpu_processes(nvml_tel.as_ref());
+                    self.remember_dgpu_processes(&mut processes);
                     for proc_info in &processes {
                         dgpu_wake_reasons.push(format!(
                             "{} (PID {}, {} MB VRAM) dGPU'yu açık tutuyor",

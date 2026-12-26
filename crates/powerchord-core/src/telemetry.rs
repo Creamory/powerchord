@@ -36,6 +36,10 @@ pub struct DgpuProcess {
     pub note: String,
     #[serde(default)]
     pub releasable: bool,
+    /// Start time in clock ticks since boot. Together with `pid` it names one process for good.
+    /// Absent when unknown and in snapshots of older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<u64>,
 }
 
 /// Simulated system workload selector for testing automations and thermals.
