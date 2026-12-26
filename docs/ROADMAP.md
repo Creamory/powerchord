@@ -48,6 +48,11 @@ Unprivileged user-space workspace with zero changes to `/sys`, `/etc`, or `/usr`
 - [x] Preserved user-verified `drivers/powerchord-acer-wmi/dkms.conf` and `packaging/modprobe.d/powerchord-acer.conf` updates
 - [x] Unit tests (`fan_speed` `"0,0"` reset, `kscreen-doctor -j`, Hyprland parser, backlight conversion, AC/Battery + VRAM-guarded LLM automation) and live read-only `powerchord display status` check
 
-## Phase 5 — Multi-Vendor Detection & Packaging
-- [ ] Dynamic `DeviceCapabilities` probing for ASUS, Lenovo, MSI, and generic laptops
-- [ ] Arch/CachyOS `PKGBUILD`, systemd unit, polkit rules, and multi-distro packaging
+## Phase 5 — Multi-Vendor Detection & Packaging (Completed)
+- [x] Standard BAT charge thresholds and Lenovo conservation mode with fake-sysfs tests
+- [x] Tray-only startup with `--minimized` or `--tray` and on-demand WebView creation
+- [x] Desktop launcher, XDG autostart, systemd service and both PowerProfiles D-Bus names
+- [x] Cross-distro systemd installer, uninstaller and Arch/CachyOS packages with optional Acer DKMS
+
+All five phases are complete. See [installation and CLI examples](../README.md#system-installation)
+and [Hyprland/Sway session setup](../README.md#hyprland-and-sway).

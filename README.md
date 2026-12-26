@@ -1,7 +1,7 @@
 <div align="center">
   <img src="apps/powerchord-gui/src-tauri/icons/128x128.png" width="72" alt="">
   <h1>PowerChord</h1>
-  <p>Power profiles, fan curves and hybrid graphics for the Acer Nitro 16 on Linux.</p>
+  <p>Power profiles, fan curves and hybrid graphics for Linux laptops.</p>
   <p><a href="README.tr.md">Türkçe</a> · <a href="#quick-start">Quick start</a> · <a href="docs/GUIDE.md">CLI & hardware</a> · <a href="docs/ROADMAP.md">Roadmap</a></p>
 </div>
 
@@ -27,6 +27,54 @@ POWERCHORD_SOCKET=/dev/null ./target/debug/powerchord-gui
 ```
 
 Look for **Simülasyon** at the top right. The socket override forces the embedded simulator even if a system daemon is running. The app can still save preferences. No kernel module or service installation is required. To exit completely, use the tray menu.
+
+## System installation
+
+Phases 1–5 are complete. On a systemd distribution with D-Bus, util-linux
+(`runuser`) and the build prerequisites above, run from the repository root:
+
+```sh
+sudo ./scripts/install.sh
+powerchord status
+powerchord mode medium
+powerchord battery-limit on  # use off to restore full charging
+powerchord display status
+```
+
+The installer builds as the invoking user. Pass `--prebuilt` to reuse all three
+binaries in `target/release`. It stops and masks DAMX and power-profiles-daemon,
+then enables PowerChord for KDE/GNOME power menus. Log in again for tray
+autostart. Run `sudo ./scripts/uninstall.sh` to remove the installation and
+undo masks created by the installer. Configuration stays in `/etc/powerchord`.
+
+**Arch/CachyOS** · From `packaging/arch`, run `makepkg -s` to build the local
+Git HEAD. Install the main `powerchord` package with your package manager.
+Mask competing services with `sudo systemctl mask --now power-profiles-daemon.service damx-daemon.service`
+if installed, then run `sudo systemctl enable --now powerchordd.service`.
+The separate Acer DKMS package requires matching kernel headers and blacklists
+`acer_wmi` and `linuwu_sense`. Install it only on compatible Acer systems.
+
+Standard BAT thresholds use 80% or 100%. Lenovo conservation mode uses a
+firmware-defined limit. Fan control depends on the driver. On generic laptops
+the firmware manages cooling and PowerChord uses available ACPI platform profiles.
+
+### Hyprland and Sway
+
+For display refresh sync without a window, run the session agent as your user.
+Add the tray line only if your session skips XDG autostart. The tray needs
+a StatusNotifier host. Choose **PowerChord'u Göster** to open the window.
+
+```ini
+# Hyprland
+exec-once = powerchord session-agent
+exec-once = powerchord-gui --minimized
+```
+
+```ini
+# Sway
+exec powerchord session-agent
+exec powerchord-gui --minimized
+```
 
 ## Inside the app
 

@@ -4,7 +4,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::acer::{AcerNitroExtension, VendorExtension};
+use crate::acer::{AcerNitroExtension, GenericLaptopExtension, VendorExtension};
 use crate::backend::{CoreError, HardwareBackend};
 use crate::chord::{ChordId, ChordProfile, CpuEpp, DgpuPolicy, FanMode, PlatformProfile};
 use crate::config::{AutomationConfig, KeyboardConfig, PowerChordConfig, ThemeId, UsbOffCharging};
@@ -150,13 +150,15 @@ impl LinuxStandardBackend {
         };
 
         let mut discovery = discover_hardware(&sysfs_root, &proc_root);
-        let vendor: Option<Box<dyn VendorExtension>> =
-            AcerNitroExtension::probe(&sysfs_root).map(|ext| {
-                ext.augment_capabilities(&mut discovery.capabilities);
-                Box::new(ext) as Box<dyn VendorExtension>
+        let vendor = AcerNitroExtension::probe(&sysfs_root)
+            .map(|ext| Box::new(ext) as Box<dyn VendorExtension>)
+            .or_else(|| {
+                GenericLaptopExtension::probe(&sysfs_root)
+                    .map(|ext| Box::new(ext) as Box<dyn VendorExtension>)
             });
         let mut config = config;
         if let Some(ref ext) = vendor {
+            ext.augment_capabilities(&mut discovery.capabilities);
             ext.sync_initial_config(&mut config);
         }
 
@@ -1317,7 +1319,7 @@ impl HardwareBackend for LinuxStandardBackend {
         self.refresh_telemetry();
         self.run_automation();
         let active_profile = self.config.active_profile().clone();
-        if active_profile.fan_mode == FanMode::Custom && self.vendor.is_some() {
+        if active_profile.fan_mode == FanMode::Custom && self.capabilities.has_custom_fan_curve {
             let cpu_pct = self
                 .cpu_curve_state
                 .evaluate(&active_profile.cpu_fan_curve, self.telemetry.cpu_temp_c);
@@ -1405,11 +1407,11 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_battery_charge_limit_80(&mut self, enabled: bool) -> Result<(), CoreError> {
-        self.config.battery_charge_limit_80 = enabled;
-        self.persist_config();
         if let Some(ref mut ext) = self.vendor {
             ext.set_battery_charge_limit_80(enabled, self.read_only)?;
         }
+        self.config.battery_charge_limit_80 = enabled;
+        self.persist_config();
         Ok(())
     }
 
@@ -1548,6 +1550,30 @@ mod tests {
     fn write_file(path: &Path, content: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn generic_battery_limits_follow_sysfs_and_respect_read_only() {
+        for (attr, on, off) in [
+            ("class/power_supply/BAT1/charge_control_end_threshold", "80", "100"),
+            ("bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode", "1", "0"),
+        ] {
+            let (base, sysfs, procfs) = make_temp_roots("battery-limit");
+            let path = sysfs.join(attr);
+            write_file(&path, on);
+            write_file(&sysfs.join("class/power_supply/BAT1/charge_behaviour"), "[auto]");
+            let mut backend = LinuxStandardBackend::with_roots(sysfs, procfs, None, true, false);
+            assert!(backend.capabilities.has_battery_charge_limit);
+            assert!(backend.config.battery_charge_limit_80);
+            backend.set_battery_charge_limit_80(false).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), on);
+            backend.read_only = false;
+            backend.set_battery_charge_limit_80(false).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), off);
+            backend.set_battery_charge_limit_80(true).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), on);
+            fs::remove_dir_all(base).unwrap();
+        }
     }
 
     #[test]

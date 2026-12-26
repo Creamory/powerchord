@@ -31,10 +31,10 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn new() -> Self {
+    fn new(initially_open: bool) -> Self {
         let config_path = PowerChordConfig::default_config_path();
         let embedded = Arc::new(Mutex::new(MockNitro16Backend::new(Some(config_path))));
-        let window_open = Arc::new(AtomicBool::new(true));
+        let window_open = Arc::new(AtomicBool::new(initially_open));
         let daemon_connected = Arc::new(AtomicBool::new(false));
         let quitting = Arc::new(AtomicBool::new(false));
         let last_applied_hz = Arc::new(AtomicU16::new(0));
@@ -277,9 +277,9 @@ fn attach_window_close_handler(app: &AppHandle, window: &tauri::WebviewWindow) {
 
 fn show_or_create_main_window(app: &AppHandle) {
     let state = app.state::<AppState>();
-    state.window_open.store(true, Ordering::Relaxed);
 
     if let Some(window) = app.get_webview_window("main") {
+        state.window_open.store(true, Ordering::Relaxed);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -294,6 +294,7 @@ fn show_or_create_main_window(app: &AppHandle) {
             .resizable(true)
             .build()
     {
+        state.window_open.store(true, Ordering::Relaxed);
         attach_window_close_handler(app, &window);
         let _ = window.set_focus();
     }
@@ -378,15 +379,24 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app_state = AppState::new();
+    let minimized = std::env::args().any(|arg| matches!(arg.as_str(), "--minimized" | "--tray"));
+    let app_state = AppState::new(!minimized);
+    let mut context = tauri::generate_context!();
+    if minimized {
+        // Tauri creates configured windows before setup. Skip WebKit entirely.
+        context.config_mut().app.windows.retain(|w| w.label != "main");
+    }
 
     let app = tauri::Builder::default()
         .manage(app_state)
-        .setup(|app| {
+        .setup(move |app| {
             if let Some(window) = app.get_webview_window("main") {
                 attach_window_close_handler(app.handle(), &window);
             }
             if let Err(err) = setup_tray(app.handle()) {
+                if minimized {
+                    return Err(err.into());
+                }
                 eprintln!("PowerChord tray icon could not be initialized: {err}");
             }
             Ok(())
@@ -411,7 +421,7 @@ pub fn run() {
             set_sim_ac_power,
             set_sim_workload,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building PowerChord Tauri application");
 
     app.run(|app_handle, event| {

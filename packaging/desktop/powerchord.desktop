@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=PowerChord
+Comment=Manage laptop power profiles and cooling
+Exec=/usr/bin/powerchord-gui
+Icon=powerchord
+Terminal=false
+Categories=System;Settings;HardwareSettings;

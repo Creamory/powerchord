@@ -15,34 +15,89 @@ pub trait VendorExtension: Send {
     fn augment_capabilities(&self, caps: &mut DeviceCapabilities);
     fn sync_initial_config(&self, config: &mut PowerChordConfig);
 
-    fn set_fan_mode(&mut self, mode: FanMode, read_only: bool) -> Result<(), CoreError>;
-    fn apply_custom_fan_speeds(
-        &mut self,
-        cpu_pct: u8,
-        gpu_pct: u8,
-        read_only: bool,
-    ) -> Result<(), CoreError>;
-
     fn set_battery_charge_limit_80(
         &mut self,
         enabled: bool,
         read_only: bool,
     ) -> Result<(), CoreError>;
-    fn set_usb_off_charging(
-        &mut self,
-        mode: UsbOffCharging,
-        read_only: bool,
-    ) -> Result<(), CoreError>;
-    fn set_lcd_overdrive(&mut self, enabled: bool, read_only: bool) -> Result<(), CoreError>;
-    fn set_boot_sound(&mut self, enabled: bool, read_only: bool) -> Result<(), CoreError>;
-    fn set_keyboard(
-        &mut self,
-        keyboard: &KeyboardConfig,
-        read_only: bool,
-    ) -> Result<(), CoreError>;
 
-    /// Restores safe firmware defaults on daemon shutdown (e.g. resets custom fan control to Auto).
-    fn restore_safe_defaults(&mut self, read_only: bool);
+    // Battery-only implementations leave cooling and other controls to firmware.
+    fn set_fan_mode(&mut self, _: FanMode, _: bool) -> Result<(), CoreError> {
+        Ok(())
+    }
+    fn apply_custom_fan_speeds(&mut self, _: u8, _: u8, _: bool) -> Result<(), CoreError> {
+        Ok(())
+    }
+    fn set_usb_off_charging(&mut self, _: UsbOffCharging, _: bool) -> Result<(), CoreError> {
+        Ok(())
+    }
+    fn set_lcd_overdrive(&mut self, _: bool, _: bool) -> Result<(), CoreError> {
+        Ok(())
+    }
+    fn set_boot_sound(&mut self, _: bool, _: bool) -> Result<(), CoreError> {
+        Ok(())
+    }
+    fn set_keyboard(&mut self, _: &KeyboardConfig, _: bool) -> Result<(), CoreError> {
+        Ok(())
+    }
+    fn restore_safe_defaults(&mut self, _: bool) {}
+}
+
+/// Prefer explicit percentage thresholds over firmware-defined conservation mode.
+pub struct GenericLaptopExtension {
+    paths: Vec<PathBuf>,
+    on: &'static str,
+    off: &'static str,
+}
+
+impl GenericLaptopExtension {
+    pub fn probe(root: &Path) -> Option<Self> {
+        for (dir, prefix, attr, on, off) in [
+            ("class/power_supply", "BAT", "charge_control_end_threshold", "80", "100"),
+            ("bus/platform/drivers/ideapad_acpi", "", "conservation_mode", "1", "0"),
+        ] {
+            let Ok(entries) = fs::read_dir(root.join(dir)) else {
+                continue;
+            };
+            let paths: Vec<_> = entries.flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+                .map(|entry| entry.path().join(attr))
+                .filter(|path| path.is_file())
+                .collect();
+            if !paths.is_empty() {
+                return Some(Self { paths, on, off });
+            }
+        }
+        None
+    }
+}
+
+impl VendorExtension for GenericLaptopExtension {
+    fn name(&self) -> &'static str {
+        "GenericLaptopExtension"
+    }
+
+    fn augment_capabilities(&self, caps: &mut DeviceCapabilities) {
+        caps.has_battery_charge_limit = true;
+    }
+
+    fn sync_initial_config(&self, config: &mut PowerChordConfig) {
+        config.battery_charge_limit_80 = self.paths.iter()
+            .all(|path| read_trimmed(path).as_deref() == Some(self.on));
+    }
+
+    fn set_battery_charge_limit_80(
+        &mut self,
+        enabled: bool,
+        read_only: bool,
+    ) -> Result<(), CoreError> {
+        if !read_only {
+            for path in &self.paths {
+                fs::write(path, if enabled { self.on } else { self.off })?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -90,7 +145,13 @@ impl AcerNitroExtension {
             .filter(|p| p.exists())
             .map(BatteryLimitPath::SenseLimiter)
             .or_else(|| find_acer_wmi_battery_health_mode(sysfs_root))
-            .or_else(|| find_charge_behaviour_path(sysfs_root));
+            .or_else(|| {
+                if acer_platform.is_dir() {
+                    find_charge_behaviour_path(sysfs_root)
+                } else {
+                    None
+                }
+            });
 
         if sense_dir.is_none() && rgb_dir.is_none() && battery_limit_path.is_none() {
             return None;

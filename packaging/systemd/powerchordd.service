@@ -1,7 +1,7 @@
 [Unit]
 Description=PowerChord Laptop Power, Fan and Hybrid dGPU Control Daemon
-After=multi-user.target dbus.service
-Conflicts=power-profiles-daemon.service
+After=dbus.service
+Conflicts=power-profiles-daemon.service damx-daemon.service
 
 [Service]
 Type=simple
