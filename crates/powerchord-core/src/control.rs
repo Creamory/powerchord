@@ -67,6 +67,8 @@ impl From<u32> for ControlValue {
 pub enum ControlStatus {
     /// Selected value was confirmed by reading it back.
     Applied,
+    /// In force on some parts of the device only; the others do not offer the choice.
+    Partial,
     /// No request is in force; firmware or driver defaults stay in control.
     FirmwareDefault,
     /// Will be evaluated later, for example when a sleeping GPU wakes on its own.
