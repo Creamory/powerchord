@@ -216,7 +216,10 @@ fn denied(message: String) -> IpcResponse {
 
 /// Sensor values stay visible. Anything naming other users' processes or files does not. Free
 /// text can contain both, so it is dropped as a whole.
+///
+/// `read_only` tells the display session client not to switch modes for a user without a session.
 fn redact(snapshot: &mut SystemSnapshot) {
+    snapshot.read_only = true;
     let telemetry = &mut snapshot.telemetry;
     telemetry.dgpu_processes.clear();
     telemetry.dgpu_wake_reasons.clear();
@@ -368,6 +371,7 @@ mod tests {
         let limited = snapshot(ask(&daemon, BOB, &IpcRequest::GetSnapshot).await);
         assert!(limited.telemetry.dgpu_processes.is_empty());
         assert!(limited.telemetry.dgpu_wake_reasons.is_empty());
+        assert!(limited.read_only && !full.read_only, "a session agent must not act on it");
         assert_eq!(limited.telemetry.cpu_temp_c, full.telemetry.cpu_temp_c);
         let text = serde_json::to_string(&limited).unwrap();
         assert!(!text.contains("Discord"), "{text}");

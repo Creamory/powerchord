@@ -137,6 +137,8 @@ pub struct SystemSnapshot {
     pub sim: SimScenarioState,
     pub backend_name: String,
     pub is_mock: bool,
+    /// The receiver of this snapshot cannot change anything: either the backend writes nothing at
+    /// all, or the daemon does not accept changes from this user.
     #[serde(default)]
     pub read_only: bool,
     pub tick_count: u64,
