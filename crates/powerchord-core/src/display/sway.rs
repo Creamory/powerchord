@@ -57,6 +57,7 @@ impl Mode {
             refresh_mhz: self.refresh,
             preferred: false,
             interlaced: false,
+            rounding_mhz: 0,
         }
     }
 }

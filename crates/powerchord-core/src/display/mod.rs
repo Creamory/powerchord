@@ -88,14 +88,23 @@ pub struct DisplayMode {
     pub refresh_mhz: u32,
     pub preferred: bool,
     pub interlaced: bool,
+    /// How far the tool's own rounding can put `refresh_mhz` off. 0 for exact tools.
+    pub rounding_mhz: u32,
 }
 
 impl DisplayMode {
-    /// Same timing, allowing for [`LISTED_RATE_ROUNDING_MHZ`].
+    /// The very mode `other`: same timing and the same identity in the compositor.
+    pub fn same_mode(&self, other: &DisplayMode) -> bool {
+        self.id == other.id && self.same_timing(other)
+    }
+
+    /// Looks the same to the user, but may be another entry of the mode list.
     pub fn same_timing(&self, other: &DisplayMode) -> bool {
         self.width == other.width
             && self.height == other.height
-            && self.refresh_mhz.abs_diff(other.refresh_mhz) <= LISTED_RATE_ROUNDING_MHZ
+            && self.interlaced == other.interlaced
+            && self.refresh_mhz.abs_diff(other.refresh_mhz)
+                <= self.rounding_mhz.max(other.rounding_mhz)
     }
 }
 
@@ -150,8 +159,10 @@ impl DisplayOutput {
     /// Name of the first property that differs, ignoring only the refresh rate if asked to.
     fn changed_property(&self, after: &DisplayOutput, ignore_refresh: bool) -> Option<String> {
         let current_changed = match (&self.current, &after.current) {
-            (Some(a), Some(b)) if ignore_refresh => (a.width, a.height) != (b.width, b.height),
-            (Some(a), Some(b)) => !a.same_timing(b),
+            (Some(a), Some(b)) if ignore_refresh => {
+                (a.width, a.height, a.interlaced) != (b.width, b.height, b.interlaced)
+            }
+            (Some(a), Some(b)) => !a.same_mode(b),
             (None, None) => false,
             _ => true,
         };
@@ -167,6 +178,8 @@ impl DisplayOutput {
             Some("döndürme".to_string())
         } else if self.mirrored != after.mirrored {
             Some("yansıtma".to_string())
+        } else if self.variable_refresh != after.variable_refresh {
+            Some("değişken yenileme (VRR)".to_string())
         } else {
             self.settings
                 .iter()

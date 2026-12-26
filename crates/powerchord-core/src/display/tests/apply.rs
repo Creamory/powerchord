@@ -77,6 +77,43 @@ fn side_effects_are_undone() {
 }
 
 #[test]
+fn a_twin_of_the_requested_mode_is_not_accepted() {
+    // Only these two tools tell modes of equal size and rate apart.
+    for kind in [DisplayBackendKind::KdeKscreen, DisplayBackendKind::X11Xrandr] {
+        let modes = [(1920, 1200, 165_000), (1920, 1200, 165_000), (1920, 1200, 59_940)];
+        let outputs = vec![output("eDP-1", &modes, 2)];
+        let desktop = FakeDesktop::new(kind, outputs.clone()).reacting(Reaction::WrongDuplicate);
+        assert_eq!(apply(&desktop, 165).status, DisplaySyncStatus::Reverted, "{kind:?}");
+        assert_eq!(desktop.outputs(), outputs);
+    }
+}
+
+#[test]
+fn changed_variable_refresh_is_noticed() {
+    for kind in ALL_BACKENDS {
+        if kind == DisplayBackendKind::X11Xrandr {
+            continue; // not reported
+        }
+        let desktop = FakeDesktop::new(kind, dual()).reacting(Reaction::EnableVrr);
+        let outcome = apply(&desktop, 165);
+        assert_eq!(outcome.status, DisplaySyncStatus::Failed, "{kind:?}");
+        assert!(outcome.reason.unwrap().contains("VRR"));
+        assert_eq!(desktop.switches(), 2, "one switch and one undo");
+    }
+}
+
+#[test]
+fn rounding_is_tolerated_only_where_the_tool_rounds() {
+    let outputs = vec![output("eDP-1", &[(1920, 1200, 59_940), (1920, 1200, 59_945)], 0)];
+    for kind in ALL_BACKENDS {
+        let desktop = FakeDesktop::new(kind, outputs.clone());
+        let modes = query_outputs(kind, &desktop).unwrap().remove(0).modes;
+        let rounds = kind == DisplayBackendKind::Hyprland;
+        assert_eq!(modes[0].same_timing(&modes[modes.len() - 1]), rounds, "{kind:?}");
+    }
+}
+
+#[test]
 fn a_previous_mode_that_is_gone_is_not_forced_back() {
     /// Drops the previous mode from the list as soon as the switch was made.
     struct Forgetful(FakeDesktop);

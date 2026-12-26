@@ -158,8 +158,11 @@ fn read_back(
             }
         };
         let current = find(&after, name).and_then(|o| o.current.as_ref());
-        result.problem = if !current.is_some_and(|c| c.same_timing(mode)) {
+        result.problem = if !current.is_some_and(|c| c.same_mode(mode)) {
             Some(match current {
+                Some(c) if c.same_timing(mode) => {
+                    "aynı hızda başka bir mod etkinleşti".to_string()
+                }
                 Some(c) => format!("{} Hz etkin kaldı", format_mhz(c.refresh_mhz)),
                 None => "ekran etkin değil".to_string(),
             })

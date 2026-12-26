@@ -51,6 +51,7 @@ fn parse_mode_header(line: &str) -> Option<PendingMode> {
             refresh_mhz: 0,
             preferred: tokens.contains(&"+preferred"),
             interlaced: tokens.contains(&"Interlace"),
+            rounding_mhz: 0,
         },
         current: tokens.contains(&"*current"),
         clock_hz: clock_mhz * 1_000_000.0,

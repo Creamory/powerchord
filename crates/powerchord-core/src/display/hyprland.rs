@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use super::{
     hz_to_mhz, is_safe_connector_name, CommandOutput, CommandSpec, DisplayMode, DisplayOutput, VariableRefresh,
+    LISTED_RATE_ROUNDING_MHZ,
 };
 
 #[derive(Deserialize)]
@@ -71,6 +72,7 @@ fn parse_mode(raw: &str) -> Option<DisplayMode> {
         refresh_mhz: hz_to_mhz(rate)?,
         preferred: false,
         interlaced: false,
+        rounding_mhz: LISTED_RATE_ROUNDING_MHZ,
     })
 }
 
@@ -99,6 +101,7 @@ pub(super) fn parse(raw: &str) -> Result<Vec<DisplayOutput>, String> {
                     refresh_mhz,
                     preferred: false,
                     interlaced: false,
+                    rounding_mhz: LISTED_RATE_ROUNDING_MHZ,
                 });
             let listed_as = observed.as_ref().and_then(|current| {
                 modes

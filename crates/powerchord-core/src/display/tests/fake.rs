@@ -32,6 +32,8 @@ pub struct FakeOutput {
     pub x: i32,
     pub scale: f64,
     pub rotated: bool,
+    /// Variable refresh, not reported by xrandr.
+    pub vrr: bool,
 }
 
 pub fn output(name: &'static str, modes: &[(u32, u32, u32)], current: usize) -> FakeOutput {
@@ -44,6 +46,7 @@ pub fn output(name: &'static str, modes: &[(u32, u32, u32)], current: usize) -> 
         x: 0,
         scale: 1.0,
         rotated: false,
+        vrr: false,
     }
 }
 
@@ -61,6 +64,10 @@ pub enum Reaction {
     MoveOther,
     /// Applies the mode at the first listed (lower) resolution instead.
     ChangeResolution,
+    /// Picks another mode of the same size and rate, if there is one.
+    WrongDuplicate,
+    /// Applies the mode but turns variable refresh on.
+    EnableVrr,
     /// A cable is pulled while the mode is being set.
     Unplug,
 }
@@ -164,7 +171,7 @@ impl FakeDesktop {
                     "enabled": o.enabled, "currentModeId": self.mode_id(o.current, (0, 0, 0)),
                     "preferredModes": ["1"], "modes": modes, "pos": {"x": o.x, "y": 0},
                     "scale": o.scale, "rotation": if o.rotated { 2 } else { 1 },
-                    "clones": [], "replicationSource": 0, "vrrPolicy": 2, "priority": id + 1,
+                    "clones": [], "replicationSource": 0, "vrrPolicy": if o.vrr { 1 } else { 0 }, "priority": id + 1,
                     "hdr": false, "wcg": false, "brightness": 0.8,
                 })
             })
@@ -184,7 +191,7 @@ impl FakeDesktop {
                     "id": id, "name": o.name, "width": w, "height": h,
                     "refreshRate": mhz as f64 / 1000.0, "x": o.x, "y": 0,
                     "scale": (o.scale * 100.0).round() / 100.0,
-                    "transform": if o.rotated { 1 } else { 0 }, "dpmsStatus": true, "vrr": false,
+                    "transform": if o.rotated { 1 } else { 0 }, "dpmsStatus": true, "vrr": o.vrr,
                     "disabled": !o.enabled, "currentFormat": "XRGB8888", "mirrorOf": "none",
                     "availableModes": modes, "colorManagementPreset": "srgb",
                     "sdrBrightness": 1.0, "sdrSaturation": 1.0, "sdrMinLuminance": 0.2,
@@ -210,7 +217,8 @@ impl FakeDesktop {
                 if o.enabled {
                     json["scale"] = o.scale.into();
                     json["transform"] = if o.rotated { "90" } else { "normal" }.into();
-                    json["adaptive_sync_status"] = "disabled".into();
+                    json["adaptive_sync_status"] =
+                        if o.vrr { "enabled" } else { "disabled" }.into();
                     json["current_mode"] = mode(&o.modes[o.current]);
                 }
                 json
@@ -376,6 +384,16 @@ impl CommandRunner for FakeDesktop {
                 } else {
                     Self::set_mode(&mut state, at, mode);
                 }
+            }
+            Reaction::WrongDuplicate => {
+                let modes = &state.outputs[at].modes;
+                let twin = (0..modes.len()).find(|&i| i != mode && modes[i] == modes[mode]);
+                let first = state.switches == 1;
+                Self::set_mode(&mut state, at, twin.filter(|_| first).unwrap_or(mode));
+            }
+            Reaction::EnableVrr => {
+                Self::set_mode(&mut state, at, mode);
+                state.outputs[at].vrr = true;
             }
             Reaction::Unplug => {
                 for (i, o) in state.outputs.iter_mut().enumerate() {

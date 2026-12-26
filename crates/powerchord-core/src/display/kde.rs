@@ -130,6 +130,7 @@ pub(super) fn parse(raw: &str) -> Result<Vec<DisplayOutput>, String> {
                         width: m.size.width,
                         height: m.size.height,
                         interlaced: false,
+                        rounding_mhz: 0,
                     })
                 })
                 .collect();
