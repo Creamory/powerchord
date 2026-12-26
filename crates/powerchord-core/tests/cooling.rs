@@ -120,6 +120,19 @@ fn switching_profiles_does_not_skip_the_recovery_period() {
     backend.set_chord(ChordId::MaxLlm).unwrap();
     backend.tick();
     assert_eq!(tree.fan(), "0,0");
+
+    // However often a profile is chosen, only ticks count.
+    for _ in 2..RECOVERY_TICKS {
+        for _ in 0..RECOVERY_TICKS {
+            backend.set_chord(ChordId::MaxLlm).unwrap();
+        }
+        backend.tick();
+        assert_eq!(tree.fan(), "0,0");
+    }
+    backend.set_chord(ChordId::MaxLlm).unwrap();
+    assert_eq!(tree.fan(), "0,0");
+    backend.tick();
+    assert_eq!(tree.fan(), "41,0");
 }
 
 #[test]
@@ -772,6 +785,14 @@ fn an_interface_that_cannot_be_read_is_not_offered_as_a_capability() {
     tree.write(FAN_SPEED, "another protocol\n");
     backend.tick();
     assert!(!offered(&backend));
+
+    // Without any write that could fail.
+    tree.write(FAN_SPEED, "0,0\n");
+    let mut backend = tree.backend_with(true, &TestClock::default());
+    assert!(offered(&backend));
+    tree.break_fan();
+    backend.tick();
+    assert!(!offered(&backend));
 }
 
 
@@ -896,16 +917,23 @@ fn full_speed_from_the_turbo_key_survives_failed_reads_and_writes() {
     tree.repair_fan("100,100\n");
     backend.tick();
     assert_eq!(tree.fan(), "100,100");
+
+    backend.shutdown().unwrap();
+    assert_eq!((tree.fan().as_str(), status(&backend).state), ("0,0", FanControlState::Firmware));
 }
 
 #[test]
 fn our_own_full_speed_is_never_mistaken_for_the_turbo_key() {
     let tree = Tree::acer();
     let mut backend = tree.backend();
-    backend.set_fan_mode(FanMode::Max).unwrap();
+    let mut profile = backend.snapshot().config.profile(ChordId::Max).clone();
+    profile.fan_mode = FanMode::Max;
+    backend.update_chord_profile(profile).unwrap();
+    backend.set_chord_hold(Some(ChordId::Max)).unwrap();
+    assert_eq!(tree.fan(), "100,100");
     // Leaving full speed fails once, so the readback still shows it afterwards.
     tree.break_fan();
-    backend.set_chord_hold(Some(ChordId::Low)).unwrap_err();
+    backend.set_chord_hold(None).unwrap_err();
     tree.repair_fan("100,100\n");
     backend.tick();
     assert_eq!(tree.fan(), "0,0");

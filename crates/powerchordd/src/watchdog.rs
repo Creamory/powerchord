@@ -72,6 +72,7 @@ mod tests {
     use crate::auth::Authorizer;
     use crate::server::Limits;
     use powerchord_core::MockNitro16Backend;
+    use tokio::time::timeout;
 
     /// Receiving end like systemd's, under a name that is unique to `label`.
     fn manager(label: &str) -> (String, tokio::net::UnixDatagram) {
@@ -94,11 +95,10 @@ mod tests {
         let stuck = daemon.backend.lock().await;
         let watchdog = Some(Watchdog::new(OsStr::new(&address)).unwrap());
         let control = tokio::spawn(control_loop(Arc::clone(&daemon), watchdog));
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-        }
         let mut message = [0; 32];
-        assert!(manager.try_recv(&mut message).is_err(), "the first tick is still waiting");
+        // The first tick is due at once, but cannot complete.
+        let early = timeout(Duration::from_millis(50), manager.recv(&mut message)).await;
+        assert!(early.is_err());
         drop(stuck);
         let length = manager.recv(&mut message).await.unwrap();
         assert_eq!(&message[..length], b"WATCHDOG=1");

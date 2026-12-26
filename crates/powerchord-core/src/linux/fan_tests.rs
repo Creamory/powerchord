@@ -51,6 +51,7 @@ struct FanState {
     current: Option<FanCommand>,
     writes: Vec<FanCommand>,
     refuses_writes: bool,
+    refuses_manual_speeds: bool,
 }
 
 /// Fan interface that records what it is told.
@@ -82,7 +83,8 @@ impl VendorExtension for FakeFans {
     fn apply_fan_command(&mut self, command: FanCommand, _: bool) -> Result<(), CoreError> {
         let mut state = self.state();
         state.writes.push(command);
-        if state.refuses_writes {
+        let manual = command != FanCommand::FIRMWARE;
+        if state.refuses_writes || (manual && state.refuses_manual_speeds) {
             return Err(CoreError::InvalidParameter("refused".into()));
         }
         state.current = Some(command);
@@ -132,8 +134,12 @@ fn a_driver_found_later_is_not_controlled_from_a_cached_gpu_temperature() {
         Box::new(clock.clone()),
         Box::new(move || Some(Box::new(Thermometer(sensor.clone())) as Box<dyn NvmlApi>)),
     );
-    // Nobody uses the GPU, so it is not asked again for a while.
-    assert_eq!(b.telemetry.gpu_temp_c, 41.0);
+    // Nobody uses the GPU, so it is not asked again for a while. That is only shown.
+    *clock.0.lock().unwrap() += 1;
+    b.tick();
+    let shown = b.telemetry.sensors.as_ref().unwrap().gpu_temp.clone();
+    assert_eq!((shown.valid_value(), shown.age_ms), (Some(41.0), Some(1000)));
+    assert_eq!(b.gpu_temp_now.status, SampleStatus::Stale);
     *gpu_temp.lock().unwrap() = 88.0;
     write_file(&t.sys.join(FAN_SPEED), "0,0\n");
     *clock.0.lock().unwrap() += 1;
@@ -187,6 +193,31 @@ fn an_interface_that_refuses_writes_is_not_a_capability_but_still_retried() {
 }
 
 #[test]
+fn a_refused_speed_is_reported_although_the_firmware_took_over() {
+    let t = cpu_tree("refused-speed");
+    let (mut b, fans) = with_fans(&t);
+    fans.state().refuses_manual_speeds = true;
+    assert!(b.set_fan_mode(FanMode::Max).unwrap_err().to_string().contains("refused"));
+    assert_eq!(fans.state().current, Some(FanCommand::FIRMWARE));
+    let status = b.snapshot().telemetry.sensors.unwrap().fan_control;
+    assert_eq!(status.state, crate::cooling::FanControlState::Fallback);
+}
+
+#[test]
+fn full_speed_set_elsewhere_is_not_overwritten_while_it_cannot_be_read() {
+    let t = cpu_tree("unreadable-turbo");
+    let (mut b, fans) = with_fans(&t);
+    b.tick();
+    fans.state().current = Some(FanCommand::MAX);
+    b.tick();
+    fans.state().writes.clear();
+    fans.state().current = None;
+    b.tick();
+    b.set_chord_hold(Some(ChordId::Low)).unwrap();
+    assert!(fans.state().writes.is_empty());
+}
+
+#[test]
 fn a_hanging_wifi_tool_stops_neither_cooling_nor_shutdown() {
     let t = cpu_tree("hanging-iw");
     fs::create_dir_all(t.sys.join("class/net/wlan0/wireless")).unwrap();
@@ -227,6 +258,10 @@ fn a_hanging_wifi_tool_stops_neither_cooling_nor_shutdown() {
 
     b.set_chord(ChordId::Low).unwrap();
     calls.recv_timeout(Duration::from_secs(10)).unwrap();
+    b.set_chord(ChordId::Low).unwrap();
     b.shutdown().unwrap();
     assert_eq!(fans.state().current, Some(FanCommand::FIRMWARE));
+    assert!(b.power.wifi.is_none());
+    drop(release);
+    assert_eq!(calls.iter().count(), 0, "the queued request is dropped");
 }

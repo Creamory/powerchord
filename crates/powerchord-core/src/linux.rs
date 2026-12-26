@@ -1140,9 +1140,7 @@ impl HardwareBackend for LinuxStandardBackend {
 
     fn shutdown(&mut self) -> Result<(), CoreError> {
         self.stopping = true;
-        if let Some(wifi) = &mut self.power.wifi {
-            wifi.stop();
-        }
+        self.power.wifi = None; // Queued commands are not started any more.
         let fans = match self.vendor.as_deref_mut() {
             Some(ext) => self.cooling.shutdown(ext, self.read_only),
             None => Ok(()),
