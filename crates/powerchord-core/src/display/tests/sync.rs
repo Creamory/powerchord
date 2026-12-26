@@ -143,21 +143,52 @@ fn profile_changes_are_followed_immediately() {
 }
 
 #[test]
-fn redetects_after_resume_and_hotplug_with_an_unchanged_request() {
+fn redetects_after_docking_with_an_unchanged_request() {
     let mut rig = Rig::new(panel());
     rig.poll();
-    for round in 0..2 {
-        rig.set_panel_mode(0); // the compositor restored its own default
-        if round == 0 {
-            rig.resume();
-        } else {
-            rig.replug("connected enabled");
-        }
+    for docking in [true, false] {
+        // The compositor loads the settings of the new setup, with its own panel mode.
+        rig.desktop.edit(|s| {
+            s.outputs = if docking { docked() } else { panel() };
+        });
+        rig.replug(if docking { "connected enabled" } else { "disconnected disabled" });
         assert_eq!(rig.poll(), None, "waits for the compositor to settle");
         let report = rig.run(4).unwrap();
         assert_eq!(report.status, DisplaySyncStatus::Applied);
         assert_eq!(rig.desktop.mhz("eDP-1"), 60_000);
     }
+}
+
+/// The last regular look was before the change, so only the event brings it to light.
+#[test]
+fn a_manual_change_right_before_resume_is_kept() {
+    for replug in [false, true] {
+        let mut rig = Rig::new(panel());
+        rig.poll();
+        rig.now += Duration::from_secs(3);
+        assert_eq!(rig.poll(), None);
+        rig.set_panel_mode(2);
+        rig.resume();
+        if replug {
+            rig.replug("connected enabled"); // came back with the same outputs
+        }
+        let report = rig.run(60).unwrap();
+        assert_eq!(report.status, DisplaySyncStatus::UserOverride);
+        assert_eq!((rig.desktop.switches(), rig.desktop.mhz("eDP-1")), (1, 120_000));
+
+        rig.request.target_hz = 165;
+        assert_eq!(rig.poll().unwrap().status, DisplaySyncStatus::Applied);
+    }
+}
+
+#[test]
+fn a_resume_retries_a_switch_that_failed_before() {
+    let mut rig = Rig::new(panel());
+    rig.desktop.edit(|s| s.reaction = Reaction::Reject);
+    rig.poll();
+    rig.desktop.edit(|s| s.reaction = Reaction::Obey);
+    rig.resume();
+    assert_eq!(rig.run(4).unwrap().status, DisplaySyncStatus::Applied);
 }
 
 #[test]
@@ -189,9 +220,8 @@ fn choosing_the_requested_rate_by_hand_ends_the_override() {
     rig.run(60);
     rig.set_panel_mode(1);
     assert_eq!(rig.run(60).unwrap().status, DisplaySyncStatus::AlreadyActive);
-    rig.set_panel_mode(0);
-    rig.resume();
-    rig.run(10);
+    rig.desktop.edit(|s| s.outputs = docked());
+    rig.run(60);
     assert_eq!(rig.desktop.mhz("eDP-1"), 60_000);
 }
 

@@ -4,9 +4,11 @@
 //! screen topology changes (docking, lid, hotplug, resume). Between those events the desktop is
 //! only observed.
 //!
-//! *Manual changes win.* When the panel's mode changes without a topology change, the user (or
-//! a compositor reload) did it. That mode is kept, across docking and resume too, until the
-//! requested rate changes, e.g. by switching to a profile with another rate.
+//! *Manual changes win.* When the panel's mode changes while the set of active outputs stays the
+//! same, the user (or a compositor reload) did it. That mode is kept, across docking and resume
+//! too, until the requested rate changes, e.g. by switching to a profile with another rate. The
+//! exception is a change made after the last observation and followed by docking: it cannot be
+//! told from the mode the compositor picked for the new setup.
 //!
 //! A rejected switch is not repeated before the request or the topology changes. Only failures
 //! to *read* the desktop are retried, with exponential backoff. If the desktop stops answering
@@ -255,12 +257,28 @@ struct Seen {
     panel: Option<DisplayOutput>,
 }
 
+impl Seen {
+    fn new(outputs: &[DisplayOutput]) -> Self {
+        Self {
+            outputs: connected_outputs(outputs),
+            panel: internal_panel(outputs).ok().cloned(),
+        }
+    }
+
+    fn runs(&self, target_hz: u16) -> bool {
+        let mode = self.panel.as_ref().and_then(|panel| panel.current.as_ref());
+        mode.is_some_and(|mode| matches_nominal(mode.refresh_mhz, target_hz))
+    }
+}
+
 pub struct SessionSync {
     session: DesktopSession,
     runner: Box<dyn CommandRunner + Send>,
     topology: Box<dyn TopologySource + Send>,
     lock: WriterLock,
     request: Option<SyncRequest>,
+    /// The request was not acted on yet; it overrules a manual change.
+    request_changed: bool,
     last_topology: Option<Topology>,
     apply_at: Option<Instant>,
     observe_at: Option<Instant>,
@@ -291,6 +309,7 @@ impl SessionSync {
             topology,
             lock,
             request: None,
+            request_changed: false,
             last_topology: None,
             apply_at: None,
             observe_at: None,
@@ -419,6 +438,7 @@ impl SessionSync {
     fn note_changes(&mut self, now: Instant, request: &SyncRequest) {
         if self.request.as_ref() != Some(request) {
             self.request = Some(request.clone());
+            self.request_changed = true;
             self.user_override = false;
             self.failures = 0;
             self.apply_at = Some(now);
@@ -432,8 +452,6 @@ impl SessionSync {
             self.apply_at = Some(now + SETTLE);
             self.recheck = true;
             self.failures = 0;
-            // The compositor may pick another mode by itself now; that is not a manual change.
-            self.seen = None;
             if let Some((_, at)) = &mut self.pending {
                 *at = now + SETTLE;
             }
@@ -471,12 +489,20 @@ impl SessionSync {
         now: Instant,
         request: &SyncRequest,
     ) -> Result<DisplayReport, String> {
+        if !self.request_changed {
+            // Only the topology changed. Look for a manual change since the last observation.
+            let seen = Seen::new(&query_outputs(backend, self.runner.as_ref())?);
+            if self.seen.as_ref().is_some_and(|before| chosen_by_user(before, &seen, request)) {
+                return self.observe(backend, now, request);
+            }
+        }
         let outcome = apply_refresh(
             backend,
             self.runner.as_ref(),
             request.target_hz,
             &request.config,
         )?;
+        self.request_changed = false;
         self.last_target = request.target_hz;
         Ok(self.conclude(backend, now, outcome))
     }
@@ -495,14 +521,10 @@ impl SessionSync {
         let mut report = DisplayReport::from_outcome(backend, self.last_target, &outcome);
         self.seen = None;
         if !outcome.outputs.is_empty() {
-            let panel = internal_panel(&outcome.outputs).ok().cloned();
-            if let Some(panel) = &panel {
+            if let Ok(panel) = internal_panel(&outcome.outputs) {
                 report = report.with_panel(panel);
             }
-            self.seen = Some(Seen {
-                outputs: connected_outputs(&outcome.outputs),
-                panel,
-            });
+            self.seen = Some(Seen::new(&outcome.outputs));
         }
         self.last = Some(outcome);
         report.reconciled()
@@ -516,23 +538,16 @@ impl SessionSync {
     ) -> Result<DisplayReport, String> {
         let outputs = query_outputs(backend, self.runner.as_ref())?;
         let panel = internal_panel(&outputs);
-        let seen = Seen {
-            outputs: connected_outputs(&outputs),
-            panel: panel.as_ref().ok().map(|p| (*p).clone()),
-        };
+        let seen = Seen::new(&outputs);
         if let Some(before) = self.seen.replace(seen.clone()) {
             if before.outputs != seen.outputs {
                 // Not visible in sysfs, or the compositor finished after the settle time.
                 self.apply_at = Some(now + SETTLE);
-            } else if wants_switch(request) && panel_mode_changed(&before, &seen) {
+            } else if wants_switch(request) && chosen_by_user(&before, &seen, request) {
                 self.user_override = true;
             }
         }
-        let running_target = seen
-            .panel
-            .as_ref()
-            .and_then(|p| p.current.as_ref())
-            .is_some_and(|mode| matches_nominal(mode.refresh_mhz, request.target_hz));
+        let running_target = seen.runs(request.target_hz);
 
         let new = |status, reason: Option<&str>| {
             DisplayReport::new(backend, request.target_hz, status, reason)
@@ -575,6 +590,15 @@ impl SessionSync {
             Some(&self.session.unsupported_reason()),
         )
     }
+}
+
+/// With the same outputs as before, another panel mode counts as a manual change, even if a
+/// resume or a reconnected cable makes the compositor a suspect too. With other outputs the
+/// compositor has just arranged a new setup.
+fn chosen_by_user(before: &Seen, after: &Seen, request: &SyncRequest) -> bool {
+    before.outputs == after.outputs
+        && panel_mode_changed(before, after)
+        && !after.runs(request.target_hz)
 }
 
 fn panel_mode_changed(before: &Seen, after: &Seen) -> bool {
