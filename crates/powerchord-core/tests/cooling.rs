@@ -460,10 +460,8 @@ fn machines_without_a_fan_interface_are_left_alone() {
 
 /// Configuration file with the custom-curve profile active.
 fn custom_config(tree: &Tree) -> std::path::PathBuf {
-    let config = powerchord_core::PowerChordConfig {
-        active_chord: ChordId::MaxLlm,
-        ..Default::default()
-    };
+    let mut config = powerchord_core::PowerChordConfig::default();
+    config.active_chord = ChordId::MaxLlm;
     let path = tree.path("../config.toml");
     config.save_to_path(&path).unwrap();
     path
@@ -562,10 +560,8 @@ fn a_driver_loaded_later_does_not_replace_saved_preferences() {
         fs::remove_dir_all(tree.path("devices/platform/acer-wmi")).unwrap();
         let path = tree.path("config.toml");
         if saved {
-            let config = PowerChordConfig {
-                battery_charge_limit_80: false,
-                ..PowerChordConfig::default()
-            };
+            let mut config = PowerChordConfig::default();
+            config.battery_charge_limit_80 = false;
             config.save_to_path(&path).unwrap();
         }
         let mut backend = LinuxStandardBackend::with_roots(

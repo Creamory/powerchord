@@ -22,7 +22,7 @@ use crate::gpu_usage::ensure_unused;
 use crate::platform::{
     self, finish_write, run_command, validate_brightness, CommandRunner, DeepPowerSave,
 };
-use crate::process::{terminate_verified, ProcessIdentity, TerminateError};
+use crate::process::{not_owned, terminate_verified, ProcessIdentity, TerminateError};
 use gpu_access::PortError;
 use gpu_poll::GpuPoll;
 
@@ -599,10 +599,15 @@ impl LinuxStandardBackend {
             .collect();
     }
 
-    pub(super) fn terminate_dgpu_process(&self, pid: u32) -> Result<(), CoreError> {
+    pub(super) fn terminate_dgpu_process(
+        &self,
+        pid: u32,
+        owner: Option<u32>,
+    ) -> Result<(), CoreError> {
         let expected = self.power.process_ids.get(&pid).ok_or(CoreError::ProcessNotFound(pid))?;
-        terminate_verified(&self.proc_root, pid, expected).map_err(|err| match err {
+        terminate_verified(&self.proc_root, pid, expected, owner).map_err(|err| match err {
             TerminateError::Gone => CoreError::ProcessNotFound(pid),
+            TerminateError::NotOwner => not_owned(pid),
             TerminateError::Io(err) => CoreError::Io(err),
         })
     }

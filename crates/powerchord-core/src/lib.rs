@@ -4,8 +4,9 @@ pub mod battery;
 pub mod chord;
 pub mod clock;
 pub mod config;
-pub mod cooling;
+pub mod config_store;
 pub mod control;
+pub mod cooling;
 pub mod cpu;
 pub mod device;
 pub mod diagnostics;
@@ -17,10 +18,10 @@ mod gpu_usage;
 pub mod linux;
 pub mod mock;
 pub mod nvml;
+pub mod platform;
+pub mod process;
 mod public_names;
 pub mod sensors;
-pub mod platform;
-mod process;
 pub mod telemetry;
 #[cfg(test)]
 mod testutil;
@@ -33,6 +34,7 @@ pub use clock::{Clock, SystemClock};
 pub use config::{
     AutomationConfig, KeyboardConfig, PowerChordConfig, RgbEffect, ThemeId, UsbOffCharging,
 };
+pub use config_store::is_rgb_hex;
 pub use cooling::{restore_firmware_fans, FanControlState, FanControlStatus, FanRestoreOutcome};
 pub use control::{
     control_id, ControlRange, ControlReport, ControlState, ControlStatus, ControlValue,

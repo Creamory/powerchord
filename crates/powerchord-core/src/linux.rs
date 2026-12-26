@@ -337,9 +337,9 @@ impl LinuxStandardBackend {
         self.last_note.as_deref()
     }
 
-    fn persist_config(&self) {
+    fn persist_config(&mut self) {
         if let Some(path) = &self.config_path {
-            let _ = self.config.save_to_path(path);
+            self.config.persist(path);
         }
     }
 
@@ -596,6 +596,34 @@ impl LinuxStandardBackend {
         applied
     }
 
+    /// Stops a process from the last snapshot. With an `owner`, only if it belongs to that user.
+    fn release_listed_process(&mut self, pid: u32, owner: Option<u32>) -> Result<(), CoreError> {
+        let proc_info = self
+            .telemetry
+            .dgpu_processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .cloned()
+            .ok_or(CoreError::ProcessNotFound(pid))?;
+
+        if !proc_info.releasable {
+            return Err(CoreError::InvalidParameter(format!(
+                "{} (PID {pid}) sistem süreci olduğu için sonlandırılamaz",
+                proc_info.name
+            )));
+        }
+
+        if self.read_only {
+            return Err(CoreError::InvalidParameter(
+                "Salt-okunur modda süreç sonlandırma devre dışı".to_string(),
+            ));
+        }
+
+        self.terminate_dgpu_process(pid, owner)?;
+        self.refresh_telemetry();
+        Ok(())
+    }
+
     fn detect_active_workload(&self) -> DetectedWorkload {
         let proc_names = scan_proc_comm_names(&self.proc_root);
 
@@ -638,6 +666,10 @@ impl LinuxStandardBackend {
     }
 
     fn run_automation(&mut self) {
+        // AC and workload changes are picked up from the same baseline once the hold ends.
+        if self.config.is_held() {
+            return;
+        }
         let auto = self.config.automation.clone();
         let on_ac = self.telemetry.on_ac_power;
 
@@ -1019,7 +1051,7 @@ impl HardwareBackend for LinuxStandardBackend {
             capabilities: self.capabilities.clone(),
             config: self.config.clone(),
             active_chord: self.config.active_chord,
-            telemetry,
+            telemetry: self.config.annotate(telemetry),
             sim: SimScenarioState {
                 hdmi_connected: !self.connected_dgpu_outputs(false).is_empty(),
                 discord_gpu_hog: false,
@@ -1061,7 +1093,19 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_chord(&mut self, chord: ChordId) -> Result<(), CoreError> {
+        self.config.cancel_hold();
         self.switch_chord_internal(chord, true)
+    }
+
+    fn set_chord_hold(&mut self, chord: Option<ChordId>) -> Result<(), CoreError> {
+        match self.config.apply_hold(chord) {
+            Some(target) => self.switch_chord_internal(target, false),
+            None => Ok(()),
+        }
+    }
+
+    fn chord_hold_active(&self) -> bool {
+        self.config.is_held()
     }
 
     fn set_fan_mode(&mut self, mode: FanMode) -> Result<(), CoreError> {
@@ -1168,30 +1212,11 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn release_dgpu_process(&mut self, pid: u32) -> Result<(), CoreError> {
-        let proc_info = self
-            .telemetry
-            .dgpu_processes
-            .iter()
-            .find(|p| p.pid == pid)
-            .cloned()
-            .ok_or(CoreError::ProcessNotFound(pid))?;
+        self.release_listed_process(pid, None)
+    }
 
-        if !proc_info.releasable {
-            return Err(CoreError::InvalidParameter(format!(
-                "{} (PID {pid}) sistem süreci olduğu için sonlandırılamaz",
-                proc_info.name
-            )));
-        }
-
-        if self.read_only {
-            return Err(CoreError::InvalidParameter(
-                "Salt-okunur modda süreç sonlandırma devre dışı".to_string(),
-            ));
-        }
-
-        self.terminate_dgpu_process(pid)?;
-        self.refresh_telemetry();
-        Ok(())
+    fn release_dgpu_process_for(&mut self, pid: u32, caller_uid: u32) -> Result<(), CoreError> {
+        self.release_listed_process(pid, Some(caller_uid))
     }
 
     fn report_display(&mut self, report: DisplayReport) -> Result<(), CoreError> {
@@ -1479,6 +1504,35 @@ mod tests {
         backend.apply_active_profile().unwrap();
         assert_eq!(read_trimmed(&bl.join("brightness")).as_deref(), Some("32768"));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn automation_waits_for_a_chord_hold_to_end() {
+        let (base, sysfs, proc) = make_temp_roots("hold-automation");
+        let ac = sysfs.join("class/power_supply/ACAD");
+        write_file(&ac.join("type"), "Mains\n");
+        write_file(&ac.join("online"), "1\n");
+        let mut backend = LinuxStandardBackend::with_roots(sysfs, proc, None, false, false);
+        backend.set_chord(ChordId::Max).unwrap();
+        backend.set_chord_hold(Some(ChordId::Low)).unwrap();
+        backend.tick();
+
+        write_file(&ac.join("online"), "0\n");
+        backend.tick();
+        write_file(&ac.join("online"), "1\n");
+        backend.tick();
+        backend.set_chord_hold(None).unwrap();
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Max);
+
+        backend.set_chord_hold(Some(ChordId::Max)).unwrap();
+        write_file(&ac.join("online"), "0\n");
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Max, "the hold wins on battery");
+        backend.set_chord_hold(None).unwrap();
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Low, "then automation catches up");
         let _ = fs::remove_dir_all(&base);
     }
 

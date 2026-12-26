@@ -1,7 +1,13 @@
+mod auth;
 mod dbus_bridge;
+mod holds;
+mod server;
+mod socket;
+#[cfg(test)]
+mod test_bus;
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -9,13 +15,15 @@ use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use powerchord_core::{
-    FanRestoreOutcome, HardwareBackend, LinuxStandardBackend, MockNitro16Backend, PowerChordConfig,
+    CoreError, FanRestoreOutcome, HardwareBackend, LinuxStandardBackend, MockNitro16Backend,
+    PowerChordConfig,
 };
 use powerchord_ipc::{default_daemon_socket_path, IpcRequest, IpcResponse};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Mutex;
+use tokio::sync::OwnedMutexGuard;
 use tracing::{error, info, warn};
+
+use crate::auth::{Authorizer, SystemSessions};
+use crate::server::{Daemon, Limits, SharedBackend};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum BackendArg {
@@ -61,8 +69,6 @@ struct Args {
     restore_firmware_fans: bool,
 }
 
-type SharedBackend = Arc<Mutex<Box<dyn HardwareBackend>>>;
-
 fn current_uid() -> u32 {
     fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000)
 }
@@ -97,6 +103,10 @@ fn apply_request(backend: &mut dyn HardwareBackend, request: IpcRequest) -> IpcR
         IpcRequest::ReportDisplay { report } => backend.report_display(report),
     };
 
+    respond(backend, result)
+}
+
+fn respond(backend: &dyn HardwareBackend, result: Result<(), CoreError>) -> IpcResponse {
     match result {
         Ok(()) => IpcResponse::Ok {
             snapshot: Box::new(backend.snapshot()),
@@ -104,73 +114,6 @@ fn apply_request(backend: &mut dyn HardwareBackend, request: IpcRequest) -> IpcR
         Err(err) => IpcResponse::Error {
             message: err.to_string(),
         },
-    }
-}
-
-fn is_authorized_peer(peer_uid: Option<u32>, daemon_uid: u32) -> bool {
-    match peer_uid {
-        Some(uid) => uid == 0 || uid == daemon_uid || (uid >= 1000 && uid != 65534),
-        None => false,
-    }
-}
-
-async fn handle_client(stream: UnixStream, backend: SharedBackend, daemon_uid: u32) {
-    let peer_uid = stream.peer_cred().ok().map(|c| c.uid());
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        match reader.read_line(&mut line).await {
-            Ok(0) => break,
-            Ok(_) => {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let response = match serde_json::from_str::<IpcRequest>(trimmed) {
-                    Ok(req) => {
-                        if !matches!(req, IpcRequest::GetSnapshot)
-                            && !is_authorized_peer(peer_uid, daemon_uid)
-                        {
-                            IpcResponse::Error {
-                                message: format!(
-                                    "yetkisiz IPC istemcisi (uid={peer_uid:?}): durum değiştirme reddedildi"
-                                ),
-                            }
-                        } else {
-                            let mut guard = backend.lock().await;
-                            apply_request(guard.as_mut(), req)
-                        }
-                    }
-                    Err(err) => IpcResponse::Error {
-                        message: format!("invalid JSON request: {err}"),
-                    },
-                };
-                match serde_json::to_string(&response) {
-                    Ok(mut json) => {
-                        json.push('\n');
-                        if let Err(err) = write_half.write_all(json.as_bytes()).await {
-                            warn!("failed to write response: {err}");
-                            break;
-                        }
-                        if let Err(err) = write_half.flush().await {
-                            warn!("failed to flush response: {err}");
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        error!("failed to serialize response: {err}");
-                        break;
-                    }
-                }
-            }
-            Err(err) => {
-                warn!("client read error: {err}");
-                break;
-            }
-        }
     }
 }
 
@@ -197,23 +140,26 @@ fn restore_fans_and_exit() -> ExitCode {
 
 /// Restores hardware state while this process still owns the backend, so that the result does not
 /// depend on which task drops the last reference. Returns whether that succeeded.
-async fn shut_down_backend(backend: &SharedBackend) -> bool {
+///
+/// The backend stays locked from the first attempt on. Clients that are still connected could
+/// otherwise change the hardware again before the process is gone.
+async fn shut_down_backend(
+    backend: SharedBackend,
+) -> (bool, OwnedMutexGuard<Box<dyn HardwareBackend>>) {
+    let mut backend = backend.lock_owned().await;
     for attempt in 1..=5 {
-        {
-            let mut backend = backend.lock().await;
-            match backend.shutdown() {
-                Ok(()) => {
-                    let sensors = backend.snapshot().telemetry.sensors;
-                    let fans = sensors.map(|s| s.fan_control.state);
-                    info!(?fans, "backend shut down");
-                    return true;
-                }
-                Err(err) => error!(attempt, "failed to restore hardware state: {err}"),
+        match backend.shutdown() {
+            Ok(()) => {
+                let sensors = backend.snapshot().telemetry.sensors;
+                let fans = sensors.map(|s| s.fan_control.state);
+                info!(?fans, "backend shut down");
+                return (true, backend);
             }
+            Err(err) => error!(attempt, "failed to restore hardware state: {err}"),
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    false
+    (false, backend)
 }
 
 async fn shutdown_signal() {
@@ -264,16 +210,12 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         .config
         .unwrap_or_else(PowerChordConfig::default_config_path);
 
-    if let Some(parent) = socket_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    if socket_path.exists() {
-        fs::remove_file(&socket_path)?;
-    }
-
     let uid = current_uid();
+    // Before the backend, which applies the saved profile to the hardware on creation.
+    // Every desktop user may connect to the root daemon; `auth` decides what they may do.
+    let socket_mode = if uid == 0 { 0o666 } else { 0o600 };
+    let (listener, _socket_guard) = socket::bind(&socket_path, socket_mode)?;
+    let listener = tokio::net::UnixListener::from_std(listener)?;
     let selected_backend = if args.mock {
         BackendArg::Mock
     } else {
@@ -319,12 +261,8 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
     };
 
-    let backend: SharedBackend = Arc::new(Mutex::new(backend_box));
-    let listener = UnixListener::bind(&socket_path)?;
-    if uid == 0 {
-        // Allow desktop user clients to reach the root daemon socket.
-        let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666));
-    }
+    let sessions = Box::new(SystemSessions::new());
+    let daemon = Daemon::new(backend_box, Authorizer::new(uid, sessions), Limits::default());
 
     info!(
         backend = mode_label,
@@ -336,7 +274,7 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     // Keep the D-Bus connection alive for the lifetime of the daemon if enabled.
     let _dbus_conn = if !args.no_dbus && (uid == 0 || args.dbus_session) {
-        dbus_bridge::start_dbus_bridge(Arc::clone(&backend), args.dbus_session).await
+        dbus_bridge::start_dbus_bridge(Arc::clone(&daemon), args.dbus_session).await
     } else {
         if !args.no_dbus {
             info!("root olmadığı için System D-Bus köprüsü atlandı (--dbus-session ile test edilebilir)");
@@ -344,52 +282,32 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         None
     };
 
-    let ticker_backend = Arc::clone(&backend);
+    let ticker_daemon = Arc::clone(&daemon);
     let mut ticker = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
             interval.tick().await;
-            let mut guard = ticker_backend.lock().await;
-            guard.tick();
+            ticker_daemon.tick().await;
         }
     });
 
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
     let mut exit_code = ExitCode::SUCCESS;
-
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => {
-                info!("shutdown signal received, stopping powerchordd");
-                break;
-            }
-            // Without ticks nothing follows the temperatures any more. Restore and let the service
-            // manager restart us.
-            result = &mut ticker => {
-                error!("control loop stopped unexpectedly: {result:?}");
-                exit_code = ExitCode::FAILURE;
-                break;
-            }
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, _)) => {
-                        let client_backend = Arc::clone(&backend);
-                        tokio::spawn(handle_client(stream, client_backend, uid));
-                    }
-                    Err(err) => {
-                        error!("accept error: {err}");
-                    }
-                }
-            }
+    tokio::select! {
+        () = shutdown_signal() => info!("shutdown signal received, stopping powerchordd"),
+        // Without ticks nothing follows the temperatures any more. Restore and let the service
+        // manager restart us.
+        result = &mut ticker => {
+            error!("control loop stopped unexpectedly: {result:?}");
+            exit_code = ExitCode::FAILURE;
         }
+        () = Arc::clone(&daemon).serve(listener) => {}
     }
 
     ticker.abort();
-    if !shut_down_backend(&backend).await {
+    let (restored, _locked) = shut_down_backend(Arc::clone(&daemon.backend)).await;
+    if !restored {
         exit_code = ExitCode::FAILURE;
     }
-    let _ = fs::remove_file(&socket_path);
     info!("powerchordd exited");
     Ok(exit_code)
 }
