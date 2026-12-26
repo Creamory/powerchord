@@ -19,8 +19,14 @@ const FILE_NAME: &str = "gpu-power-limits.json";
 pub(crate) struct LimitRecord {
     /// Limit in force before our first change.
     pub original: u64,
-    /// Last value we set. Any other value in force belongs to somebody else.
+    /// Last value we set. A value in force that is not named here belongs to somebody else.
     pub last_set: u64,
+    /// Our value before that. Set until `last_set` was read back, as either may be in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<u64>,
+    /// Where firmware was seen to move `last_set` when the range no longer had room for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clamped: Option<u64>,
 }
 
 /// The file, keyed by GPU identity.
@@ -82,7 +88,7 @@ mod tests {
         let t = TempTree::new("ownership");
         let file = OwnershipFile::new(&t.base);
         let path = t.base.join(FILE_NAME);
-        let record = |original| LimitRecord { original, last_set: 5 };
+        let record = |original| LimitRecord { original, last_set: 5, previous: None, clamped: None };
         file.update("a", Some(record(1))).unwrap();
         file.update("b", Some(record(2))).unwrap();
         file.update("a", Some(record(3))).unwrap();
