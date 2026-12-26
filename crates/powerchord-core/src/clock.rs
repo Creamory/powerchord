@@ -101,7 +101,9 @@ mod tests {
     #[test]
     fn kernel_clocks_advance_and_agree() {
         let clock = SystemClock;
-        assert!(clock.monotonic() > Duration::ZERO);
-        assert!(clock.boottime() >= clock.monotonic());
+        // In this order: on a machine that never slept, the later reading is the larger one.
+        let monotonic = clock.monotonic();
+        assert!(monotonic > Duration::ZERO);
+        assert!(clock.boottime() >= monotonic);
     }
 }
