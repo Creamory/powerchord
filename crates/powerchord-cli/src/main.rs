@@ -204,8 +204,8 @@ fn print_snapshot(snap: &SystemSnapshot) {
         if snap.read_only { " [salt-okunur]" } else { "" }
     );
     println!(
-        "  CPU           : {:.1} °C  |  Yük {:.0}%  |  EPP {}  |  Boost {}",
-        t.cpu_temp_c,
+        "  CPU           : {}  |  Yük {:.0}%  |  EPP {}  |  Boost {}",
+        diagnostics::cpu_temp_summary(t),
         t.cpu_usage_pct,
         profile.cpu_epp,
         if profile.cpu_boost { "açık" } else { "kapalı" }
@@ -226,8 +226,9 @@ fn print_snapshot(snap: &SystemSnapshot) {
         );
     }
     println!(
-        "  Fanlar        : Mod {}  |  CPU {} RPM ({}%)  |  GPU {} RPM ({}%)",
-        profile.fan_mode, t.cpu_fan_rpm, t.cpu_fan_pct, t.gpu_fan_rpm, t.gpu_fan_pct
+        "  Fanlar        : Mod {}  |  {}",
+        profile.fan_mode,
+        diagnostics::fan_summary(t)
     );
     println!(
         "  Pil           : {:.0}%  |  {}  |  {:.1} W  |  Kalan: {}",
