@@ -116,9 +116,7 @@ if [[ $mode == rollback ]]; then
   if has_systemd && is_recorded "$damx"; then
     # Aborts if systemd gives no clear answer. Running this again continues here.
     query_unit powerchordd.service
-    # load is set by query_unit.
-    # shellcheck disable=SC2154
-    if [[ $load != not-found || -e $root/usr/bin/powerchordd || -d $state/previous ]]; then
+    if daemon_present; then
       echo "$damx stays off until PowerChord is uninstalled, which replaces it as well."
     elif ! restore_damx; then
       warn "$damx could not be restored. Fix the cause and run $0 --rollback again."
@@ -246,8 +244,14 @@ roll_back() {
     install -Dm644 "$previous/blacklist" "$blacklist" || failed=1
   fi
   restore_modules || failed=1
-  if [[ ! -e $previous/damx-recorded ]]; then
-    restore_damx || failed=1
+  if [[ ! -e $previous/damx-recorded ]] && is_recorded "$damx"; then
+    if ! query_unit powerchordd.service; then
+      failed=1
+    elif daemon_present; then
+      warn "$damx stays off, because PowerChord replaces it as well."
+    else
+      restore_damx || failed=1
+    fi
   fi
   if ((failed)); then
     warn "Rollback is incomplete. The original state is kept in $previous."

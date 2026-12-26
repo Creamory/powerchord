@@ -106,6 +106,11 @@ acer_driver_present() {
     -d $state/acer-previous ]] || compgen -G "$root/usr/src/powerchord-acer-wmi-*" >/dev/null
 }
 
+# The same for the daemon. Needs the answer of "query_unit powerchordd.service" in load.
+daemon_present() {
+  [[ $load != not-found || -e $root/usr/bin/powerchordd || -d $state/previous ]]
+}
+
 is_recorded() {
   [[ -f $state/services ]] && grep -qF -- "$1 " "$state/services"
 }
@@ -192,12 +197,17 @@ restore_service() {
   esac
 }
 
-# Restores every recorded service that is not listed in the file $1. Keeps going after errors.
+# Restores every recorded service that is not listed in the file $1, except DAMX while the Acer
+# driver replaces it. Keeps going after errors.
 restore_services_except() {
   local keep=$1 unit enabled active failed=0
   [[ -f $state/services ]] || return 0
   while read -r unit enabled active; do
     if [[ -f $keep ]] && grep -qF -- "$unit " "$keep"; then
+      continue
+    fi
+    if [[ $unit == "$damx" ]] && acer_driver_present; then
+      echo "$damx stays off, because the Acer driver replaces it as well."
       continue
     fi
     if ! restore_service "$unit" "$enabled" "$active"; then
@@ -213,7 +223,8 @@ save_files() {
   rm -rf -- "${state:?}/previous.tmp"
   mkdir -p "$state/previous.tmp/files" || return 1
   save_previous() {
-    [[ -e $root$3 ]] || return 0
+    # -e alone is false for a dangling link.
+    [[ -e $root$3 || -L $root$3 ]] || return 0
     mkdir -p "$state/previous.tmp/files${3%/*}" &&
       cp -a -- "$root$3" "$state/previous.tmp/files$3"
   }
@@ -225,7 +236,7 @@ restore_files() {
   local failed=0
   restore_previous() {
     local saved=$state/previous/files$3
-    if [[ -e $saved ]]; then
+    if [[ -e $saved || -L $saved ]]; then
       cp -a -- "$saved" "$root$3.powerchord-new" && mv -f -- "$root$3.powerchord-new" "$root$3"
     else
       rm -f -- "$root${3:?}" "$root${3:?}.powerchord-new"
@@ -317,10 +328,12 @@ rollback_transaction() {
     warn "Rollback is incomplete. State is kept in $state. Run install.sh or uninstall.sh again."
     return 1
   fi
-  if [[ -f $state/previous/services ]]; then
-    write_atomic "$state/services" <"$state/previous/services"
-  else
-    rm -f -- "${state:?}/services"
+  local kept=''
+  if acer_driver_present && ! grep -qsF -- "$damx " "$state/previous/services"; then
+    kept=$(grep -sF -- "$damx " "$state/services")
   fi
+  { cat -- "$state/previous/services" 2>/dev/null; echo "$kept"; } | grep . |
+    write_atomic "$state/services"
+  [[ -s $state/services ]] || rm -f -- "${state:?}/services"
   commit_transaction
 }
