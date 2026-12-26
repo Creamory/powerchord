@@ -188,8 +188,12 @@ impl Daemon {
         let mut response = {
             let mut backend = self.backend.lock().await;
             let response = match (access, request) {
-                (Access::OwnProcess, IpcRequest::ReleaseDgpuProcess { pid }) if uid != 0 => {
-                    let released = backend.release_dgpu_process_for(pid, uid);
+                (Access::OwnProcess, IpcRequest::ReleaseDgpuProcess { pid, start_time })
+                    if uid != 0 =>
+                {
+                    let released = backend
+                        .confirm_dgpu_process(pid, start_time)
+                        .and_then(|()| backend.release_dgpu_process_for(pid, uid));
                     crate::respond(backend.as_ref(), released)
                 }
                 (_, request) => crate::apply_request(backend.as_mut(), request),
@@ -216,7 +220,10 @@ fn denied(message: String) -> IpcResponse {
 
 /// Sensor values stay visible. Anything naming other users' processes or files does not. Free
 /// text can contain both, so it is dropped as a whole.
+///
+/// `read_only` tells the display session client not to switch modes for a user without a session.
 fn redact(snapshot: &mut SystemSnapshot) {
+    snapshot.read_only = true;
     let telemetry = &mut snapshot.telemetry;
     telemetry.dgpu_processes.clear();
     telemetry.dgpu_wake_reasons.clear();
@@ -368,9 +375,24 @@ mod tests {
         let limited = snapshot(ask(&daemon, BOB, &IpcRequest::GetSnapshot).await);
         assert!(limited.telemetry.dgpu_processes.is_empty());
         assert!(limited.telemetry.dgpu_wake_reasons.is_empty());
+        assert!(limited.read_only && !full.read_only, "a session agent must not act on it");
         assert_eq!(limited.telemetry.cpu_temp_c, full.telemetry.cpu_temp_c);
         let text = serde_json::to_string(&limited).unwrap();
         assert!(!text.contains("Discord"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_release_must_name_the_listed_process() {
+        let daemon = daemon(&FakeSessions::with(&[ALICE]), Limits::default());
+        let full = snapshot(ask(&daemon, ALICE, &IpcRequest::GetSnapshot).await);
+        let pid = full.telemetry.dgpu_processes[0].pid;
+        for uid in [DAEMON, ALICE] {
+            let stale = IpcRequest::ReleaseDgpuProcess { pid, start_time: Some(1) };
+            assert!(matches!(ask(&daemon, uid, &stale).await, IpcResponse::Error { .. }));
+        }
+        let from_old_client = IpcRequest::ReleaseDgpuProcess { pid, start_time: None };
+        let after = snapshot(ask(&daemon, ALICE, &from_old_client).await);
+        assert!(after.telemetry.dgpu_processes.is_empty());
     }
 
     #[tokio::test]

@@ -27,15 +27,21 @@ fi
 # shellcheck disable=SC2053
 [[ -n ${FAIL_TOO:-} && $command == $FAIL_TOO ]] && exit 1
 registered=$POWERCHORD_TEST_ROOT.dkms
+package=powerchord-acer-wmi/0.1.0
+kernel=7.4 arch=x86_64
+[[ $command =~ \ -k\ ([^ ]+)\ -a\ ([^ ]+) ]] && kernel=${BASH_REMATCH[1]} arch=${BASH_REMATCH[2]}
 case $command in
   "dkms status"*) cat "$registered" 2>/dev/null ;;
   "dkms add"*)
     [[ ! -e $registered ]] || exit 3
-    echo "powerchord-acer-wmi/0.1.0: added" >"$registered"
+    echo "$package: added" >"$registered"
     ;;
   "dkms build"* | "dkms install"*)
     [[ -e $registered && -e $POWERCHORD_TEST_ROOT/usr/src/powerchord-acer-wmi-0.1.0/dkms.conf ]] || exit 3
-    [[ $1 == build ]] || echo "powerchord-acer-wmi/0.1.0, 7.4, x86_64: installed" >"$registered"
+    result=installed
+    [[ $1 == install ]] || result=built
+    others=$(grep -v -e ": added" -e ", $kernel, $arch:" "$registered")
+    printf '%s\n' ${others:+"$others"} "$package, $kernel, $arch: $result" >"$registered"
     ;;
   "dkms remove"*) rm "$registered" 2>/dev/null || exit 3 ;;
   "modprobe -r "*) rmdir "$modules/$2" ;;
@@ -70,6 +76,7 @@ begin() {
     "$POWERCHORD_TEST_ROOT/run/systemd/system"
   echo "$2" >"$POWERCHORD_TEST_ROOT/sys/class/dmi/id/sys_vendor"
   : >"$LOG"
+  snapshot=$POWERCHORD_TEST_ROOT/var/lib/powerchord/acer-previous
 }
 loaded() { ls "$POWERCHORD_TEST_ROOT/sys/module"; }
 blacklisted() { [[ -e $POWERCHORD_TEST_ROOT/etc/modprobe.d/powerchord-acer.conf ]]; }
@@ -130,7 +137,6 @@ expect_original
 begin incomplete-rollback-keeps-the-snapshot Acer
 run || fail "install"
 touch "$(source_copy)/old"
-snapshot=$POWERCHORD_TEST_ROOT/var/lib/powerchord/acer-previous
 for second in "dkms add*" "dkms install*" "dkms remove*" "modprobe powerchord_acer_wmi"; do
   # The upgrade fails while building, then restoring the old driver fails as well.
   FAIL_ON="dkms build*" FAIL_TOO=$second run && fail "upgrade succeeded"
@@ -148,6 +154,47 @@ run || fail "retry"
 [[ ! -e $snapshot && $(loaded) == powerchord_acer_wmi ]] || fail "retry did not complete"
 run --rollback || fail "rollback"
 expect_original
+
+begin dkms-state-is-kept-per-kernel Acer
+run || fail "install"
+touch "$(source_copy)/old"
+all_kernels="powerchord-acer-wmi/0.1.0, 7.2, aarch64: built
+powerchord-acer-wmi/0.1.0, 7.3-lts, x86_64: installed
+powerchord-acer-wmi/0.1.0, 7.4, x86_64: installed"
+echo "$all_kernels" >"$POWERCHORD_TEST_ROOT.dkms"
+new_build="dkms build -m powerchord-acer-wmi -v 0.1.0"
+FAIL_ON=$new_build run && fail "upgrade succeeded"
+[[ $(sort "$POWERCHORD_TEST_ROOT.dkms") == "$all_kernels" ]] || fail "not restored: $(cat "$POWERCHORD_TEST_ROOT.dkms")"
+[[ ! -e $snapshot ]] || fail "snapshot kept after a complete rollback"
+for lost in "dkms install*-k 7.3-lts -a x86_64" "dkms build*-k 7.2 -a aarch64"; do
+  FAIL_ON=$new_build FAIL_TOO=$lost run && fail "upgrade succeeded"
+  grep -q "incomplete" "$tmp/output" || fail "does not say that the rollback is incomplete: $lost"
+  grep -qF "7.4, x86_64: installed" "$POWERCHORD_TEST_ROOT.dkms" || fail "gave up on the other kernels"
+  [[ $(loaded) == powerchord_acer_wmi ]] || fail "old driver not loaded"
+  [[ -e $snapshot/source/old ]] || fail "snapshot lost"
+done
+# The snapshot still knows every kernel, also after a second failure.
+FAIL_ON=$new_build run && fail "upgrade succeeded"
+[[ $(sort "$POWERCHORD_TEST_ROOT.dkms") == "$all_kernels" ]] || fail "not restored by the retry"
+# An upgrade serves the kernels that had the driver, but only the running one must work.
+FAIL_ON="dkms install*-k 7.3-lts*" run || fail "upgrade"
+grep -q "7.3-lts" "$tmp/output" || fail "does not mention the kernel without driver"
+echo "$all_kernels" >"$POWERCHORD_TEST_ROOT.dkms"
+run || fail "upgrade"
+grep -qF "7.3-lts, x86_64: installed" "$POWERCHORD_TEST_ROOT.dkms" || fail "other kernel lost its driver"
+run --rollback || fail "rollback"
+expect_original
+
+begin older-dkms-output-is-understood Acer
+run || fail "install"
+printf '%s\n' "powerchord-acer-wmi, 0.1.0, 7.3, x86_64: installed (original_module exists)" \
+  "powerchord-acer-wmi, 0.1.0, 7.4, x86_64: installed" >"$POWERCHORD_TEST_ROOT.dkms"
+FAIL_ON=$new_build run && fail "upgrade succeeded"
+grep -qF "7.3, x86_64: installed" "$POWERCHORD_TEST_ROOT.dkms" || fail "not restored"
+echo "powerchord-acer-wmi/0.1.0 unexpected" >"$POWERCHORD_TEST_ROOT.dkms"
+: >"$LOG"
+run && fail "went on without understanding DKMS"
+if grep -qE "^(dkms (add|remove)|modprobe)" "$LOG"; then fail "changed something"; fi
 
 begin rollback-can-be-retried Acer
 run || fail "install"

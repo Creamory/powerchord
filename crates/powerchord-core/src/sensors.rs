@@ -35,7 +35,8 @@ use crate::public_names::{
 pub const STALE_RETENTION: Duration = Duration::from_secs(10);
 /// Age after which samples in an unrefreshed snapshot (stalled tick, resume) become stale.
 pub const SNAPSHOT_STALE_AFTER: Duration = Duration::from_secs(5);
-/// How long a driver reading counts as current. An idle GPU is asked less often than every tick.
+/// How long a driver reading is displayed as current. An idle GPU is asked less often than every
+/// tick. Fans may only be controlled from a reading of the same evaluation, that is of age zero.
 pub const NVML_FRESH_FOR: Duration = Duration::from_secs(2);
 
 /// Plausible temperature range. Zero is excluded on purpose: firmware reports it for absent
@@ -905,13 +906,15 @@ pub fn select_cpu_temp(channels: &[SensorChannel]) -> SensorSample {
 /// Picks the discrete GPU temperature.
 ///
 /// `nvml` is the last driver reading of the running GPU and its age, if any. Without a current one
-/// the GPU's own hwmon device is used, then a vendor or labelled embedded controller sensor. An
-/// old driver reading is only reported as stale, so it is never used to control anything.
+/// the GPU's own hwmon device is used, then a vendor or labelled embedded controller sensor. A
+/// driver reading older than `max_age` is only reported as stale. Control needs zero, because an
+/// idle GPU is not asked on every tick; see [`NVML_FRESH_FOR`] for what may be displayed.
 pub fn select_gpu_temp(
     channels: &[SensorChannel],
     power: GpuPower,
     bdf: Option<&str>,
     nvml: Option<(f32, Duration)>,
+    max_age: Duration,
 ) -> SensorSample {
     match power {
         GpuPower::Suspended => return SensorSample::unavailable(SampleStatus::Suspended),
@@ -921,7 +924,7 @@ pub fn select_gpu_temp(
     let nvml = nvml.and_then(|(temp, age)| {
         let mut sample = SensorSample::valid(plausible_temp(temp)?, "nvml");
         sample.age_ms = Some(age.as_millis() as u64);
-        if age > NVML_FRESH_FOR {
+        if age > max_age {
             sample.status = SampleStatus::Stale;
         }
         Some(sample)

@@ -317,7 +317,7 @@ fn print_snapshot(snap: &SystemSnapshot) {
         "  Backend       : {}{}{}",
         snap.backend_name,
         if snap.is_mock { " [sim]" } else { "" },
-        if snap.read_only { " [salt-okunur]" } else { "" }
+        if snap.read_only { " [sizin için salt-okunur]" } else { "" }
     );
     println!(
         "  CPU           : {}  |  Yük {:.0}%  |  EPP {}  |  Boost {}",

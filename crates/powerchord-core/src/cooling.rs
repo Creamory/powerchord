@@ -11,7 +11,15 @@
 //! 4. A suspended GPU has no temperature. Its fan is left to the firmware while the CPU fan keeps
 //!    following its curve. A running GPU without a readable temperature is a failure (rule 1).
 //! 5. Full speed set by someone else, such as the Acer turbo key, stays until it is cleared there or
-//!    a mode is requested here. That key also overclocks, so lowering the fans would be unsafe.
+//!    the user chooses a profile, fan mode or curve here. Automation, holds, AC changes and resume
+//!    leave it alone. That key also overclocks, so lowering the fans would be unsafe.
+//!
+//! Rule 5 has limits, because all that can be seen is a readback of 100 % for both fans:
+//!
+//! - While PowerChord itself commands full speed, by mode or by curve, a press of the key changes
+//!   nothing visible. The fans then follow PowerChord, as if the key had not been pressed.
+//! - Full speed found when taking over an interface counts as left behind by a crashed run.
+//! - Stopping the daemon returns the fans to the firmware in any case.
 //!
 //! The desired state is submitted every tick. The provider skips the write when its own record
 //! and the readback both show it, so changes made behind our back are corrected within a second.
@@ -73,6 +81,15 @@ pub struct FanControlStatus {
     pub gpu_duty_pct: Option<u8>,
 }
 
+/// Who wants a profile to be put in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOrigin {
+    /// Somebody chose this profile, fan mode or curve.
+    User,
+    /// Automation, a profile hold or a change that does not concern the fans.
+    Automatic,
+}
+
 /// Temperatures for one evaluation.
 #[derive(Debug, Clone, Copy)]
 pub struct CoolingInputs<'a> {
@@ -127,6 +144,9 @@ pub struct CoolingController {
     reassert_ticks: u32,
     /// Ticks since a manual speed was last rewritten.
     manual_ticks: u32,
+    /// Something other than full speed was confirmed since we last asked for full speed. If it
+    /// shows up in the readback now, someone else has set it.
+    left_max: bool,
     /// Full speed was set by someone else and is left alone.
     external_max: bool,
     stopped: bool,
@@ -145,7 +165,7 @@ impl CoolingController {
             return;
         }
         let result = restore_with_retry(vendor);
-        self.record(FanCommand::FIRMWARE, result);
+        let _ = self.record(FanCommand::FIRMWARE, result);
     }
 
     /// Call after resume or an AC change, when the firmware or driver may have changed the fans.
@@ -159,11 +179,14 @@ impl CoolingController {
         self.gpu_curve.reset();
     }
 
-    /// Applies a requested mode right away. Custom speeds need a fresh sample, so they start with
-    /// the next [`step`](Self::step).
-    pub fn request_mode(
+    /// Applies a newly chosen profile right away, under the same rules as [`step`](Self::step), so
+    /// `inputs` must be fresh. The setting is always written, which tells the caller whether the
+    /// interface works.
+    pub fn request(
         &mut self,
-        mode: FanMode,
+        profile: &ChordProfile,
+        inputs: CoolingInputs<'_>,
+        origin: RequestOrigin,
         vendor: &mut dyn VendorExtension,
         read_only: bool,
     ) -> Result<(), CoreError> {
@@ -171,26 +194,45 @@ impl CoolingController {
         if self.stopped || read_only || !vendor.has_fan_control() {
             return Ok(());
         }
-        self.external_max = false;
+        if origin == RequestOrigin::User {
+            self.claim();
+        }
+        if self.yields_to_external_max(vendor) {
+            return Ok(());
+        }
         // Applying a profile can change firmware fan behaviour, so do not trust the record.
         vendor.invalidate_fan_state();
-        let command = match mode {
-            FanMode::Auto => FanCommand::FIRMWARE,
-            FanMode::Max => FanCommand::MAX,
-            // Rewrite what is in effect, which tells the caller whether the interface works.
-            FanMode::Custom => self.applied.unwrap_or(FanCommand::FIRMWARE),
-        };
         // Switching between custom profiles must not skip the recovery period.
-        if mode != FanMode::Custom {
+        if profile.fan_mode != FanMode::Custom {
             self.fallback = None;
         }
-        self.command(command, vendor);
-        match &self.write_error {
-            Some(err) => Err(CoreError::InvalidParameter(format!(
-                "Fan ayarı yazılamadı: {err}"
-            ))),
-            None => Ok(()),
+        self.evaluate(profile, inputs, vendor, false)
+            .map_err(|err| CoreError::InvalidParameter(format!("Fan ayarı yazılamadı: {err}")))
+    }
+
+    /// Ends full speed set by someone else with the next step, because the user wants to.
+    pub fn claim(&mut self) {
+        self.left_max = false;
+        self.external_max = false;
+    }
+
+    /// Whether someone else set full speed. Failing to read the setting does not end that.
+    fn yields_to_external_max(&mut self, vendor: &dyn VendorExtension) -> bool {
+        let unreadable = match vendor.read_fan_command() {
+            Some(seen) => {
+                self.external_max = self.left_max && seen == FanCommand::MAX;
+                None
+            }
+            None => Some("fan ayarı okunamıyor".to_string()),
+        };
+        if self.external_max {
+            self.applied = None;
+            self.write_error = unreadable;
+            self.fallback = None;
+            self.reset_curves();
+            self.forget_sources();
         }
+        self.external_max
     }
 
     /// Runs the policy once. Call exactly once per tick.
@@ -204,13 +246,7 @@ impl CoolingController {
         if self.stopped || read_only || !vendor.has_fan_control() {
             return;
         }
-        // `applied` is what we confirmed last, so a readback of full speed came from elsewhere.
-        self.external_max = self.applied.is_some_and(|ours| ours != FanCommand::MAX)
-            && vendor.read_fan_command() == Some(FanCommand::MAX);
-        if self.external_max {
-            self.fallback = None;
-            self.reset_curves();
-            self.forget_sources();
+        if self.yields_to_external_max(vendor) {
             return;
         }
         if self.reassert_ticks > 0 {
@@ -224,12 +260,24 @@ impl CoolingController {
             self.manual_ticks = 0;
             vendor.invalidate_fan_state();
         }
+        // A failure is recorded and retried by the next step.
+        let _ = self.evaluate(profile, inputs, vendor, true);
+    }
+
+    /// Decides on a setting and writes it. Only ticks count towards the recovery period. The error
+    /// is that of the first failed write, even if the firmware could be put in control afterwards.
+    fn evaluate(
+        &mut self,
+        profile: &ChordProfile,
+        inputs: CoolingInputs<'_>,
+        vendor: &mut dyn VendorExtension,
+        is_tick: bool,
+    ) -> Result<(), String> {
         let ready = match profile.fan_mode {
             FanMode::Auto => {
                 self.fallback = None;
                 self.forget_sources();
-                self.command(FanCommand::FIRMWARE, vendor);
-                return;
+                return self.command(FanCommand::FIRMWARE, vendor);
             }
             // Full speed is safe without any temperature.
             FanMode::Max => {
@@ -239,17 +287,18 @@ impl CoolingController {
             FanMode::Custom => self.check_inputs(inputs),
         };
         if let Err(failure) = ready {
-            self.enter_fallback(failure, vendor);
-            return;
+            return self.enter_fallback(failure, vendor);
         }
         if let Some(good_ticks) = self.fallback.as_ref().map(|f| f.good_ticks) {
-            if good_ticks + 1 < RECOVERY_TICKS {
-                self.command(FanCommand::FIRMWARE, vendor);
-                let confirmed = self.write_error.is_none();
+            if !is_tick || good_ticks + 1 < RECOVERY_TICKS {
+                let result = self.command(FanCommand::FIRMWARE, vendor);
                 if let Some(fallback) = &mut self.fallback {
-                    fallback.good_ticks = if confirmed { good_ticks + 1 } else { 0 };
+                    fallback.good_ticks = match &result {
+                        Ok(()) => good_ticks + u32::from(is_tick),
+                        Err(_) => 0,
+                    };
                 }
-                return;
+                return result;
             }
             self.fallback = None;
             self.reset_curves();
@@ -267,10 +316,12 @@ impl CoolingController {
             },
             _ => FanCommand::MAX,
         };
-        self.command(command, vendor);
-        if let Some(err) = self.write_error.clone() {
-            self.enter_fallback(Failure::Write(err), vendor);
+        let result = self.command(command, vendor);
+        if let Err(err) = &result {
+            // Its own failure is recorded and retried.
+            let _ = self.enter_fallback(Failure::Write(err.clone()), vendor);
         }
+        result
     }
 
     /// Returns the fans to the firmware for good. Later steps and requests write nothing.
@@ -284,6 +335,7 @@ impl CoolingController {
             return Ok(());
         }
         self.fallback = None;
+        self.external_max = false;
         let result = restore_with_retry(vendor);
         self.applied = result.is_ok().then_some(FanCommand::FIRMWARE);
         self.write_error = result.as_ref().err().map(ToString::to_string);
@@ -293,6 +345,11 @@ impl CoolingController {
     /// Whether [`shutdown`](Self::shutdown) ran and succeeded.
     pub fn is_shut_down(&self) -> bool {
         self.stopped && self.write_error.is_none()
+    }
+
+    /// Whether the last write, if any, was confirmed.
+    pub fn is_working(&self) -> bool {
+        self.write_error.is_none()
     }
 
     pub fn status(
@@ -310,7 +367,7 @@ impl CoolingController {
                 ..FanControlStatus::default()
             };
         }
-        if self.external_max {
+        if self.external_max && self.is_working() {
             return FanControlStatus {
                 state: FanControlState::Max,
                 reason: Some(
@@ -401,7 +458,11 @@ impl CoolingController {
         self.gpu_source = None;
     }
 
-    fn enter_fallback(&mut self, failure: Failure, vendor: &mut dyn VendorExtension) {
+    fn enter_fallback(
+        &mut self,
+        failure: Failure,
+        vendor: &mut dyn VendorExtension,
+    ) -> Result<(), String> {
         if !matches!(failure, Failure::SourceChanged) {
             self.forget_sources();
         }
@@ -410,17 +471,31 @@ impl CoolingController {
             failure,
             good_ticks: 0,
         });
-        self.command(FanCommand::FIRMWARE, vendor);
+        self.command(FanCommand::FIRMWARE, vendor)
     }
 
-    fn command(&mut self, command: FanCommand, vendor: &mut dyn VendorExtension) {
+    fn command(
+        &mut self,
+        command: FanCommand,
+        vendor: &mut dyn VendorExtension,
+    ) -> Result<(), String> {
+        if command == FanCommand::MAX {
+            self.left_max = false;
+        }
         let result = vendor.apply_fan_command(command, false);
-        self.record(command, result);
+        self.record(command, result)
     }
 
-    fn record(&mut self, command: FanCommand, result: Result<(), CoreError>) {
+    fn record(
+        &mut self,
+        command: FanCommand,
+        result: Result<(), CoreError>,
+    ) -> Result<(), String> {
+        let result = result.map_err(|err| err.to_string());
         self.applied = result.is_ok().then_some(command);
-        self.write_error = result.err().map(|err| err.to_string());
+        self.left_max |= result.is_ok() && command != FanCommand::MAX;
+        self.write_error = result.clone().err();
+        result
     }
 }
 

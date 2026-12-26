@@ -23,6 +23,8 @@ pub enum CoreError {
     InvalidParameter(String),
     #[error("process {0} not found")]
     ProcessNotFound(u32),
+    #[error("PowerChord kapanıyor; istek uygulanmadı")]
+    ShuttingDown,
 }
 
 /// Pluggable Hardware Abstraction Layer implemented by mock and real Linux backends.
@@ -34,8 +36,9 @@ pub trait HardwareBackend: Send {
     /// Advances backend telemetry/physics/automation by one 1-second step.
     fn tick(&mut self);
 
-    /// Returns hardware to a safe state before the process exits. Idempotent. The backend writes
-    /// nothing to the restored controls afterwards.
+    /// Returns hardware to a safe state before the process exits. Can be repeated after an error.
+    /// From the first call on, every request fails with [`CoreError::ShuttingDown`] and ticks do
+    /// nothing, because clients may still be waiting for their turn.
     fn shutdown(&mut self) -> Result<(), CoreError> {
         Ok(())
     }
@@ -75,6 +78,17 @@ pub trait HardwareBackend: Send {
     }
 
     fn release_dgpu_process(&mut self, pid: u32) -> Result<(), CoreError>;
+
+    /// Rejects a selection made from an outdated list, where `pid` may have been another process.
+    /// The release that follows verifies that the listed process still is the running one.
+    fn confirm_dgpu_process(&self, pid: u32, start_time: Option<u64>) -> Result<(), CoreError> {
+        let listed = self.snapshot().telemetry.dgpu_processes;
+        if start_time.is_none() || listed.iter().any(|p| p.pid == pid && p.start_time == start_time)
+        {
+            return Ok(());
+        }
+        Err(CoreError::ProcessNotFound(pid))
+    }
 
     /// Stores what the user session observed on the internal panel. Never touches hardware.
     fn report_display(&mut self, _report: DisplayReport) -> Result<(), CoreError> {
