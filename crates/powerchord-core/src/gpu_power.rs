@@ -294,6 +294,11 @@ impl GpuPowerController {
         self.pending = true;
     }
 
+    /// True until the stored request has been judged against the device.
+    pub fn decision_due(&self) -> bool {
+        self.pending
+    }
+
     pub fn has_control(&self) -> bool {
         self.support == Support::Proven && self.range().is_some_and(|(min, max)| min < max)
     }
@@ -481,7 +486,9 @@ impl GpuPowerController {
                 return self.mark_unsupported(request, source, reason);
             }
             Err(err) => {
+                // Decided again as soon as the limits are readable; no need to keep asking.
                 self.limits = None;
+                self.pending = false;
                 return self.publish(request, source, ControlStatus::Failed, Some(err.describe()));
             }
         };

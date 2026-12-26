@@ -585,15 +585,7 @@ impl LinuxStandardBackend {
         let (dgpu_power_state, gpu_temp_c, gpu_usage_pct, dgpu_power_w, dgpu_processes) =
             match runtime_status.as_deref() {
                 Some("active") => {
-                    let nvml_tel = if self.enable_nvml {
-                        if let Some(bdf) = self.dgpu_bdf.clone() {
-                            self.ensure_nvml().and_then(|n| n.query_telemetry(&bdf))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+                    let nvml_tel = self.poll_gpu_telemetry();
                     if let Some(ref tel) = nvml_tel {
                         if let Some(ref name) = tel.name {
                             self.device.dgpu_model = name.clone();
@@ -615,7 +607,7 @@ impl LinuxStandardBackend {
                         ),
                         None => (0.0, 0.0, 0.0),
                     };
-                    self.reconcile_gpu_power();
+                    self.observe_gpu_power();
                     self.release_nvml_if_idle_policy();
                     (DgpuPowerState::D0Active, t, u, w, processes)
                 }

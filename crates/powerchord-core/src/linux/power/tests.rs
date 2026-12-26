@@ -270,8 +270,8 @@ fn mobile_gpu_that_refuses_limits_is_unsupported_without_clock_substitution() {
         b.tick();
     }
     assert_eq!(control(&b, control_id::GPU_POWER_LIMIT).status, ControlStatus::Unsupported);
-    // One no-op probe of the limit already in force, nothing else.
-    assert_eq!(driver.writes(), [(GPU.to_string(), 140_000)]);
+    // Only the explicit request reached the driver, and it is not retried.
+    assert_eq!(driver.writes(), [(GPU.to_string(), 90_000)]);
     assert_eq!(driver.0.lock().unwrap().clock_resets, 0);
 
     b.reset_gpu_clocks().unwrap();
@@ -309,6 +309,8 @@ fn unplugging_revalidates_against_the_new_limits_and_replugging_restores_the_req
 #[test]
 fn resume_reapplies_a_limit_the_firmware_forgot() {
     let (t, _) = nvidia_tree("e2e-resume", "active");
+    // An attached screen: the GPU is in use and looked at on every tick.
+    write_file(&t.sys.join("class/drm/card1-HDMI-A-1/status"), "connected");
     let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
     let mut b = backend(&t, &driver, None, false);
     let asleep = Arc::new(Mutex::new(Duration::ZERO));
@@ -724,4 +726,62 @@ fn a_swap_is_noticed_while_the_new_gpu_sleeps_even_if_only_the_board_differs() {
     assert_eq!(snap.device.dgpu_max_tgp_w, 0, "the old bounds are forgotten");
     assert!(!b.power.gpu_power.owns_limit());
     assert!(control(&b, control_id::GPU_POWER_LIMIT).device.ends_with("1025:2222"));
+}
+
+#[test]
+fn idle_gpu_is_polled_less_often_unless_something_needs_it() {
+    let polls = |driver: &FakeDriver| driver.0.lock().unwrap().polls;
+    let (t, pci) = nvidia_tree("e2e-backoff", "active");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    let mut b = backend(&t, &driver, None, false);
+    let start = polls(&driver);
+    for _ in 0..60 {
+        b.tick();
+    }
+    assert!(polls(&driver) - start <= 5, "{} polls", polls(&driver) - start);
+    assert_eq!(b.snapshot().telemetry.gpu_temp_c, 41.0, "last sample stays visible");
+
+    // A client appears: every tick again.
+    let fd = t.proc.join("4000001/fd");
+    fs::create_dir_all(&fd).unwrap();
+    write_file(&t.proc.join("4000001/comm"), "game");
+    std::os::unix::fs::symlink("/dev/nvidia0", fd.join("3")).unwrap();
+    b.tick();
+    let start = polls(&driver);
+    for _ in 0..10 {
+        b.tick();
+    }
+    assert_eq!(polls(&driver) - start, 10);
+
+    // No client, but a custom fan curve depends on the temperature.
+    fs::remove_dir_all(t.proc.join("4000001")).unwrap();
+    b.capabilities.has_custom_fan_curve = true;
+    b.config.active_profile_mut().fan_mode = FanMode::Custom;
+    b.tick();
+    let start = polls(&driver);
+    for _ in 0..10 {
+        b.tick();
+    }
+    assert_eq!(polls(&driver) - start, 10);
+
+    // Waking up is always looked at immediately.
+    b.config.active_profile_mut().fan_mode = FanMode::Auto;
+    write_file(&pci.join("power/runtime_status"), "suspended");
+    b.tick();
+    write_file(&pci.join("power/runtime_status"), "active");
+    let start = polls(&driver);
+    b.tick();
+    assert_eq!(polls(&driver) - start, 1);
+}
+
+#[test]
+fn capability_probe_does_not_disturb_an_idle_gpu_meant_to_sleep() {
+    let (t, _) = nvidia_tree("e2e-noprobe", "active");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    let mut b = backend(&t, &driver, None, false);
+    b.tick();
+    assert!(driver.writes().is_empty());
+    b.set_chord(ChordId::Max).unwrap();
+    assert_eq!(driver.writes(), [(GPU.to_string(), 80_000)]);
+    assert!(b.snapshot().capabilities.has_dgpu_tgp_control);
 }

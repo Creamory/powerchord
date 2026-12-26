@@ -23,9 +23,11 @@ use crate::platform::{
 };
 use crate::process::{terminate_verified, ProcessIdentity, TerminateError};
 use gpu_access::PortError;
+use gpu_poll::GpuPoll;
 use std::time::Duration;
 
 mod gpu_access;
+mod gpu_poll;
 
 /// State owned by the power paths, kept apart from sensors, fans and displays.
 pub(super) struct PowerRuntime {
@@ -34,6 +36,7 @@ pub(super) struct PowerRuntime {
     /// our own request, so it can be brought back.
     selected: Option<GpuDevice>,
     gpu_power: GpuPowerController,
+    gpu_poll: GpuPoll,
     cpu_power: CpuPowerMonitor,
     battery: BatterySummary,
     /// Cached: some vendor drivers log every read of this attribute.
@@ -54,6 +57,7 @@ impl PowerRuntime {
             selected: gpus.iter().find(|g| g.selected).cloned(),
             gpus,
             gpu_power: GpuPowerController::default(),
+            gpu_poll: GpuPoll::default(),
             cpu_power: CpuPowerMonitor::default(),
             battery: BatterySummary::default(),
             charge_limit: None,
@@ -125,6 +129,7 @@ impl LinuxStandardBackend {
         if !removed_by_us {
             if gpus_changed {
                 self.close_nvml();
+                self.power.gpu_poll.reset();
                 self.device.dgpu_model = dgpu_model_label(found.as_ref());
             }
             self.dgpu_bdf = found.as_ref().map(|g| g.bdf.clone());
@@ -324,11 +329,16 @@ impl LinuxStandardBackend {
     pub(super) fn reconcile_gpu_power(&mut self) {
         let request = self.gpu_power_request();
         let read_only = self.read_only;
-        self.power.gpu_power.allow_probe(true);
+        let needed = self.gpu_is_needed();
+        self.power.gpu_power.allow_probe(needed);
         if self.dgpu_bdf.is_some() {
             match self.with_power_port(|ctl, port| ctl.reconcile(port, request, read_only)) {
                 Ok(()) => {}
-                Err(PortError::Asleep) => self.power.gpu_power.defer(request),
+                Err(PortError::Asleep) => {
+                    // Waking up is worth an immediate look.
+                    self.power.gpu_poll.reset();
+                    self.power.gpu_power.defer(request);
+                }
                 Err(PortError::Unavailable(why)) => {
                     self.power.gpu_power.unavailable(request, why.to_string())
                 }
