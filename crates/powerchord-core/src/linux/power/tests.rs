@@ -1239,6 +1239,44 @@ fn sensors_on_an_idle_gpu_are_read_as_rarely_as_its_driver() {
 }
 
 #[test]
+fn the_fan_of_every_idle_gpu_is_read_rarely() {
+    let (t, pci, hwmon) = amd_with_sensors("e2e-other-idle", "active");
+    write_file(&pci.join("mem_info_vram_total"), &(8u64 << 30).to_string());
+    // Built in, so it is the selected one and has a pace of its own.
+    let selected = add_card(&t.sys, "card2", GPU, VENDOR_NVIDIA, &[]);
+    write_file(&selected.join("power/runtime_status"), "active");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    let mut b = backend(&t, &driver, None, false);
+    assert_eq!(b.dgpu_bdf.as_deref(), Some(GPU));
+    let looks = |b: &mut LinuxStandardBackend, ticks: u32| {
+        let look = |n: u32| {
+            write_file(&hwmon.join("fan1_input"), &(1000 + n).to_string());
+            b.tick();
+            // It must not pass for the fan of the selected GPU either.
+            assert_eq!(b.snapshot().telemetry.gpu_fan_rpm, 0);
+            let fan = gpu_samples(b).1;
+            assert_eq!(fan.status == SampleStatus::Valid, fan.value == Some(1000.0 + n as f32));
+            fan.status == SampleStatus::Valid
+        };
+        (0..ticks).map(look).filter(|fresh| *fresh).count()
+    };
+    let idle = looks(&mut b, 60);
+    assert!((1..=5).contains(&idle), "{idle} looks");
+    // The selected one being in use is no reason to look at the other.
+    b.config.active_profile_mut().dgpu_policy = DgpuPolicy::Active;
+    let idle = looks(&mut b, 60);
+    assert!((1..=2).contains(&idle), "{idle} looks");
+
+    let status = pci.join("power/runtime_status");
+    write_file(&status, "suspended");
+    assert_eq!(looks(&mut b, 5), 0);
+    write_file(&status, "active");
+    assert_eq!(looks(&mut b, 5), 1, "waking up is worth a look");
+    write_file(&t.sys.join("class/drm/card1-DP-1/status"), "connected");
+    assert_eq!(looks(&mut b, 5), 5, "a screen keeps it awake anyway");
+}
+
+#[test]
 fn a_gpu_is_only_touched_with_evidence_that_it_runs() {
     for (status, expected) in [
         (None, SampleStatus::Missing),

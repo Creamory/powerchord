@@ -46,6 +46,8 @@ pub(super) struct PowerRuntime {
     /// What the shutdown could not restore.
     shutdown_notes: Vec<String>,
     gpu_poll: GpuPoll,
+    /// The same for the sensors of the other GPUs, by PCI address.
+    other_polls: BTreeMap<String, GpuPoll>,
     cpu_power: CpuPowerMonitor,
     battery: BatterySummary,
     /// Cached: some vendor drivers log every read of this attribute.
@@ -73,6 +75,7 @@ impl PowerRuntime {
             ownership,
             shutdown_notes: Vec::new(),
             gpu_poll: GpuPoll::default(),
+            other_polls: BTreeMap::new(),
             cpu_power: CpuPowerMonitor::default(),
             battery: BatterySummary::default(),
             charge_limit: None,
@@ -202,6 +205,9 @@ impl LinuxStandardBackend {
         let gpus_changed = ids(&gpus) != ids(&self.power.gpus);
         let found = gpus.iter().find(|g| g.selected).cloned();
         self.power.gpus = gpus;
+        if gpus_changed {
+            self.power.other_polls.clear();
+        }
 
         let removed_by_us = found.is_none()
             && self.config.allow_pcie_remove

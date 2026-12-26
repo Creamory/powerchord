@@ -629,11 +629,13 @@ impl LinuxStandardBackend {
     }
 
     fn sample_sensors(&mut self, nvml_temp: Option<(f32, Duration)>) -> SensorTelemetry {
+        let others = self.other_gpus_to_ask();
         let bdf = self.dgpu_bdf.as_deref();
-        let ask_gpu = self.may_ask_gpu();
+        let mut ask: Vec<&str> = others.iter().map(String::as_str).collect();
+        ask.extend(bdf.filter(|_| self.may_ask_gpu()));
         let mut channels = self.sensor_tracker.sample(
             &self.sysfs_root,
-            SampleScope::Control { gpu: bdf, ask_gpu },
+            SampleScope::Control { gpus: bdf.as_slice(), ask: &ask },
             self.sampled_at,
         );
         if self.gpu_power == GpuPower::Suspended {
@@ -647,7 +649,7 @@ impl LinuxStandardBackend {
             cpu_temp: sensors::select_cpu_temp(&channels),
             gpu_temp: gpu_temp(sensors::NVML_FRESH_FOR),
             cpu_fan: sensors::select_fan(&channels, SensorClass::CpuFan),
-            gpu_fan: sensors::select_fan(&channels, SensorClass::GpuFan),
+            gpu_fan: sensors::select_gpu_fan(&channels, bdf),
             readings: channels.into_iter().map(|c| c.reading).collect(),
             fan_control: Default::default(),
         }

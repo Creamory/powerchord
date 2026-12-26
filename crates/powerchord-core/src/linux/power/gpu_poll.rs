@@ -86,6 +86,30 @@ impl LinuxStandardBackend {
         self.gpu_power == GpuPower::Active && self.power.gpu_poll.due
     }
 
+    /// The other GPUs whose sensors may be read in this pass. Each has a pace of its own. Call once
+    /// per pass.
+    pub(in crate::linux) fn other_gpus_to_ask(&mut self) -> Vec<String> {
+        let mut due = Vec::new();
+        for gpu in &self.power.gpus {
+            if Some(&gpu.bdf) == self.dgpu_bdf.as_ref() {
+                continue;
+            }
+            let poll = self.power.other_polls.entry(gpu.bdf.clone()).or_default();
+            let status = gpu.runtime_status.as_deref();
+            if GpuPower::from_runtime_status(status, true) != GpuPower::Active {
+                // Waking up is worth an immediate look.
+                poll.reset();
+                continue;
+            }
+            // A screen keeps it awake anyway.
+            poll.advance(gpu.connectors.iter().any(|c| c.connected));
+            if poll.due {
+                due.push(gpu.bdf.clone());
+            }
+        }
+        due
+    }
+
     /// Age of what `poll_gpu_telemetry` returned.
     pub(in crate::linux) fn gpu_telemetry_age(&self) -> Duration {
         self.sampled_at.saturating_sub(self.power.gpu_poll.sampled_at)
