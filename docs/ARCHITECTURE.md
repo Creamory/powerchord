@@ -63,7 +63,7 @@ The watt values stored in the built-in profiles (45, 70, 90 and 140 W) belong to
 - The socket is bound before the backend is created, so a second daemon stops before it touches hardware. Clients refuse a server that runs neither as root nor as themselves.
 - `auth.rs` classifies every request. A new `IpcRequest` does not compile until it is classified. The policy is in [SECURITY.md](../SECURITY.md).
 - Added fields are optional, so older clients and daemons can still talk to each other.
-- `dbus_bridge.rs` serves `org.freedesktop.UPower.PowerProfiles` and `net.hadess.PowerProfiles` from shared state: `power-saver` is `low`, `balanced` is `medium`, `performance` is `max` or `max-llm`. `HoldProfile` overrides the profile temporarily and pauses automation. The user's own choice stays the saved one. If another service owns the names, the daemon continues without the bridge.
+- `dbus_bridge.rs` serves `org.freedesktop.UPower.PowerProfiles` and `net.hadess.PowerProfiles` from shared state: `power-saver` is `low`, `balanced` is `medium`, `performance` is `max` or `max-llm`. `HoldProfile` overrides the profile temporarily and pauses automation. The user's own choice stays the saved one. The bridge starts in the background, so the names can appear shortly after the socket. If another service owns them, the daemon continues without the bridge.
 - Without a daemon the GUI runs an embedded simulator and says so in the header. Closing the window destroys the WebView and keeps the tray.
 
 ### 5. Sensors and cooling

@@ -37,6 +37,9 @@ Phases 6 to 9 of the [handoff](HANDOFF.md). See [what has been tested on hardwar
 - `sudo powerchord` refuses a daemon run by a regular user.
 - A system configuration that is not owned by root or that others can write, for example a link into a home directory, is ignored with a warning.
 - DAMX stays off until both PowerChord and the Acer driver are removed.
+- An Acer driver upgrade fails, and the previous builds return, if the driver cannot be built for every kernel that had it. Keep the headers of those kernels installed.
+- Update the app and the daemon together. The daemon refuses to stop a GPU process for an older app.
+- If the configuration is a link to another disk, mount that disk before the daemon starts. Otherwise nothing is saved until a restart.
 - The service conflicts with tuned-ppd, TLP and tlp-pd in addition to power-profiles-daemon and DAMX. The installer gives them back on removal.
 
 ## Known limits
