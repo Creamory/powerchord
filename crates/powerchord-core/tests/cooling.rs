@@ -750,3 +750,27 @@ fn full_speed_from_the_turbo_key_is_kept_until_it_is_cleared() {
         assert_eq!(tree.fan(), "0,0");
     }
 }
+
+#[test]
+fn an_interface_that_cannot_be_read_is_not_offered_as_a_capability() {
+    let tree = Tree::acer();
+    tree.break_fan();
+    let mut backend = tree.backend();
+    let offered = |b: &LinuxStandardBackend| {
+        let caps = b.snapshot().capabilities;
+        assert_eq!(caps.has_custom_fan_curve, caps.has_independent_fans);
+        caps.has_custom_fan_curve
+    };
+    assert!(!offered(&backend), "at startup");
+    backend.tick();
+    assert!(!offered(&backend));
+    tree.repair_fan("30,30\n");
+    backend.tick();
+    assert_eq!(tree.fan(), "0,0", "restoring does not depend on the capability");
+    assert!(offered(&backend));
+
+    tree.write(FAN_SPEED, "another protocol\n");
+    backend.tick();
+    assert!(!offered(&backend));
+}
+

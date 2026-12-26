@@ -514,6 +514,7 @@ impl LinuxStandardBackend {
             ext.sync_initial_config(&mut self.config);
         }
         self.vendor = Some(ext);
+        self.refresh_fan_capabilities();
         self.refresh_charge_limit();
     }
 
@@ -522,10 +523,12 @@ impl LinuxStandardBackend {
     }
 
     fn apply_fan_mode(&mut self, mode: FanMode) -> Result<(), CoreError> {
-        match self.vendor.as_deref_mut() {
+        let result = match self.vendor.as_deref_mut() {
             Some(ext) => self.cooling.request_mode(mode, ext, self.read_only),
-            None => Ok(()),
-        }
+            None => return Ok(()),
+        };
+        self.refresh_fan_capabilities();
+        result
     }
 
     /// Runs the fan policy on fresh samples. If the system slept or stalled since they were taken,
@@ -554,10 +557,17 @@ impl LinuxStandardBackend {
         };
         let profile = self.config.active_profile();
         self.cooling.step(profile, inputs, ext, self.read_only);
-        // The driver can be unloaded and loaded again at any time.
-        let present = ext.fan_interface_present();
-        self.capabilities.has_custom_fan_curve = present;
-        self.capabilities.has_independent_fans = present;
+        self.refresh_fan_capabilities();
+    }
+
+    /// Offers fan control only while the interface answers and accepts what it is told. The driver
+    /// can be unloaded and loaded again at any time. Attempts to restore the firmware mode do not
+    /// depend on this.
+    fn refresh_fan_capabilities(&mut self) {
+        let works = self.cooling.is_working()
+            && self.vendor.as_ref().is_some_and(|ext| ext.read_fan_command().is_some());
+        self.capabilities.has_custom_fan_curve = works;
+        self.capabilities.has_independent_fans = works;
     }
 
     fn sample_sensors(&mut self, nvml_temp: Option<(f32, Duration)>) -> SensorTelemetry {
@@ -1256,6 +1266,9 @@ impl Drop for LinuxStandardBackend {
         }
     }
 }
+
+#[cfg(test)]
+mod fan_tests;
 
 #[cfg(test)]
 mod tests {

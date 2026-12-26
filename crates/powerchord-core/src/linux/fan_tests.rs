@@ -1,0 +1,126 @@
+//! Fan safety where the outcome depends on a GPU driver or on every single write, using a fake
+//! NVML driver and a fake fan interface. The rest is in `tests/cooling.rs`.
+
+use super::*;
+use crate::fan::{FanCommand, FanCurveState};
+use crate::gpu::VENDOR_NVIDIA;
+use crate::gpu_power::{PowerLimitError, PowerLimits};
+use crate::testutil::{add_card, write_file, TempTree};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+const GPU: &str = "0000:01:00.0";
+const CPU_TEMP: &str = "class/hwmon/hwmon1/temp1_input";
+const FAN_SPEED: &str = "devices/platform/acer-wmi/nitro_sense/fan_speed";
+
+/// GPU driver that only knows a temperature.
+struct Thermometer(Arc<Mutex<f32>>);
+
+impl NvmlApi for Thermometer {
+    fn query_telemetry(&self, _: &str) -> Option<NvmlTelemetry> {
+        let temp_c = Some(*self.0.lock().unwrap());
+        Some(NvmlTelemetry { temp_c, ..NvmlTelemetry::default() })
+    }
+    fn power_limits(&self, _: &str) -> Result<PowerLimits, PowerLimitError> {
+        Err(PowerLimitError::NotSupported)
+    }
+    fn set_power_limit_mw(&self, _: &str, _: u32) -> Result<(), PowerLimitError> {
+        Err(PowerLimitError::NotSupported)
+    }
+    fn reset_locked_clocks(&self, _: &str) -> Result<(), PowerLimitError> {
+        Err(PowerLimitError::NotSupported)
+    }
+}
+
+/// Time as set by the test. Nothing is ever suspended.
+#[derive(Clone, Default)]
+struct Seconds(Arc<Mutex<u64>>);
+
+impl Clock for Seconds {
+    fn monotonic(&self) -> Duration {
+        Duration::from_secs(*self.0.lock().unwrap())
+    }
+    fn boottime(&self) -> Duration {
+        self.monotonic()
+    }
+}
+
+#[derive(Default)]
+struct FanState {
+    current: Option<FanCommand>,
+    writes: Vec<FanCommand>,
+    refuses_writes: bool,
+}
+
+/// Fan interface that records what it is told.
+#[derive(Clone, Default)]
+struct FakeFans(Arc<Mutex<FanState>>);
+
+impl FakeFans {
+    /// Usable after a failed assertion, because dropping the backend writes once more.
+    fn state(&self) -> MutexGuard<'_, FanState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl VendorExtension for FakeFans {
+    fn name(&self) -> &'static str {
+        "FakeFans"
+    }
+    fn augment_capabilities(&self, _: &mut DeviceCapabilities) {}
+    fn sync_initial_config(&self, _: &mut PowerChordConfig) {}
+    fn set_battery_charge_limit_80(&mut self, _: bool, _: bool) -> Result<(), CoreError> {
+        Err(unsupported())
+    }
+    fn has_fan_control(&self) -> bool {
+        true
+    }
+    fn read_fan_command(&self) -> Option<FanCommand> {
+        self.state().current
+    }
+    fn apply_fan_command(&mut self, command: FanCommand, _: bool) -> Result<(), CoreError> {
+        let mut state = self.state();
+        state.writes.push(command);
+        if state.refuses_writes {
+            return Err(CoreError::InvalidParameter("refused".into()));
+        }
+        state.current = Some(command);
+        Ok(())
+    }
+}
+
+/// CPU at 62 °C, no GPU.
+fn cpu_tree(label: &str) -> TempTree {
+    let t = TempTree::new(label);
+    write_file(&t.sys.join("class/hwmon/hwmon1/name"), "k10temp");
+    write_file(&t.sys.join(CPU_TEMP), "62000");
+    write_file(&t.sys.join("class/hwmon/hwmon1/temp1_label"), "Tctl");
+    t
+}
+
+/// Backend with recording fans instead of the ones it would have found.
+fn with_fans(t: &TempTree) -> (LinuxStandardBackend, FakeFans) {
+    let mut b = LinuxStandardBackend::with_roots(t.sys.clone(), t.proc.clone(), None, false, false);
+    let fans = FakeFans::default();
+    fans.state().current = Some(FanCommand::FIRMWARE);
+    b.vendor = Some(Box::new(fans.clone()));
+    (b, fans)
+}
+
+#[test]
+fn an_interface_that_refuses_writes_is_not_a_capability_but_still_retried() {
+    let t = cpu_tree("refusing-fans");
+    let (mut b, fans) = with_fans(&t);
+    b.tick();
+    assert!(b.capabilities().has_custom_fan_curve && b.capabilities().has_independent_fans);
+    fans.state().refuses_writes = true;
+    b.set_fan_mode(FanMode::Max).unwrap_err();
+    for _ in 0..3 {
+        assert!(!b.capabilities().has_custom_fan_curve && !b.capabilities().has_independent_fans);
+        fans.state().writes.clear();
+        b.tick();
+        assert_eq!(fans.state().writes.last(), Some(&FanCommand::FIRMWARE));
+    }
+    fans.state().refuses_writes = false;
+    b.tick();
+    assert!(b.capabilities().has_custom_fan_curve && b.capabilities().has_independent_fans);
+}

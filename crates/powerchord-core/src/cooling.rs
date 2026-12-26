@@ -295,6 +295,11 @@ impl CoolingController {
         self.stopped && self.write_error.is_none()
     }
 
+    /// Whether the last write, if any, was confirmed.
+    pub fn is_working(&self) -> bool {
+        self.write_error.is_none()
+    }
+
     pub fn status(
         &self,
         requested: FanMode,
