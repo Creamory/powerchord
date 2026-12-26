@@ -50,6 +50,30 @@ pub fn output(name: &'static str, modes: &[(u32, u32, u32)], current: usize) -> 
     }
 }
 
+/// What a setter asks of one output.
+#[derive(Debug)]
+struct Change {
+    at: usize,
+    enable: bool,
+    mode: Option<usize>,
+    x: Option<i32>,
+    scale: Option<f64>,
+    rotated: Option<bool>,
+}
+
+impl Change {
+    fn new(at: usize) -> Self {
+        Self {
+            at,
+            enable: false,
+            mode: None,
+            x: None,
+            scale: None,
+            rotated: None,
+        }
+    }
+}
+
 /// How the desktop reacts to a switch command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reaction {
@@ -60,8 +84,16 @@ pub enum Reaction {
     Reject,
     /// Takes effect only after this many further queries.
     Delay(u32),
-    /// Applies the mode and moves another output. Undoing works.
-    MoveOther,
+    /// Applies the mode and moves the other outputs. They stay there until told to move back.
+    DisplaceOther,
+    /// The same, but the other outputs can no longer be moved.
+    PinOther,
+    /// Applies the mode and turns on outputs that were off.
+    WakeOther,
+    /// Turns the output off. It can be turned on again.
+    Disable,
+    /// Turns the output off for good.
+    Kill,
     /// Applies the mode at the first listed (lower) resolution instead.
     ChangeResolution,
     /// Picks another mode of the same size and rate, if there is one.
@@ -80,6 +112,7 @@ pub struct State {
     pub switches: u32,
     pub queries: u32,
     pub broken: bool,
+    pub lid_closed: bool,
     pending: Option<(u32, usize, usize)>,
 }
 
@@ -100,6 +133,7 @@ impl FakeDesktop {
                 switches: 0,
                 queries: 0,
                 broken: false,
+                lid_closed: false,
                 pending: None,
             })),
         }
@@ -213,8 +247,9 @@ impl FakeDesktop {
                 };
                 let mut json = serde_json::json!({"name": o.name, "active": o.enabled,
                     "rect": {"x": o.x, "y": 0, "width": 0, "height": 0},
-                    "modes": o.modes.iter().map(mode).collect::<Vec<_>>()});
+                    "modes": []});
                 if o.enabled {
+                    json["modes"] = o.modes.iter().map(mode).collect();
                     json["scale"] = o.scale.into();
                     json["transform"] = if o.rotated { "90" } else { "normal" }.into();
                     json["adaptive_sync_status"] =
@@ -270,31 +305,123 @@ impl FakeDesktop {
         text
     }
 
-    /// Resolves a switch command to (output, mode) the way each tool does.
-    fn parse_switch(&self, state: &State, command: &CommandSpec) -> (usize, usize) {
+    /// Resolves a setter to per-output changes the way each tool does.
+    fn parse_setter(&self, state: &State, command: &CommandSpec) -> Vec<Change> {
         let args: Vec<&str> = command.args.iter().map(String::as_str).collect();
-        let (name, id) = match (self.kind, args.as_slice()) {
-            (DisplayBackendKind::KdeKscreen, [setting]) => {
-                let (name, id) = setting
-                    .strip_prefix("output.")
-                    .and_then(|s| s.split_once(".mode."))
-                    .unwrap();
-                (name.to_string(), id.to_string())
-            }
-            (DisplayBackendKind::Hyprland, ["keyword", "monitor", rule]) => {
-                let fields: Vec<&str> = rule.split(',').collect();
-                (fields[0].to_string(), fields[1].to_string())
-            }
-            (DisplayBackendKind::Sway, ["-r", "output", name, "mode", id])
-            | (DisplayBackendKind::X11Xrandr, ["--output", name, "--mode", id]) => {
-                (name.to_string(), id.to_string())
-            }
-            other => panic!("unexpected command: {other:?}"),
+        let mut changes: Vec<Change> = Vec::new();
+        let mut settings: Vec<(usize, &str, &str)> = Vec::new();
+        let mut open = |name: &str| {
+            let at = state.outputs.iter().position(|o| o.name == name).unwrap();
+            changes.push(Change::new(at));
+            changes.len() - 1
         };
-        let at = state.outputs.iter().position(|o| o.name == name).unwrap();
-        let modes = &state.outputs[at].modes;
-        let mode = (0..modes.len()).find(|&i| self.mode_id(i, modes[i]) == id);
-        (at, mode.unwrap_or_else(|| panic!("mode {id} is not advertised")))
+        match self.kind {
+            DisplayBackendKind::KdeKscreen => {
+                let mut last = ("", 0);
+                for arg in &args {
+                    let rest = arg.strip_prefix("output.").unwrap();
+                    let (name, setting) = rest.split_once('.').unwrap();
+                    if last.0 != name {
+                        last = (name, open(name));
+                    }
+                    let (key, value) = setting.split_once('.').unwrap_or((setting, ""));
+                    settings.push((last.1, key, value));
+                }
+            }
+            DisplayBackendKind::Hyprland => {
+                assert_eq!(args[..2], ["keyword", "monitor"]);
+                let fields: Vec<&str> = args[2].split(',').collect();
+                let at = open(fields[0]);
+                let turn = fields.iter().position(|f| *f == "transform");
+                settings.extend([
+                    (at, "enable", ""),
+                    (at, "mode", fields[1]),
+                    (at, "position", fields[2]),
+                    (at, "scale", fields[3]),
+                    (at, "rotation", turn.map_or("0", |i| fields[i + 1])),
+                ]);
+            }
+            DisplayBackendKind::Sway => {
+                assert_eq!(args[0], "-r");
+                let negative = args.iter().any(|a| a.starts_with('-') && a.len() > 2);
+                assert!(!negative || args[1] == "--", "swaymsg would take it for an option");
+                let words: Vec<&str> = args[1..].iter().filter(|a| **a != "--").copied().collect();
+                for part in words.split(|word| *word == ";") {
+                    assert_eq!(part[0], "output");
+                    let at = open(part[1]);
+                    let mut words = part[2..].iter().copied();
+                    while let Some(key) = words.next() {
+                        match key {
+                            "enable" => settings.push((at, key, "")),
+                            "position" => {
+                                settings.push((at, key, words.next().unwrap()));
+                                assert_eq!(words.next(), Some("0"));
+                            }
+                            "transform" => settings.push((at, "rotation", words.next().unwrap())),
+                            _ => settings.push((at, key, words.next().unwrap())),
+                        }
+                    }
+                }
+            }
+            _ => {
+                let mut at = 0;
+                let mut words = args.iter().copied();
+                while let Some(key) = words.next() {
+                    match key {
+                        "--output" => at = open(words.next().unwrap()),
+                        "--primary" => {}
+                        "--mode" => {
+                            settings.push((at, "enable", ""));
+                            settings.push((at, "mode", words.next().unwrap()));
+                        }
+                        "--pos" => settings.push((at, "position", words.next().unwrap())),
+                        "--rotate" => settings.push((at, "rotation", words.next().unwrap())),
+                        "--reflect" => assert_eq!(words.next(), Some("normal")),
+                        "--transform" => settings.push((at, "matrix", words.next().unwrap())),
+                        _ => panic!("unexpected xrandr option {key}"),
+                    }
+                }
+            }
+        }
+        for (index, key, value) in settings {
+            let change = &mut changes[index];
+            let modes = &state.outputs[change.at].modes;
+            match key {
+                "enable" => change.enable = true,
+                "mode" => {
+                    let mode = (0..modes.len()).find(|&i| self.mode_id(i, modes[i]) == value);
+                    assert!(mode.is_some(), "mode {value} is not advertised");
+                    change.mode = mode;
+                }
+                "position" => {
+                    change.x = Some(value.split([',', 'x']).next().unwrap().parse().unwrap());
+                }
+                "scale" => change.scale = Some(value.parse().unwrap()),
+                "matrix" => {
+                    // xrandr truncates to 16.16 fixed point.
+                    let first: f64 = value.split(',').next().unwrap().parse().unwrap_or(1.0);
+                    change.scale = Some((first * 65536.0).trunc() / 65536.0);
+                }
+                "rotation" => {
+                    change.rotated = Some(match value {
+                        "normal" | "0" => false,
+                        "left" | "1" | "90" => true,
+                        _ => panic!("unexpected rotation {value}"),
+                    });
+                }
+                _ => panic!("unexpected setting {key}"),
+            }
+        }
+        changes
+    }
+
+    fn carry_out(state: &mut State, change: &Change) {
+        let output = &mut state.outputs[change.at];
+        output.enabled |= change.enable;
+        output.current = change.mode.unwrap_or(output.current);
+        output.x = change.x.unwrap_or(output.x);
+        output.scale = change.scale.unwrap_or(output.scale);
+        output.rotated = change.rotated.unwrap_or(output.rotated);
     }
 
     fn set_mode(state: &mut State, at: usize, mode: usize) {
@@ -344,10 +471,24 @@ impl CommandRunner for FakeDesktop {
             return ok(&self.render(&state.outputs));
         }
 
-        let (at, mode) = self.parse_switch(&state, command);
+        let changes = self.parse_setter(&state, command);
         state.switches += 1;
-        match state.reaction {
-            Reaction::Obey => Self::set_mode(&mut state, at, mode),
+        // Side effects happen once; later setters are obeyed.
+        let first = state.switches == 1;
+        let at = changes[0].at;
+        let mode = changes[0].mode.expect("every setter names a mode");
+        let reaction = state.reaction;
+        let obey = |state: &mut State| {
+            for change in &changes {
+                let pinned = reaction == Reaction::PinOther && change.at != panel_at(state);
+                let dead = reaction == Reaction::Kill && !state.outputs[change.at].enabled;
+                if !pinned && !dead {
+                    Self::carry_out(state, change);
+                }
+            }
+        };
+        match reaction {
+            Reaction::Obey => obey(&mut state),
             Reaction::Ignore => {}
             Reaction::Reject => {
                 return Ok(match self.kind {
@@ -369,30 +510,37 @@ impl CommandRunner for FakeDesktop {
                 });
             }
             Reaction::Delay(queries) => state.pending = Some((queries, at, mode)),
-            Reaction::MoveOther => {
-                Self::set_mode(&mut state, at, mode);
-                let moved = state.switches == 1;
-                for (i, o) in state.outputs.iter_mut().enumerate() {
-                    if i != at {
-                        o.x += if moved { 100 } else { -100 };
+            Reaction::DisplaceOther
+            | Reaction::PinOther
+            | Reaction::WakeOther
+            | Reaction::Disable
+            | Reaction::Kill => {
+                obey(&mut state);
+                for (i, o) in state.outputs.iter_mut().enumerate().filter(|_| first) {
+                    match reaction {
+                        Reaction::Disable | Reaction::Kill => o.enabled &= i != at,
+                        Reaction::WakeOther => o.enabled = true,
+                        _ if i != at => o.x += 100,
+                        _ => {}
                     }
                 }
             }
             Reaction::ChangeResolution => {
-                if state.switches == 1 {
+                obey(&mut state);
+                if first {
                     Self::set_mode(&mut state, at, 0);
-                } else {
-                    Self::set_mode(&mut state, at, mode);
                 }
             }
             Reaction::WrongDuplicate => {
+                obey(&mut state);
                 let modes = &state.outputs[at].modes;
                 let twin = (0..modes.len()).find(|&i| i != mode && modes[i] == modes[mode]);
-                let first = state.switches == 1;
-                Self::set_mode(&mut state, at, twin.filter(|_| first).unwrap_or(mode));
+                if let Some(twin) = twin.filter(|_| first) {
+                    Self::set_mode(&mut state, at, twin);
+                }
             }
             Reaction::EnableVrr => {
-                Self::set_mode(&mut state, at, mode);
+                obey(&mut state);
                 state.outputs[at].vrr = true;
             }
             Reaction::Unplug => {
@@ -412,4 +560,12 @@ impl CommandRunner for FakeDesktop {
     }
 
     fn pause(&self, _: Duration) {}
+
+    fn lid_closed(&self) -> bool {
+        self.edit(|s| s.lid_closed)
+    }
+}
+
+fn panel_at(state: &State) -> usize {
+    state.outputs.iter().position(|o| o.name.starts_with("eDP")).unwrap()
 }

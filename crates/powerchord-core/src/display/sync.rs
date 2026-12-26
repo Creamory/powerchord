@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{
-    apply_refresh, internal_panel, matches_nominal, query_outputs, ApplyOutcome, CommandRunner, DesktopSession,
-    DisplayBackendKind, DisplayConfig, DisplayOutput, DisplayReport, DisplaySyncStatus,
+    apply_refresh, internal_panel, matches_nominal, query_outputs, ApplyOutcome, CommandRunner,
+    DesktopSession, DisplayBackendKind, DisplayConfig, DisplayOutput, DisplayReport, DisplaySyncStatus,
 };
 use crate::telemetry::SystemSnapshot;
 

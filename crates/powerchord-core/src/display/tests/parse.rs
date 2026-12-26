@@ -1,6 +1,7 @@
 //! Hand-written fixtures in the tools' real output shape, without serials or EDID data.
 
 use super::fake::{hyprland_config, output, FakeDesktop};
+use crate::display::undo::Restore;
 use crate::display::*;
 
 /// Field names and number formats as printed by kscreen-doctor 6.8; outputs are made up.
@@ -324,4 +325,48 @@ fn queries_use_read_only_commands() {
         query_outputs(kind, &desktop).unwrap();
         assert_eq!(desktop.switches(), 0);
     }
+}
+
+#[test]
+fn restore_commands_restate_the_whole_output() {
+    let panel = |kind| {
+        let mut panel = output("eDP-1", &[(1920, 1200, 60_000)], 0);
+        (panel.x, panel.scale) = (-1280, 1.5);
+        query_outputs(kind, &FakeDesktop::new(kind, vec![panel])).unwrap().remove(0)
+    };
+    let line = |old: &DisplayOutput, mode_only, build: fn(&[Restore]) -> CommandSpec| {
+        let mode = old.current.clone().unwrap();
+        build(&[Restore { before: old, mode, mode_only }]).command_line()
+    };
+    let kde = panel(DisplayBackendKind::KdeKscreen);
+    assert_eq!(
+        line(&kde, false, kde::restore_command),
+        "kscreen-doctor output.eDP-1.enable output.eDP-1.mode.1 output.eDP-1.position.-1280,0 \
+         output.eDP-1.scale.1.5 output.eDP-1.rotation.normal"
+    );
+    let sway = panel(DisplayBackendKind::Sway);
+    assert_eq!(
+        line(&sway, false, sway::restore_command),
+        "swaymsg -r -- output eDP-1 enable mode 1920x1200@60.000Hz position -1280 0 scale 1.5 \
+         transform normal"
+    );
+    assert_eq!(
+        line(&sway, true, sway::restore_command),
+        "swaymsg -r -- output eDP-1 mode 1920x1200@60.000Hz"
+    );
+    let mut x11 = panel(DisplayBackendKind::X11Xrandr);
+    x11.transform = "left X and Y axis".to_string();
+    x11.settings.insert("primary".to_string(), "true".to_string());
+    // 1.333328 is 87381/65536 as printed, and one step less when it is parsed back as is.
+    let matrix = "1.333328 0.000000 0.000000 / 0.000000 1.333328 0.000000 / 0.000000 0.000000 1.000000";
+    x11.settings.insert("transform".to_string(), matrix.to_string());
+    let text = line(&x11, false, xrandr::restore_command);
+    let (start, scale) = text.split_once(" --transform ").unwrap();
+    assert_eq!(
+        start,
+        "xrandr --output eDP-1 --mode 0x40 --pos -1280x0 --rotate left --reflect xy"
+    );
+    let first: f64 = scale.split(',').next().unwrap().parse().unwrap();
+    assert_eq!((first * 65536.0).trunc(), 87381.0);
+    assert!(scale.ends_with(" --primary"));
 }

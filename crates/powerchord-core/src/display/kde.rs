@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::undo::Restore;
 use super::{hz_to_mhz, CommandSpec, DisplayMode, DisplayOutput, VariableRefresh};
 
 /// Properties compared before and after a switch. Brightness is left out: it changes by itself.
@@ -175,4 +176,23 @@ pub(super) fn switch_command(output: &DisplayOutput, mode: &DisplayMode) -> Comm
         "kscreen-doctor",
         [format!("output.{}.mode.{}", output.name, mode.id)],
     )
+}
+
+/// Restores all outputs in one atomic configuration.
+pub(super) fn restore_command(restores: &[Restore]) -> CommandSpec {
+    let mut args = Vec::new();
+    for restore in restores {
+        let old = restore.before;
+        let mut set = |setting: String| args.push(format!("output.{}.{setting}", old.name));
+        if !restore.mode_only {
+            set("enable".to_string());
+        }
+        set(format!("mode.{}", restore.mode.id));
+        if !restore.mode_only {
+            set(format!("position.{},{}", old.x, old.y));
+            set(format!("scale.{}", old.scale));
+            set(format!("rotation.{}", old.transform));
+        }
+    }
+    CommandSpec::new("kscreen-doctor", args)
 }

@@ -211,6 +211,20 @@ fn a_rejected_mode_is_not_retried_until_something_changes() {
 }
 
 #[test]
+fn lasting_layout_damage_is_not_repeated() {
+    let mut outputs = panel();
+    outputs.push(output("HDMI-A-1", &[(2560, 1440, 143_856)], 0));
+    outputs[1].x = 1920;
+    let mut rig = Rig::new(outputs);
+    rig.desktop.edit(|s| s.reaction = Reaction::PinOther);
+    let report = rig.poll().unwrap();
+    assert_eq!(report.status, DisplaySyncStatus::Failed);
+    assert!(report.reason.unwrap().contains("HDMI-A-1: konum"));
+    rig.run(3600);
+    assert_eq!(rig.desktop.switches(), 2, "one switch and one undo");
+}
+
+#[test]
 fn an_unreadable_desktop_is_retried_with_backoff() {
     let mut rig = Rig::new(panel());
     rig.desktop.edit(|s| s.broken = true);

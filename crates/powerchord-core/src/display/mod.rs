@@ -15,6 +15,7 @@ pub mod report;
 pub mod runner;
 mod sway;
 pub mod sync;
+mod undo;
 mod xrandr;
 
 #[cfg(test)]

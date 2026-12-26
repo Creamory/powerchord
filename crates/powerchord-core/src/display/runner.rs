@@ -52,6 +52,11 @@ pub trait CommandRunner {
 
     /// Waits between read-back attempts; compositors apply modes asynchronously.
     fn pause(&self, duration: Duration);
+
+    /// Is the laptop lid known to be closed? A closed lid turns the panel off on purpose.
+    fn lid_closed(&self) -> bool {
+        false
+    }
 }
 
 /// Runs real processes with a timeout.
@@ -215,5 +220,14 @@ impl CommandRunner for SystemRunner {
 
     fn pause(&self, duration: Duration) {
         thread::sleep(duration);
+    }
+
+    fn lid_closed(&self) -> bool {
+        std::fs::read_dir("/proc/acpi/button/lid")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|lid| std::fs::read_to_string(lid.path().join("state")).ok())
+            .any(|state| state.contains("closed"))
     }
 }

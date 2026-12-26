@@ -2,11 +2,12 @@
 //!
 //! `--current` avoids a hardware re-probe (EDID reads, waking a sleeping GPU). `--verbose` adds
 //! mode XIDs, so that a switch names exactly one timing even with duplicated modelines, and the
-//! pixel clock from which the exact rate follows. Only `--output X --mode ID` is ever set, which
+//! pixel clock from which the exact rate follows. A switch sets only `--output X --mode ID`, which
 //! keeps the position, rotation, transform and every other CRTC.
 
 use std::collections::BTreeMap;
 
+use super::undo::Restore;
 use super::{hz_to_mhz, CommandSpec, DisplayMode, DisplayOutput};
 
 pub(super) fn query_command() -> CommandSpec {
@@ -175,4 +176,53 @@ pub(super) fn parse(raw: &str) -> Result<Vec<DisplayOutput>, String> {
 
 pub(super) fn switch_command(output: &DisplayOutput, mode: &DisplayMode) -> CommandSpec {
     CommandSpec::new("xrandr", ["--output", &output.name, "--mode", &mode.id])
+}
+
+/// Restores all outputs in one call.
+pub(super) fn restore_command(restores: &[Restore]) -> CommandSpec {
+    let mut args = Vec::new();
+    for restore in restores {
+        let old = restore.before;
+        args.extend(["--output", &old.name, "--mode", &restore.mode.id].map(String::from));
+        if restore.mode_only {
+            continue;
+        }
+        let (rotation, reflection) = old.transform.split_once(' ').unwrap_or((&old.transform, ""));
+        let reflection = match reflection {
+            "X axis" => "x",
+            "Y axis" => "y",
+            "X and Y axis" => "xy",
+            _ => "normal",
+        };
+        args.extend(["--pos".to_string(), format!("{}x{}", old.x, old.y)]);
+        args.extend(["--rotate", rotation, "--reflect", reflection].map(String::from));
+        if let Some(matrix) = old.settings.get("transform") {
+            args.extend(["--transform".to_string(), transform_argument(matrix)]);
+        }
+        if old.settings.get("primary").is_some_and(|value| value == "true") {
+            args.push("--primary".to_string());
+        }
+    }
+    CommandSpec::new("xrandr", args)
+}
+
+/// Turns the printed matrix back into an argument.
+fn transform_argument(matrix: &str) -> String {
+    let values: Vec<f64> = matrix
+        .split_whitespace()
+        .filter_map(|value| value.parse().ok())
+        .collect();
+    if values.len() != 9 || values == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] {
+        return "none".to_string();
+    }
+    let values: Vec<String> = values
+        .iter()
+        .map(|value| {
+            // xrandr truncates to 16.16 fixed point; aim between two steps to hit the same one.
+            let step = (value * 65536.0).round();
+            let inside = if step == 0.0 { 0.0 } else { step + 0.25 * step.signum() };
+            format!("{:.8}", inside / 65536.0)
+        })
+        .collect();
+    values.join(",")
 }

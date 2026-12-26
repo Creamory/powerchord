@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use super::{
-    hz_to_mhz, is_safe_connector_name, CommandOutput, CommandSpec, DisplayMode, DisplayOutput, VariableRefresh,
-    LISTED_RATE_ROUNDING_MHZ,
+    hz_to_mhz, is_safe_connector_name, CommandOutput, CommandSpec, DisplayMode, DisplayOutput,
+    VariableRefresh, LISTED_RATE_ROUNDING_MHZ,
 };
 
 #[derive(Deserialize)]

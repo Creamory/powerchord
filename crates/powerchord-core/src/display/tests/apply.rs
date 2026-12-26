@@ -61,7 +61,11 @@ fn a_rejected_or_ignored_switch_fails_without_an_undo() {
 #[test]
 fn side_effects_are_undone() {
     for kind in ALL_BACKENDS {
-        for reaction in [Reaction::MoveOther, Reaction::ChangeResolution] {
+        for reaction in [
+            Reaction::DisplaceOther,
+            Reaction::ChangeResolution,
+            Reaction::Disable,
+        ] {
             let desktop = FakeDesktop::new(kind, dual()).reacting(reaction);
             let outcome = apply(&desktop, 165);
             assert_eq!(
@@ -71,8 +75,82 @@ fn side_effects_are_undone() {
                 outcome.reason
             );
             assert_eq!(desktop.outputs(), dual());
-            assert_eq!(desktop.switches(), 2);
+            assert_eq!(desktop.switches(), 1 + undo_commands(kind, reaction));
         }
+    }
+}
+
+/// hyprctl takes one monitor rule at a time, the other tools take the whole layout at once.
+fn undo_commands(kind: DisplayBackendKind, reaction: Reaction) -> u32 {
+    let both = matches!(reaction, Reaction::DisplaceOther | Reaction::PinOther);
+    if both && kind == DisplayBackendKind::Hyprland {
+        2
+    } else {
+        1
+    }
+}
+
+#[test]
+fn negative_positions_and_unscaled_outputs_are_restored() {
+    let layout = || {
+        let mut outputs = dual();
+        outputs[0].x = -3840;
+        outputs[0].scale = 1.0;
+        outputs[1].x = -100;
+        outputs[1].scale = 1.0;
+        outputs[1].rotated = false;
+        outputs
+    };
+    for kind in ALL_BACKENDS {
+        for reaction in [Reaction::DisplaceOther, Reaction::Disable] {
+            let desktop = FakeDesktop::new(kind, layout()).reacting(reaction);
+            assert_eq!(apply(&desktop, 165).status, DisplaySyncStatus::Reverted, "{kind:?}");
+            assert_eq!(desktop.outputs(), layout(), "{kind:?} {reaction:?}");
+        }
+    }
+}
+
+#[test]
+fn lasting_damage_is_reported_after_a_single_undo() {
+    for kind in ALL_BACKENDS {
+        for (reaction, culprit) in [(Reaction::PinOther, "HDMI-A-1"), (Reaction::Kill, "etkin")] {
+            let desktop = FakeDesktop::new(kind, dual()).reacting(reaction);
+            let outcome = apply(&desktop, 165);
+            assert_eq!(outcome.status, DisplaySyncStatus::Failed, "{kind:?} {reaction:?}");
+            let reason = outcome.reason.unwrap();
+            assert!(reason.contains("geri alma tamamlanamadı"), "{reason}");
+            assert!(reason.contains(culprit), "{reason}");
+            assert_eq!(desktop.switches(), 1 + undo_commands(kind, reaction));
+            if reaction == Reaction::PinOther {
+                assert_eq!(desktop.mhz("eDP-1"), 59_940);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_output_that_was_off_before_is_reported_but_not_turned_off() {
+    for kind in ALL_BACKENDS {
+        let mut outputs = dual();
+        outputs[0].enabled = false;
+        let desktop = FakeDesktop::new(kind, outputs).reacting(Reaction::WakeOther);
+        let outcome = apply(&desktop, 165);
+        assert_eq!(outcome.status, DisplaySyncStatus::Failed);
+        assert!(outcome.reason.unwrap().contains("HDMI-A-1"));
+        assert!(desktop.outputs()[0].enabled);
+        assert_eq!((desktop.switches(), desktop.mhz("eDP-1")), (2, 59_940), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_panel_turned_off_by_the_lid_stays_off() {
+    for kind in ALL_BACKENDS {
+        let desktop = FakeDesktop::new(kind, dual()).reacting(Reaction::Disable);
+        desktop.edit(|s| s.lid_closed = true);
+        let outcome = apply(&desktop, 165);
+        assert_eq!(outcome.status, DisplaySyncStatus::Kept, "{kind:?}");
+        assert!(outcome.reason.unwrap().contains("kapak"));
+        assert_eq!((desktop.switches(), desktop.outputs()[1].enabled), (1, false));
     }
 }
 
@@ -130,7 +208,7 @@ fn a_previous_mode_that_is_gone_is_not_forced_back() {
         fn pause(&self, _: std::time::Duration) {}
     }
     let kind = DisplayBackendKind::Sway;
-    let runner = Forgetful(FakeDesktop::new(kind, dual()).reacting(Reaction::MoveOther));
+    let runner = Forgetful(FakeDesktop::new(kind, dual()).reacting(Reaction::DisplaceOther));
     let outcome = apply_refresh(kind, &runner, 165, &DisplayConfig::default()).unwrap();
     assert_eq!(outcome.status, DisplaySyncStatus::Failed);
     assert!(outcome.reason.unwrap().contains("geri alınamadı"));

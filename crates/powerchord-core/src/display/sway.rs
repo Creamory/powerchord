@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
+use super::undo::Restore;
 use super::{CommandOutput, CommandSpec, DisplayMode, DisplayOutput, VariableRefresh};
 
 #[derive(Deserialize)]
@@ -114,6 +115,28 @@ pub(super) fn parse(raw: &str) -> Result<Vec<DisplayOutput>, String> {
 
 pub(super) fn switch_command(output: &DisplayOutput, mode: &DisplayMode) -> CommandSpec {
     CommandSpec::new("swaymsg", ["-r", "output", &output.name, "mode", &mode.id])
+}
+
+/// Restores all outputs in one message. `--` keeps negative positions from being read as options.
+pub(super) fn restore_command(restores: &[Restore]) -> CommandSpec {
+    let mut args = vec!["-r".to_string(), "--".to_string()];
+    for (i, restore) in restores.iter().enumerate() {
+        let old = restore.before;
+        if i > 0 {
+            args.push(";".to_string());
+        }
+        args.extend(["output", &old.name].map(String::from));
+        if !restore.mode_only {
+            args.push("enable".to_string());
+        }
+        args.extend(["mode", &restore.mode.id].map(String::from));
+        if !restore.mode_only {
+            args.extend(["position".to_string(), old.x.to_string(), old.y.to_string()]);
+            args.extend(["scale".to_string(), old.scale.to_string()]);
+            args.extend(["transform", &old.transform].map(String::from));
+        }
+    }
+    CommandSpec::new("swaymsg", args)
 }
 
 /// `swaymsg` prints one result object per command.

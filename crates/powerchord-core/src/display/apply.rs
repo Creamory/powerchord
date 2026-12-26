@@ -3,9 +3,11 @@
 use std::time::Duration;
 
 use super::report::DisplaySyncStatus;
+use super::undo::plan_undo;
 use super::{
-    decide, format_mhz, hyprland, internal_panel, kde, sway, xrandr, CommandRunner, CommandSpec,
-    Decision, DisplayBackendKind, DisplayConfig, DisplayMode, DisplayOutput, KeepReason,
+    decide, format_mhz, hyprland, internal_panel, is_internal_panel_name, kde, sway, xrandr,
+    CommandRunner, CommandSpec, Decision, DisplayBackendKind, DisplayConfig, DisplayMode,
+    DisplayOutput, KeepReason,
 };
 
 /// Compositors apply modes asynchronously; allow about two seconds before giving up.
@@ -98,7 +100,7 @@ fn run_switch(
     }
 }
 
-fn find<'a>(outputs: &'a [DisplayOutput], name: &str) -> Option<&'a DisplayOutput> {
+pub(super) fn find<'a>(outputs: &'a [DisplayOutput], name: &str) -> Option<&'a DisplayOutput> {
     outputs.iter().find(|o| o.name == name)
 }
 
@@ -225,22 +227,28 @@ fn switch_and_verify(
         return outcome(DisplaySyncStatus::Failed, Some(reason), after);
     }
 
-    // Undo with the previous mode as it is listed now; ids may have been renumbered.
-    let previous = old.current.as_ref().and_then(|previous| {
-        let panel = find(&after, name).filter(|o| o.is_active())?;
-        let listed = panel.modes.iter().filter(|m| m.same_timing(previous));
-        listed
-            .min_by_key(|m| (m.id != previous.id, m.refresh_mhz.abs_diff(previous.refresh_mhz)))
-            .cloned()
-    });
-    let Some(previous) = previous else {
-        reason.push_str("; önceki mod artık sunulmadığı için geri alınamadı");
-        return outcome(DisplaySyncStatus::Failed, Some(reason), after);
+    if is_internal_panel_name(name)
+        && find(&after, name).is_some_and(|panel| !panel.enabled)
+        && runner.lid_closed()
+    {
+        let reason = KeepReason::PanelDisabled.to_string();
+        return outcome(DisplaySyncStatus::Kept, Some(reason), after);
+    }
+
+    let undo = match plan_undo(backend, runner, &before, &after, name) {
+        Ok(undo) => undo,
+        Err(why) => {
+            reason.push_str(&format!("; {why}"));
+            return outcome(DisplaySyncStatus::Failed, Some(reason), after);
+        }
     };
-    let undo = plan_switch(backend, runner, &old, &previous)
-        .and_then(|command| run_switch(backend, runner, &command));
-    let attempts = if undo.is_ok() { READ_BACK_ATTEMPTS } else { 2 };
-    let restored = read_back(backend, runner, &before, name, &previous, attempts);
+    let mut attempts = READ_BACK_ATTEMPTS;
+    for command in &undo.commands {
+        if run_switch(backend, runner, command).is_err() {
+            attempts = 2;
+        }
+    }
+    let restored = read_back(backend, runner, &before, name, &undo.mode, attempts);
     let outputs = restored.outputs.unwrap_or_default();
     match restored.problem {
         None => {
