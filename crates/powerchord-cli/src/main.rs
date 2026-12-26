@@ -267,7 +267,10 @@ fn charge_limit_label(snap: &SystemSnapshot) -> Option<String> {
     let limit = snap.controls.battery.charge_limit.as_ref()?;
     let kind = match (limit.kind, limit.percent) {
         (ChargeLimitKind::PercentThreshold, Some(pct)) => format!("%{pct} eşiği"),
-        (ChargeLimitKind::PercentThreshold, None) => "yüzde eşiği".to_string(),
+        (ChargeLimitKind::PercentThreshold, None) if limit.observations.is_empty() => {
+            "yüzde eşiği".to_string()
+        }
+        (ChargeLimitKind::PercentThreshold, None) => format!("yüzde eşiği: {}", limit.describe()),
         (ChargeLimitKind::LongLife, _) => "uzun ömür modu (seviyeyi firmware belirler)".into(),
         (ChargeLimitKind::Conservation, _) => "koruma modu (seviyeyi firmware belirler)".into(),
         _ => "üretici koruma modu".to_string(),

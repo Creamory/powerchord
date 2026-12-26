@@ -1257,3 +1257,34 @@ fn a_gpu_is_only_touched_with_evidence_that_it_runs() {
         assert_eq!(state == DgpuPowerState::D0Active, runs, "{status:?}");
     }
 }
+
+#[test]
+fn charge_thresholds_are_compared_exactly_and_per_battery() {
+    use ControlStatus::{Applied, Deferred, Mismatch, Partial, Unverified};
+    for (first, second, wanted, status, observed) in [
+        ("80", "80", true, Applied, Some("on")),
+        ("100", "100", false, Applied, Some("off")),
+        ("65", "70", true, Mismatch, Some("BAT0 %65, BAT1 %70")),
+        ("80", "70", true, Partial, Some("BAT0 %80, BAT1 %70")),
+        ("100", "80", false, Partial, Some("BAT0 %100, BAT1 %80")),
+        // Set to one other value on purpose, for example by another tool: not a fault.
+        ("60", "60", true, Deferred, Some("BAT0 %60, BAT1 %60")),
+        ("80", "", true, Unverified, None),
+    ] {
+        let t = TempTree::new("e2e-thresholds");
+        for (name, value) in [("BAT0", first), ("BAT1", second)] {
+            let bat = t.sys.join("class/power_supply").join(name);
+            write_file(&bat.join("type"), "Battery");
+            write_file(&bat.join("charge_control_end_threshold"), value);
+        }
+        let path = save_config(&t, |c| c.battery_charge_limit_80 = wanted);
+        let b = backend(&t, &FakeDriver::default(), Some(path), false);
+        let state = control(&b, control_id::BATTERY_CHARGE_LIMIT);
+        let case = format!("{first}/{second}");
+        assert_eq!((state.status, state.observed), (status, observed.map(Into::into)), "{case}");
+        assert_eq!(state.applied.is_some(), status == Applied, "{case}");
+        let info = b.snapshot().controls.battery.charge_limit.unwrap();
+        let seen: Vec<_> = info.observations.iter().map(|o| (&*o.device, o.percent)).collect();
+        assert_eq!(seen, [("BAT0", first.parse().ok()), ("BAT1", second.parse().ok())], "{case}");
+    }
+}

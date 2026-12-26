@@ -30,7 +30,7 @@ mod testutil;
 
 pub use acer::{normalize_hex6, AcerNitroExtension, GenericLaptopExtension, VendorExtension};
 pub use backend::{CoreError, HardwareBackend};
-pub use battery::{BatterySummary, BatteryUnit, ChargeLimitInfo, ChargeLimitKind};
+pub use battery::{BatterySummary, BatteryUnit, ChargeLimitInfo, ChargeLimitKind, ChargeLimitObservation};
 pub use chord::{ChordId, ChordProfile, CpuEpp, DgpuPolicy, FanMode, PlatformProfile};
 pub use clock::{Clock, SystemClock};
 pub use config::{

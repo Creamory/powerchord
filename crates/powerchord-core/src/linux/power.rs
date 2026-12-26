@@ -5,7 +5,9 @@
 
 use super::*;
 use crate::acer::unsupported;
-use crate::battery::{read_battery_summary, BatterySummary, ChargeLimitInfo};
+use crate::battery::{
+    read_battery_summary, BatterySummary, ChargeLimitInfo, ChargeLimitKind,
+};
 use crate::control::{
     control_id, sysfs_write, write_verified, ControlReport, ControlState, ControlStatus,
     WriteResult,
@@ -672,20 +674,38 @@ impl LinuxStandardBackend {
         );
         state.choices = vec!["off".into(), "on".into()];
         state.requested = Some(on_off(self.config.battery_charge_limit_80).into());
-        state.observed = info.enabled.map(|e| on_off(e).into());
-        let explicit = info.kind == crate::battery::ChargeLimitKind::PercentThreshold;
-        let note = (!explicit)
-            .then(|| "şarjın durduğu yüzdeyi firmware belirler; %80 olmayabilir".to_string());
-        Some(if state.observed.is_none() {
-            let why = "bataryanın durumu okunamıyor veya bataryalar birbirinden farklı";
-            state.finish(ControlStatus::Unverified, Some(why.to_string()))
-        } else if state.observed == state.requested {
+        let wanted = self.config.battery_charge_limit_80;
+        let matches: Vec<Option<bool>> = info.matches(wanted).collect();
+        if matches.contains(&None) {
+            let why = format!("bataryanın durumu okunamıyor: {}", info.describe());
+            return Some(state.finish(ControlStatus::Unverified, Some(why)));
+        }
+        let matching = matches.iter().flatten().filter(|matches| **matches).count();
+        state.observed = Some(if matching == matches.len() {
+            on_off(wanted).into()
+        } else if info.matches(!wanted).all(|matches| matches == Some(true)) {
+            on_off(!wanted).into()
+        } else {
+            info.describe().into()
+        });
+        let explicit = info.kind == ChargeLimitKind::PercentThreshold;
+        let same = info.observations.windows(2).all(|pair| {
+            (pair[0].percent, pair[0].enabled) == (pair[1].percent, pair[1].enabled)
+        });
+        Some(if matching == matches.len() {
             state.selected = state.requested.clone();
             state.applied = state.requested.clone();
+            let note = (!explicit)
+                .then(|| "şarjın durduğu yüzdeyi firmware belirler; %80 olmayabilir".to_string());
             state.finish(ControlStatus::Applied, note)
-        } else {
+        } else if same {
             let why = "kayıtlı tercih donanımdaki durumdan farklı; istenirse yeniden ayarlayın";
             state.finish(ControlStatus::Deferred, Some(why.to_string()))
+        } else {
+            let status =
+                if matching > 0 { ControlStatus::Partial } else { ControlStatus::Mismatch };
+            let why = format!("bataryalar birbirinden farklı ayarlı: {}", info.describe());
+            state.finish(status, Some(why))
         })
     }
 
