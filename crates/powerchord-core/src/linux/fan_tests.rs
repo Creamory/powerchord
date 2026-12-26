@@ -107,6 +107,42 @@ fn with_fans(t: &TempTree) -> (LinuxStandardBackend, FakeFans) {
 }
 
 #[test]
+fn a_driver_found_later_is_not_controlled_from_a_cached_gpu_temperature() {
+    let t = cpu_tree("late-fan-cached-gpu");
+    let pci = add_card(&t.sys, "card1", GPU, VENDOR_NVIDIA, &[]);
+    write_file(&pci.join("power/runtime_status"), "active");
+    write_file(&pci.join("power/control"), "auto");
+    let mut config = PowerChordConfig::default();
+    config.active_profile_mut().fan_mode = FanMode::Custom;
+    config.active_profile_mut().dgpu_policy = DgpuPolicy::OnDemand;
+    let curve = config.active_profile().gpu_fan_curve.clone();
+    let path = t.base.join("config.toml");
+    config.save_to_path(&path).unwrap();
+
+    let gpu_temp = Arc::new(Mutex::new(41.0));
+    let (clock, sensor) = (Seconds::default(), gpu_temp.clone());
+    let mut b = LinuxStandardBackend::with_parts(
+        t.sys.clone(),
+        t.proc.clone(),
+        Some(path),
+        false,
+        true,
+        Box::new(clock.clone()),
+        Box::new(move || Some(Box::new(Thermometer(sensor.clone())) as Box<dyn NvmlApi>)),
+    );
+    // Nobody uses the GPU, so it is not asked again for a while.
+    assert_eq!(b.telemetry.gpu_temp_c, 41.0);
+    *gpu_temp.lock().unwrap() = 88.0;
+    write_file(&t.sys.join(FAN_SPEED), "0,0\n");
+    *clock.0.lock().unwrap() += 1;
+    b.tick();
+    let fans = fs::read_to_string(t.sys.join(FAN_SPEED)).unwrap();
+    let (_, gpu_duty) = fans.trim().split_once(',').unwrap();
+    let hot = FanCurveState::default().evaluate(&curve, 88.0).to_string();
+    assert_eq!(gpu_duty, hot, "41 °C is no longer true");
+}
+
+#[test]
 fn an_interface_that_refuses_writes_is_not_a_capability_but_still_retried() {
     let t = cpu_tree("refusing-fans");
     let (mut b, fans) = with_fans(&t);

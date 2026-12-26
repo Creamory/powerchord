@@ -17,7 +17,8 @@ use crate::fan::FanCurve;
 use crate::gpu::{enumerate_gpus, GpuDevice, GpuRole};
 use crate::nvml::{NvmlApi, NvmlClient, NvmlLoader, NvmlTelemetry};
 use crate::sensors::{
-    self, GpuPower, SampleScope, SampleStatus, SensorClass, SensorTelemetry, SensorTracker,
+    self, GpuPower, SampleScope, SampleStatus, SensorClass, SensorSample, SensorTelemetry,
+    SensorTracker,
 };
 use crate::telemetry::{
     DgpuPowerState, DgpuProcess, MockWorkload, SimScenarioState, SystemSnapshot, TelemetrySnapshot,
@@ -159,6 +160,8 @@ pub struct LinuxStandardBackend {
     resume: ResumeDetector,
     sensor_tracker: SensorTracker,
     gpu_power: GpuPower,
+    /// GPU temperature read in the last refresh itself. The one in `telemetry` may be cached.
+    gpu_temp_now: SensorSample,
     /// `Clock::boottime` of the last telemetry refresh.
     sampled_at: Duration,
     cooling: CoolingController,
@@ -302,6 +305,7 @@ impl LinuxStandardBackend {
             clock,
             sensor_tracker: SensorTracker::new(),
             gpu_power: GpuPower::Unknown,
+            gpu_temp_now: SensorSample::default(),
             sampled_at: Duration::ZERO,
             cooling,
             vendor_probe: ProbeSchedule::new(),
@@ -516,6 +520,8 @@ impl LinuxStandardBackend {
         self.vendor = Some(ext);
         self.refresh_fan_capabilities();
         self.refresh_charge_limit();
+        // An idle GPU was not asked for this tick. Now a curve may need its temperature.
+        self.refresh_telemetry();
     }
 
     fn sample_age(&self) -> Duration {
@@ -552,7 +558,7 @@ impl LinuxStandardBackend {
         }
         let inputs = CoolingInputs {
             cpu_temp: &cpu_temp,
-            gpu_temp: &samples.gpu_temp,
+            gpu_temp: &self.gpu_temp_now,
             gpu_power: self.gpu_power,
         };
         let profile = self.config.active_profile();
@@ -580,9 +586,13 @@ impl LinuxStandardBackend {
         if self.gpu_power == GpuPower::Suspended {
             sensors::mark_gpu_suspended(&mut channels);
         }
+        let gpu_temp = |max_age| {
+            sensors::select_gpu_temp(&channels, self.gpu_power, bdf, nvml_temp, max_age)
+        };
+        self.gpu_temp_now = gpu_temp(Duration::ZERO);
         SensorTelemetry {
             cpu_temp: sensors::select_cpu_temp(&channels),
-            gpu_temp: sensors::select_gpu_temp(&channels, self.gpu_power, bdf, nvml_temp),
+            gpu_temp: gpu_temp(sensors::NVML_FRESH_FOR),
             cpu_fan: sensors::select_fan(&channels, SensorClass::CpuFan),
             gpu_fan: sensors::select_fan(&channels, SensorClass::GpuFan),
             readings: channels.into_iter().map(|c| c.reading).collect(),
