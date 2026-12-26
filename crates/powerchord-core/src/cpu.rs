@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::chord::CpuEpp;
 use crate::control::{
     control_id, is_writable_attr, list_choices, read_trimmed, read_u64, write_verified,
-    ControlState, ControlStatus, ControlValue, WriteResult,
+    ControlState, ControlStatus, ControlValue, WriteResult, UNVERIFIED,
 };
 
 fn cpufreq_policies(root: &Path) -> Vec<PathBuf> {
@@ -50,7 +50,10 @@ struct PolicyTally {
     failures: BTreeSet<String>,
     selected: BTreeSet<String>,
     mismatch: bool,
+    unverified: bool,
+    /// Policies looked at, and those that offer the choice at all.
     seen: usize,
+    covered: usize,
 }
 
 impl PolicyTally {
@@ -63,7 +66,9 @@ impl PolicyTally {
             failures: BTreeSet::new(),
             selected: BTreeSet::new(),
             mismatch: false,
+            unverified: false,
             seen: 0,
+            covered: 0,
         }
     }
 
@@ -77,16 +82,15 @@ impl PolicyTally {
 
     fn apply(&mut self, path: &Path, value: &str, read_only: bool) {
         self.selected.insert(value.to_string());
+        self.covered += 1;
         if !read_only {
             match write_verified(path, value, read_trimmed) {
                 WriteResult::Confirmed => {}
                 WriteResult::Mismatch(observed) => {
                     self.mismatch = true;
-                    self.failures.insert(format!(
-                        "istenen {value}, geri okunan {}",
-                        observed.as_deref().unwrap_or("bilinmiyor")
-                    ));
+                    self.failures.insert(format!("istenen {value}, geri okunan {observed}"));
                 }
+                WriteResult::Unverified => self.unverified = true,
                 WriteResult::Failed(err) => {
                     self.failures.insert(format!("{value} yazılamadı: {err}"));
                 }
@@ -114,9 +118,11 @@ impl PolicyTally {
             (ControlStatus::Unsupported, Some(unsupported.to_string()))
         } else if read_only {
             (ControlStatus::ReadOnly, Some("salt-okunur mod: yazılmadı".to_string()))
+        } else if failures.is_empty() && self.unverified {
+            (ControlStatus::Unverified, Some(UNVERIFIED.to_string()))
         } else if failures.is_empty() {
-            self.state.applied = self.state.observed.clone();
-            (ControlStatus::Applied, None)
+            self.state.applied = self.state.selected.clone();
+            coverage(self.covered, self.seen)
         } else if self.mismatch {
             (ControlStatus::Mismatch, Some(failures.join("; ")))
         } else {
@@ -124,6 +130,17 @@ impl PolicyTally {
         };
         self.state.finish(status, reason)
     }
+}
+
+/// Success on every policy, or an honest count.
+fn coverage(covered: usize, seen: usize) -> (ControlStatus, Option<String>) {
+    if covered >= seen {
+        return (ControlStatus::Applied, None);
+    }
+    let why = format!(
+        "{covered}/{seen} işlemci frekans politikasında geçerli; diğerleri bu seçeneği sunmuyor"
+    );
+    (ControlStatus::Partial, Some(why))
 }
 
 /// Governor choice for one policy.
@@ -185,6 +202,8 @@ pub(crate) fn apply_epp(root: &Path, epp: CpuEpp, read_only: bool) -> Vec<Contro
             } else {
                 preference.observe(&epp_path);
             }
+        } else {
+            preference.seen += 1;
         }
     }
 
@@ -261,7 +280,7 @@ pub(crate) fn apply_boost(root: &Path, enabled: bool, read_only: bool) -> Contro
     state.source = sources.join(", ");
 
     let mut failures = BTreeSet::new();
-    let mut mismatch = false;
+    let (mut mismatch, mut unverified) = (false, false);
     let mut observed = BTreeSet::new();
     for (path, on, off, name) in &switches {
         if !read_only {
@@ -269,8 +288,9 @@ pub(crate) fn apply_boost(root: &Path, enabled: bool, read_only: bool) -> Contro
                 WriteResult::Confirmed => {}
                 WriteResult::Mismatch(_) => {
                     mismatch = true;
-                    failures.insert(format!("{name}: yazılan değer geri okunamadı"));
+                    failures.insert(format!("{name}: yazılan değer korunmadı"));
                 }
+                WriteResult::Unverified => unverified = true,
                 WriteResult::Failed(err) => {
                     failures.insert(format!("{name}: {err}"));
                 }
@@ -290,9 +310,15 @@ pub(crate) fn apply_boost(root: &Path, enabled: bool, read_only: bool) -> Contro
             Some("salt-okunur mod: yazılmadı".to_string()),
         );
     }
+    if failures.is_empty() && unverified {
+        return state.finish(ControlStatus::Unverified, Some(UNVERIFIED.to_string()));
+    }
     if failures.is_empty() {
         state.applied = state.selected.clone();
-        return state.finish(ControlStatus::Applied, None);
+        let global = switches.iter().any(|(.., name)| *name != "policy/boost");
+        let policies = if global { 0 } else { cpufreq_policies(root).len() };
+        let (status, reason) = coverage(switches.len(), policies);
+        return state.finish(status, reason);
     }
     let status = if mismatch { ControlStatus::Mismatch } else { ControlStatus::Failed };
     let why = failures.into_iter().collect::<Vec<_>>().join("; ");
@@ -611,5 +637,36 @@ mod tests {
         fs::remove_file(pkg.join("energy_uj")).unwrap();
         monitor.sample(&t.sys, at(1001));
         assert_eq!(monitor.domains()[0].measured_w, None);
+    }
+
+    #[test]
+    fn a_preference_only_some_policies_offer_is_partial() {
+        let t = TempTree::new("cpu-partial");
+        policy(&t, 0, "performance powersave", "powersave", Some("performance"));
+        let odd = policy(&t, 1, "performance powersave", "powersave", Some("performance"));
+        write_file(&odd.join("energy_performance_available_preferences"), "default performance");
+        policy(&t, 2, "performance", "performance", None);
+        for state in apply_epp(&t.sys, CpuEpp::Power, false) {
+            assert_ne!(state.status, ControlStatus::Applied, "{state:?}");
+            assert_ne!(state.status, ControlStatus::Unsupported, "{state:?}");
+            assert!(state.reason.is_some());
+        }
+        let epp = &apply_epp(&t.sys, CpuEpp::Power, false)[0];
+        assert_eq!(epp.status, ControlStatus::Partial);
+        assert!(epp.reason.as_ref().unwrap().contains("1/3"), "{epp:?}");
+        assert_eq!(epp.applied, Some("power".into()));
+    }
+
+    #[test]
+    fn boost_switches_on_some_policies_only_are_partial() {
+        let t = TempTree::new("cpu-boost-partial");
+        let first = policy(&t, 0, "schedutil", "schedutil", None);
+        let second = policy(&t, 1, "schedutil", "schedutil", None);
+        write_file(&first.join("boost"), "1");
+        let state = apply_boost(&t.sys, false, false);
+        assert_eq!(state.status, ControlStatus::Partial);
+        assert!(state.reason.unwrap().contains("1/2"));
+        write_file(&second.join("boost"), "1");
+        assert_eq!(apply_boost(&t.sys, false, false).status, ControlStatus::Applied);
     }
 }

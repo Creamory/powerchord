@@ -9,6 +9,7 @@ use crate::backend::{CoreError, HardwareBackend};
 use crate::chord::{ChordId, ChordProfile, DgpuPolicy, FanMode};
 use crate::clock::{Clock, ResumeDetector, SystemClock};
 use crate::config::{AutomationConfig, KeyboardConfig, PowerChordConfig, ThemeId, UsbOffCharging};
+use crate::control::control_id;
 use crate::device::{DeviceCapabilities, DeviceInfo};
 use crate::cooling::{CoolingController, CoolingInputs};
 use crate::display::is_internal_panel_name;
@@ -24,7 +25,9 @@ use crate::telemetry::{
 
 mod power;
 
-use power::{dgpu_model_label, external_outputs, find_dgpu_audio, PowerRuntime};
+use power::{
+    dgpu_model_label, external_outputs, find_dgpu_audio, on_off, setting_name, PowerRuntime,
+};
 
 const NON_RELEASABLE_PROCESS_NAMES: &[&str] = &[
     "kwin_wayland",
@@ -478,7 +481,11 @@ impl LinuxStandardBackend {
         if let Some(ref mut ext) = self.vendor {
             if self.capabilities.has_lcd_overdrive {
                 let result = ext.set_lcd_overdrive(profile.lcd_overdrive, self.read_only);
-                self.record_lcd_overdrive(profile.lcd_overdrive, &result);
+                self.record_vendor_control(
+                    control_id::LCD_OVERDRIVE,
+                    on_off(profile.lcd_overdrive),
+                    &result,
+                );
             }
         }
         fans
@@ -550,7 +557,7 @@ impl LinuxStandardBackend {
         self.capabilities.has_independent_fans = present;
     }
 
-    fn sample_sensors(&mut self, nvml_temp_c: Option<f32>) -> SensorTelemetry {
+    fn sample_sensors(&mut self, nvml_temp: Option<(f32, Duration)>) -> SensorTelemetry {
         let bdf = self.dgpu_bdf.as_deref();
         let mut channels = self.sensor_tracker.sample(
             &self.sysfs_root,
@@ -562,7 +569,7 @@ impl LinuxStandardBackend {
         }
         SensorTelemetry {
             cpu_temp: sensors::select_cpu_temp(&channels),
-            gpu_temp: sensors::select_gpu_temp(&channels, self.gpu_power, bdf, nvml_temp_c),
+            gpu_temp: sensors::select_gpu_temp(&channels, self.gpu_power, bdf, nvml_temp),
             cpu_fan: sensors::select_fan(&channels, SensorClass::CpuFan),
             gpu_fan: sensors::select_fan(&channels, SensorClass::GpuFan),
             readings: channels.into_iter().map(|c| c.reading).collect(),
@@ -766,15 +773,7 @@ impl LinuxStandardBackend {
         let (dgpu_power_state, gpu_temp_c, gpu_usage_pct, dgpu_power_w, dgpu_processes) =
             match runtime_status.as_deref() {
                 Some("active") => {
-                    let nvml_tel = if self.enable_nvml {
-                        if let Some(bdf) = self.dgpu_bdf.clone() {
-                            self.ensure_nvml().and_then(|n| n.query_telemetry(&bdf))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+                    let nvml_tel = self.poll_gpu_telemetry();
                     if let Some(ref tel) = nvml_tel {
                         if let Some(ref name) = tel.name {
                             self.device.dgpu_model = name.clone();
@@ -796,7 +795,7 @@ impl LinuxStandardBackend {
                         ),
                         None => (None, 0.0, 0.0),
                     };
-                    self.reconcile_gpu_power();
+                    self.observe_gpu_power();
                     self.release_nvml_if_idle_policy();
                     (DgpuPowerState::D0Active, t, u, w, processes)
                 }
@@ -808,8 +807,14 @@ impl LinuxStandardBackend {
                 }
             };
 
-        let samples = self.sample_sensors(gpu_temp_c);
+        let gpu_temp_age = self.gpu_telemetry_age();
+        let samples = self.sample_sensors(gpu_temp_c.map(|t| (t, gpu_temp_age)));
         let legacy = |sample: &sensors::SensorSample| sample.valid_value().unwrap_or(0.0);
+        // The legacy field has no status. Between two looks at an idle GPU it keeps the last value.
+        let gpu_temp_legacy = match samples.gpu_temp.valid_value() {
+            Some(temp) => temp,
+            None => gpu_temp_c.unwrap_or(0.0),
+        };
 
         warnings.extend(self.control_warnings());
         if self.read_only {
@@ -824,7 +829,7 @@ impl LinuxStandardBackend {
         let on_ac_power = battery.external_power.unwrap_or(self.telemetry.on_ac_power);
         self.telemetry = TelemetrySnapshot {
             cpu_temp_c: (legacy(&samples.cpu_temp) * 10.0).round() / 10.0,
-            gpu_temp_c: (legacy(&samples.gpu_temp) * 10.0).round() / 10.0,
+            gpu_temp_c: (gpu_temp_legacy * 10.0).round() / 10.0,
             cpu_usage_pct: (cpu_usage_pct * 10.0).round() / 10.0,
             gpu_usage_pct: (gpu_usage_pct * 10.0).round() / 10.0,
             cpu_fan_rpm: legacy(&samples.cpu_fan) as u16,
@@ -1106,7 +1111,9 @@ impl HardwareBackend for LinuxStandardBackend {
         let mut kb = keyboard;
         kb.brightness = kb.brightness.min(100);
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
-        ext.set_keyboard(&kb, self.read_only)?;
+        let result = ext.set_keyboard(&kb, self.read_only);
+        self.record_vendor_control(control_id::KEYBOARD, &setting_name(&kb.effect), &result);
+        result?;
         self.config.keyboard = kb;
         self.persist_config();
         Ok(())
@@ -1114,7 +1121,9 @@ impl HardwareBackend for LinuxStandardBackend {
 
     fn set_usb_off_charging(&mut self, mode: UsbOffCharging) -> Result<(), CoreError> {
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
-        ext.set_usb_off_charging(mode, self.read_only)?;
+        let result = ext.set_usb_off_charging(mode, self.read_only);
+        self.record_vendor_control(control_id::USB_OFF_CHARGING, &setting_name(&mode), &result);
+        result?;
         self.config.usb_off_charging = mode;
         self.persist_config();
         Ok(())
@@ -1122,7 +1131,9 @@ impl HardwareBackend for LinuxStandardBackend {
 
     fn set_lcd_overdrive(&mut self, enabled: bool) -> Result<(), CoreError> {
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
-        ext.set_lcd_overdrive(enabled, self.read_only)?;
+        let result = ext.set_lcd_overdrive(enabled, self.read_only);
+        self.record_vendor_control(control_id::LCD_OVERDRIVE, on_off(enabled), &result);
+        result?;
         self.config.lcd_overdrive = enabled;
         self.config.active_profile_mut().lcd_overdrive = enabled;
         self.persist_config();
@@ -1131,7 +1142,9 @@ impl HardwareBackend for LinuxStandardBackend {
 
     fn set_boot_sound(&mut self, enabled: bool) -> Result<(), CoreError> {
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
-        ext.set_boot_sound(enabled, self.read_only)?;
+        let result = ext.set_boot_sound(enabled, self.read_only);
+        self.record_vendor_control(control_id::BOOT_SOUND, on_off(enabled), &result);
+        result?;
         self.config.boot_sound = enabled;
         self.persist_config();
         Ok(())

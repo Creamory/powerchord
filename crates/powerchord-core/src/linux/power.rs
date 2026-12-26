@@ -7,21 +7,27 @@ use super::*;
 use crate::acer::unsupported;
 use crate::battery::{read_battery_summary, BatterySummary, ChargeLimitInfo};
 use crate::control::{
-    control_id, sysfs_write, write_verified, ControlReport,
-    ControlState, ControlStatus,
+    control_id, sysfs_write, write_verified, ControlReport, ControlState, ControlStatus,
+    WriteResult,
 };
 use crate::cpu::{self, CpuPowerMonitor};
 use crate::gpu::{
-    enumerate_gpus, pci_dir, read_connectors, topology_fingerprint, GpuDevice, VENDOR_AMD,
+    enumerate_gpus, pci_dir, pci_identity, read_connectors, topology_fingerprint, GpuDevice, VENDOR_AMD,
     VENDOR_NVIDIA,
 };
 use crate::gpu_power::{
     GpuPowerController, GpuPowerRequest, HwmonPort, NvmlPort, PowerLimitPort,
 };
+use crate::gpu_usage::ensure_unused;
 use crate::platform::{
     self, finish_write, run_command, validate_brightness, CommandRunner, DeepPowerSave,
 };
 use crate::process::{terminate_verified, ProcessIdentity, TerminateError};
+use gpu_access::PortError;
+use gpu_poll::GpuPoll;
+
+mod gpu_access;
+mod gpu_poll;
 
 /// State owned by the power paths, kept apart from sensors, fans and displays.
 pub(super) struct PowerRuntime {
@@ -30,6 +36,7 @@ pub(super) struct PowerRuntime {
     /// our own request, so it can be brought back.
     selected: Option<GpuDevice>,
     gpu_power: GpuPowerController,
+    gpu_poll: GpuPoll,
     cpu_power: CpuPowerMonitor,
     battery: BatterySummary,
     /// Cached: some vendor drivers log every read of this attribute.
@@ -48,6 +55,7 @@ impl PowerRuntime {
             selected: gpus.iter().find(|g| g.selected).cloned(),
             gpus,
             gpu_power: GpuPowerController::default(),
+            gpu_poll: GpuPoll::default(),
             cpu_power: CpuPowerMonitor::default(),
             battery: BatterySummary::default(),
             charge_limit: None,
@@ -80,17 +88,18 @@ impl PowerRuntime {
     }
 }
 
-enum PortError {
-    Asleep,
-    Unavailable(&'static str),
-}
-
-fn on_off(value: bool) -> &'static str {
+pub(super) fn on_off(value: bool) -> &'static str {
     if value {
         "on"
     } else {
         "off"
     }
+}
+
+/// Name of a setting as it is spelled in the configuration file and on the wire.
+pub(super) fn setting_name(value: &impl serde::Serialize) -> String {
+    let value = serde_json::to_value(value).unwrap_or_default();
+    value.as_str().unwrap_or_default().to_string()
 }
 
 impl LinuxStandardBackend {
@@ -120,6 +129,7 @@ impl LinuxStandardBackend {
         if !removed_by_us {
             if gpus_changed {
                 self.close_nvml();
+                self.power.gpu_poll.reset();
                 self.device.dgpu_model = dgpu_model_label(found.as_ref());
             }
             self.dgpu_bdf = found.as_ref().map(|g| g.bdf.clone());
@@ -216,16 +226,38 @@ impl LinuxStandardBackend {
         }
     }
 
-    pub(super) fn record_lcd_overdrive(&mut self, enabled: bool, result: &Result<(), CoreError>) {
-        let mut state = ControlState::new(control_id::LCD_OVERDRIVE, "panel", "switch", "vendor");
-        state.requested = Some(on_off(enabled).into());
+    /// Publishes the outcome of a request made through the vendor provider.
+    pub(super) fn record_vendor_control(
+        &mut self,
+        id: &str,
+        requested: &str,
+        result: &Result<(), CoreError>,
+    ) {
+        let caps = &self.capabilities;
+        let (device, supported) = match id {
+            control_id::LCD_OVERDRIVE => ("panel", caps.has_lcd_overdrive),
+            control_id::USB_OFF_CHARGING => ("usb", caps.has_usb_off_charging),
+            control_id::BOOT_SOUND => ("firmware", caps.has_boot_sound),
+            _ => ("keyboard", caps.has_four_zone_rgb),
+        };
+        if !supported {
+            return;
+        }
+        let mut state = ControlState::new(id, device, "choice", "vendor");
+        state.requested = Some(requested.into());
         state.selected = state.requested.clone();
+        let unverified = self.vendor.as_ref().is_some_and(|v| v.is_unverified(id));
         let state = match result {
-            Ok(()) => {
-                state.applied = state.requested.clone();
-                state.finish(ControlStatus::Applied, None)
-            }
             Err(err) => state.finish(ControlStatus::Failed, Some(err.to_string())),
+            Ok(()) if self.read_only => {
+                let why = "salt-okunur mod: yazılmadı".to_string();
+                state.finish(ControlStatus::ReadOnly, Some(why))
+            }
+            Ok(()) if unverified => finish_write(state, WriteResult::Unverified),
+            Ok(()) => {
+                state.observed = state.requested.clone();
+                finish_write(state, WriteResult::Confirmed)
+            }
         };
         self.power.publish(vec![state]);
     }
@@ -281,18 +313,38 @@ impl LinuxStandardBackend {
                 let control = pci_dir(&self.sysfs_root, audio).join("power/control");
                 let _ = write_verified(&control, "auto", read_trimmed);
             }
-            // Opt-in only. Never detach a GPU that drives any screen, muxed panels included.
-            let drives_screen = self
-                .power
-                .selected
-                .as_ref()
-                .is_none_or(|g| g.boot_vga || g.connectors.iter().any(|c| c.connected));
-            if self.config.allow_pcie_remove
-                && !drives_screen
-                && self.scan_proc_nvidia_processes().is_empty()
-                && self.read_dgpu_runtime_status().as_deref() != Some("suspended")
-            {
-                let _ = sysfs_write(&dir.join("remove"), "1");
+            if self.config.allow_pcie_remove {
+                self.remove_unused_gpu(&dir);
+            }
+        }
+    }
+
+    /// Opt-in only. Refuses unless it is certain that nothing uses this GPU, and says why.
+    fn remove_unused_gpu(&mut self, dir: &Path) {
+        if self.read_dgpu_runtime_status().as_deref() == Some("suspended") {
+            return;
+        }
+        self.refresh_gpu_facts();
+        let result = match &self.power.selected {
+            None => Err("GPU bulunamadı".to_string()),
+            Some(gpu) if pci_identity(&self.sysfs_root, &gpu.bdf) != Some(gpu.identity()) => {
+                Err("bu adreste artık başka bir aygıt var".to_string())
+            }
+            // Muxed internal panels included.
+            Some(gpu) if gpu.boot_vga || gpu.connectors.iter().any(|c| c.connected) => {
+                Err("GPU bir ekranı sürüyor".to_string())
+            }
+            Some(gpu) => ensure_unused(&self.sysfs_root, &self.proc_root, gpu),
+        }
+        .and_then(|()| sysfs_write(&dir.join("remove"), "1").map_err(|err| err.to_string()));
+        if let Err(why) = result {
+            let states = &mut self.power.states;
+            for state in states.iter_mut().filter(|s| s.id == control_id::GPU_RUNTIME_PM) {
+                let note = format!("GPU PCI veri yolundan kaldırılmadı: {why}");
+                state.reason = Some(match state.reason.take() {
+                    Some(reason) => format!("{reason}; {note}"),
+                    None => note,
+                });
             }
         }
     }
@@ -312,47 +364,21 @@ impl LinuxStandardBackend {
         }
     }
 
-    /// Runs `f` against the selected GPU's limit interface, only if it is awake on its own.
-    fn with_power_port<R>(
-        &mut self,
-        f: impl FnOnce(&mut GpuPowerController, &dyn PowerLimitPort) -> R,
-    ) -> Result<R, PortError> {
-        if self.read_dgpu_runtime_status().as_deref() != Some("active") {
-            return Err(PortError::Asleep);
-        }
-        let Some(gpu) = self.power.selected.clone() else {
-            return Err(PortError::Asleep);
-        };
-        match gpu.vendor_id.as_str() {
-            VENDOR_NVIDIA => {
-                self.ensure_nvml();
-                let api = self.nvml.as_deref().ok_or(PortError::Unavailable(
-                    "NVIDIA yönetim kitaplığı (NVML) kullanılamıyor",
-                ))?;
-                let port = NvmlPort { api, bdf: &gpu.bdf };
-                Ok(f(&mut self.power.gpu_power, &port))
-            }
-            VENDOR_AMD => {
-                let port = HwmonPort::find(&self.sysfs_root, &gpu.bdf).ok_or(
-                    PortError::Unavailable("amdgpu bu GPU için güç sınırı arayüzü sunmuyor"),
-                )?;
-                Ok(f(&mut self.power.gpu_power, &port))
-            }
-            _ => Err(PortError::Unavailable(
-                "bu GPU sürücüsü için sınırları bilinen bir güç arayüzü yok",
-            )),
-        }
-    }
-
     /// Brings the stored request and the device together as far as its current limits allow and
     /// updates the legacy capability and range fields from proven facts only.
     pub(super) fn reconcile_gpu_power(&mut self) {
         let request = self.gpu_power_request();
         let read_only = self.read_only;
+        let needed = self.gpu_is_needed();
+        self.power.gpu_power.allow_probe(needed);
         if self.dgpu_bdf.is_some() {
             match self.with_power_port(|ctl, port| ctl.reconcile(port, request, read_only)) {
                 Ok(()) => {}
-                Err(PortError::Asleep) => self.power.gpu_power.defer(request),
+                Err(PortError::Asleep) => {
+                    // Waking up is worth an immediate look.
+                    self.power.gpu_poll.reset();
+                    self.power.gpu_power.defer(request);
+                }
                 Err(PortError::Unavailable(why)) => {
                     self.power.gpu_power.unavailable(request, why.to_string())
                 }
@@ -370,12 +396,16 @@ impl LinuxStandardBackend {
         let read_only = self.read_only;
         let result = if self.dgpu_bdf.is_none() {
             Err("harici GPU bulunamadı".to_string())
-        } else if watts == 0 {
-            Ok(())
         } else {
             match self.with_power_port(|ctl, port| ctl.set_explicit(port, watts, read_only)) {
                 Ok(result) => result,
                 Err(PortError::Asleep) => self.power.gpu_power.validate(watts),
+                // Nothing of ours is in force, so there is nothing to give back.
+                Err(PortError::Unavailable(_))
+                    if watts == 0 && !self.power.gpu_power.owns_limit() =>
+                {
+                    Ok(())
+                }
                 Err(PortError::Unavailable(why)) => Err(why.to_string()),
             }
         };
@@ -402,13 +432,12 @@ impl LinuxStandardBackend {
         if !self.power.is_nvidia() {
             return fail("GPU saat kilidi yalnızca NVIDIA GPU'larda sıfırlanabilir".into());
         }
-        if self.read_dgpu_runtime_status().as_deref() != Some("active") {
-            return fail("GPU uykuda; uyandırmamak için saat kilidine dokunulmadı".into());
-        }
-        let bdf = self.dgpu_bdf.clone().unwrap_or_default();
-        let result = match self.ensure_nvml() {
-            Some(api) => api.reset_locked_clocks(&bdf).map_err(|err| err.describe()),
-            None => Err("NVIDIA yönetim kitaplığı (NVML) kullanılamıyor".to_string()),
+        let result = match self.awake_nvml() {
+            Ok((gpu, api)) => api.reset_locked_clocks(&gpu.bdf).map_err(|err| err.describe()),
+            Err(PortError::Asleep) => {
+                return fail("GPU uykuda; uyandırmamak için saat kilidine dokunulmadı".into())
+            }
+            Err(PortError::Unavailable(why)) => Err(why.to_string()),
         };
         self.release_nvml_if_idle_policy();
         result.map_err(|why| {
@@ -451,23 +480,39 @@ impl LinuxStandardBackend {
 
     // ---- profile validation ------------------------------------------------------------------
 
+    /// Asks an awake GPU for its current limits; a sleeping one is judged by the last known ones.
+    fn validate_gpu_power(&mut self, watts: u16) -> Result<(), String> {
+        if watts == 0 {
+            return Ok(());
+        }
+        if self.dgpu_bdf.is_none() {
+            return Err("harici GPU bulunamadı".to_string());
+        }
+        let result = match self.with_power_port(|ctl, port| ctl.check_request(port, watts)) {
+            Ok(result) => result,
+            Err(PortError::Asleep) => self.power.gpu_power.validate(watts),
+            Err(PortError::Unavailable(why)) => Err(why.to_string()),
+        };
+        self.release_nvml_if_idle_policy();
+        result
+    }
+
     /// Checks the fields a client changed against this machine. Unchanged fields are never
     /// judged: a profile saved elsewhere stays editable and keeps its stored preferences.
-    pub(super) fn validate_profile_update(&self, new: &mut ChordProfile) -> Result<(), CoreError> {
-        let old = self.config.profile(new.id);
-        let root = &self.sysfs_root;
+    pub(super) fn validate_profile_update(
+        &mut self,
+        new: &mut ChordProfile,
+    ) -> Result<(), CoreError> {
+        let old = self.config.profile(new.id).clone();
         let mut checks: Vec<Result<(), String>> = Vec::new();
 
         if new.dgpu_tgp_limit_w == old.dgpu_tgp_limit_w {
             new.dgpu_tgp_user_set |= old.dgpu_tgp_user_set;
         } else {
             new.dgpu_tgp_user_set = new.dgpu_tgp_limit_w > 0;
-            checks.push(if self.dgpu_bdf.is_none() && new.dgpu_tgp_limit_w > 0 {
-                Err("harici GPU bulunamadı".to_string())
-            } else {
-                self.power.gpu_power.validate(new.dgpu_tgp_limit_w)
-            });
+            checks.push(self.validate_gpu_power(new.dgpu_tgp_limit_w));
         }
+        let root = &self.sysfs_root;
         if new.cpu_epp != old.cpu_epp {
             checks.push(cpu::validate_epp(root, new.cpu_epp));
         }
@@ -530,7 +575,10 @@ impl LinuxStandardBackend {
         let explicit = info.kind == crate::battery::ChargeLimitKind::PercentThreshold;
         let note = (!explicit)
             .then(|| "şarjın durduğu yüzdeyi firmware belirler; %80 olmayabilir".to_string());
-        Some(if state.observed == state.requested {
+        Some(if state.observed.is_none() {
+            let why = "bataryanın durumu okunamıyor veya bataryalar birbirinden farklı";
+            state.finish(ControlStatus::Unverified, Some(why.to_string()))
+        } else if state.observed == state.requested {
             state.selected = state.requested.clone();
             state.applied = state.requested.clone();
             state.finish(ControlStatus::Applied, note)

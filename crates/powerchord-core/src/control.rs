@@ -32,6 +32,9 @@ pub mod control_id {
     pub const BRIGHTNESS: &str = "brightness";
     pub const BATTERY_CHARGE_LIMIT: &str = "battery-charge-limit";
     pub const LCD_OVERDRIVE: &str = "lcd-overdrive";
+    pub const USB_OFF_CHARGING: &str = "usb-off-charging";
+    pub const BOOT_SOUND: &str = "boot-sound";
+    pub const KEYBOARD: &str = "keyboard";
 }
 
 /// A control value. Power is always an integer number of milliwatts.
@@ -66,6 +69,8 @@ impl From<u32> for ControlValue {
 pub enum ControlStatus {
     /// Selected value was confirmed by reading it back.
     Applied,
+    /// In force on some parts of the device only; the others do not offer the choice.
+    Partial,
     /// No request is in force; firmware or driver defaults stay in control.
     FirmwareDefault,
     /// Will be evaluated later, for example when a sleeping GPU wakes on its own.
@@ -76,6 +81,8 @@ pub enum ControlStatus {
     Failed,
     /// The write was accepted but the hardware reports a different value.
     Mismatch,
+    /// The write was accepted, but the hardware cannot tell what is in force now.
+    Unverified,
     ObservedOnly,
     ReadOnly,
     #[default]
@@ -177,11 +184,15 @@ pub(crate) fn sysfs_write(path: &Path, value: &str) -> io::Result<()> {
         .write_all(value.as_bytes())
 }
 
+pub(crate) const UNVERIFIED: &str = "yazıldı, ancak donanım geçerli değeri bildirmiyor";
+
 /// Result of a write followed by a read of the same attribute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WriteResult {
     Confirmed,
-    Mismatch(Option<String>),
+    Mismatch(String),
+    /// Accepted, but the attribute gives no answer when read back.
+    Unverified,
     Failed(String),
 }
 
@@ -191,6 +202,7 @@ pub(crate) fn write_verified(
     value: &str,
     read: impl Fn(&Path) -> Option<String>,
 ) -> WriteResult {
+    let read = |path: &Path| read(path).filter(|seen| !seen.is_empty());
     if read(path).as_deref() == Some(value) {
         return WriteResult::Confirmed;
     }
@@ -199,7 +211,8 @@ pub(crate) fn write_verified(
     }
     match read(path) {
         Some(observed) if observed == value => WriteResult::Confirmed,
-        observed => WriteResult::Mismatch(observed),
+        Some(observed) => WriteResult::Mismatch(observed),
+        None => WriteResult::Unverified,
     }
 }
 

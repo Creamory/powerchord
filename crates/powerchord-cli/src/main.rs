@@ -226,6 +226,9 @@ fn gpu_power_label(snap: &SystemSnapshot) -> String {
         }
         ControlStatus::FirmwareDefault => "firmware varsayılanı".to_string(),
         ControlStatus::Unsupported => "desteklenmiyor".to_string(),
+        ControlStatus::Deferred if state.requested.is_none() => {
+            format!("özgün sınır geri yüklenmeyi bekliyor (şu an {})", watts(&state.observed))
+        }
         ControlStatus::Deferred => format!("{} bekliyor", watts(&state.requested)),
         _ => format!(
             "istenen {}, okunan {}",

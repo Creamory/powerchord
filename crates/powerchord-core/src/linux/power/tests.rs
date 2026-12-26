@@ -16,6 +16,9 @@ struct DriverState {
     loads: u32,
     open: u32,
     clock_resets: u32,
+    polls: u32,
+    /// The GPU suspends right after this many limit reads.
+    suspend_after_reads: Option<u32>,
     /// Runtime status files that must read `active` whenever the driver is touched.
     sysfs: PathBuf,
 }
@@ -70,18 +73,34 @@ impl FakeNvml {
     fn touch(&self, bdf: &str) {
         let s = self.0 .0.lock().unwrap();
         let status = read_trimmed(&pci_dir(&s.sysfs, bdf).join("power/runtime_status"));
-        assert_eq!(status.as_deref(), Some("active"), "driver touched while {bdf} was not awake");
+        drop(s);
+        // A second panic while unwinding would abort the whole test run.
+        if !std::thread::panicking() {
+            let awake = Some("active");
+            assert_eq!(status.as_deref(), awake, "driver touched while {bdf} was not awake");
+        }
     }
 }
 
 impl NvmlApi for FakeNvml {
     fn query_telemetry(&self, bdf: &str) -> Option<NvmlTelemetry> {
         self.touch(bdf);
-        Some(NvmlTelemetry::default())
+        self.0 .0.lock().unwrap().polls += 1;
+        Some(NvmlTelemetry { temp_c: Some(41.0), ..NvmlTelemetry::default() })
     }
     fn power_limits(&self, bdf: &str) -> Result<PowerLimits, PowerLimitError> {
         self.touch(bdf);
-        Ok(self.0 .0.lock().unwrap().limits[bdf])
+        let mut s = self.0 .0.lock().unwrap();
+        s.suspend_after_reads = match s.suspend_after_reads {
+            Some(1) => {
+                let status = pci_dir(&s.sysfs, bdf).join("power/runtime_status");
+                fs::write(status, "suspended").unwrap();
+                None
+            }
+            Some(n) => Some(n - 1),
+            None => None,
+        };
+        Ok(s.limits[bdf])
     }
     fn set_power_limit_mw(&self, bdf: &str, mw: u32) -> Result<(), PowerLimitError> {
         self.touch(bdf);
@@ -264,8 +283,8 @@ fn mobile_gpu_that_refuses_limits_is_unsupported_without_clock_substitution() {
         b.tick();
     }
     assert_eq!(control(&b, control_id::GPU_POWER_LIMIT).status, ControlStatus::Unsupported);
-    // One no-op probe of the limit already in force, nothing else.
-    assert_eq!(driver.writes(), [(GPU.to_string(), 140_000)]);
+    // Only the explicit request reached the driver, and it is not retried.
+    assert_eq!(driver.writes(), [(GPU.to_string(), 90_000)]);
     assert_eq!(driver.0.lock().unwrap().clock_resets, 0);
 
     b.reset_gpu_clocks().unwrap();
@@ -303,6 +322,8 @@ fn unplugging_revalidates_against_the_new_limits_and_replugging_restores_the_req
 #[test]
 fn resume_reapplies_a_limit_the_firmware_forgot() {
     let (t, _) = nvidia_tree("e2e-resume", "active");
+    // An attached screen: the GPU is in use and looked at on every tick.
+    write_file(&t.sys.join("class/drm/card1-HDMI-A-1/status"), "connected");
     let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
     let mut b = backend(&t, &driver, None, false);
     let asleep = Arc::new(Mutex::new(Duration::ZERO));
@@ -430,6 +451,8 @@ fn muxed_panel_is_not_an_external_output_and_blocks_pci_removal() {
     let (t, pci) = nvidia_tree("e2e-mux", "active");
     write_file(&t.sys.join("class/drm/card1-eDP-2/status"), "connected");
     write_file(&pci.join("remove"), "");
+    fs::create_dir_all(pci.join("drm/card1")).unwrap();
+    fs::create_dir_all(t.proc.join("50/fd")).unwrap();
     let path = save_config(&t, |c| c.allow_pcie_remove = true);
     let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
     let mut b = backend(&t, &driver, Some(path), false);
@@ -618,4 +641,291 @@ fn preferences_for_other_hardware_are_reported_but_never_rewritten() {
     }
     assert!(!fault::writes("scaling_governor").contains(&"powersave".to_string()));
     assert_eq!(b.config.profiles, PowerChordConfig::default().profiles);
+}
+
+#[test]
+fn a_denied_reset_is_an_error_and_keeps_the_preference() {
+    let (t, _) = nvidia_tree("e2e-denied", "active");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    let mut b = backend(&t, &driver, None, false);
+    b.set_dgpu_tgp_limit(50).unwrap();
+    driver.0.lock().unwrap().set_error = Some(PowerLimitError::PermissionDenied);
+    assert!(b.set_dgpu_tgp_limit(0).is_err());
+    assert_eq!(b.config.active_profile().dgpu_tgp_limit_w, 50);
+    assert!(b.config.active_profile().has_chosen_gpu_power());
+}
+
+#[test]
+fn profile_edits_are_checked_against_fresh_limits() {
+    let (t, _) = nvidia_tree("e2e-fresh", "active");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    let mut b = backend(&t, &driver, None, false);
+    driver.update(GPU, |l| l.max_mw = Some(55_000));
+    let max = b.config.profile(ChordId::Max).clone();
+    assert!(b.update_chord_profile(ChordProfile { dgpu_tgp_limit_w: 70, ..max }).is_err());
+    assert_eq!(b.config.profile(ChordId::Max).dgpu_tgp_limit_w, 140);
+}
+
+#[test]
+fn amd_bounds_round_inwards_and_the_original_is_restored_exactly() {
+    let t = TempTree::new("e2e-amd-units");
+    let dgpu = add_card(&t.sys, "card1", "0000:03:00.0", VENDOR_AMD, &[]);
+    write_file(&dgpu.join("removable"), "removable");
+    write_file(&dgpu.join("power/runtime_status"), "active");
+    let hwmon = dgpu.join("hwmon/hwmon5");
+    for (name, value) in [
+        ("power1_cap", "99999999"),
+        ("power1_cap_default", "99999999"),
+        ("power1_cap_min", "45000001"),
+        ("power1_cap_max", "120000999"),
+    ] {
+        write_file(&hwmon.join(name), value);
+    }
+    let mut b = backend(&t, &FakeDriver::default(), None, false);
+    assert!(b.set_dgpu_tgp_limit(45).is_err(), "45 W is 1 uW below the minimum");
+    b.set_dgpu_tgp_limit(46).unwrap();
+    let range = control(&b, control_id::GPU_POWER_LIMIT).range.unwrap();
+    assert_eq!((range.min, range.max), (45_001, 120_000));
+    drop(b);
+    assert_eq!(read_trimmed(&hwmon.join("power1_cap")).as_deref(), Some("99999999"));
+    assert!(!fault::writes("power1_cap").contains(&"45000000".to_string()));
+}
+
+#[test]
+fn another_gpu_at_the_same_address_inherits_nothing() {
+    let (t, pci) = nvidia_tree("e2e-swap", "active");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    let mut b = backend(&t, &driver, None, false);
+    b.set_dgpu_tgp_limit(50).unwrap();
+    let before = driver.writes().len();
+
+    // Swapped between two ticks: same address, other device, own limit already at 50 W.
+    write_file(&pci.join("device"), "0x2222");
+    let _ = driver.clone().with_gpu(&t, GPU, 30, 100, 50);
+    b.set_dgpu_tgp_limit(0).unwrap();
+    b.tick();
+    drop(b);
+    assert_eq!(driver.current_w(GPU), 50, "foreign limit must not be 'restored' to 80 W");
+    assert!(driver.writes()[before..].iter().all(|(_, mw)| *mw == 50_000));
+}
+
+#[test]
+fn a_gpu_falling_asleep_midway_is_not_touched_again() {
+    let (t, pci) = nvidia_tree("e2e-midway", "active");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    driver.0.lock().unwrap().suspend_after_reads = Some(1);
+    let mut b = backend(&t, &driver, None, false);
+    b.set_dgpu_tgp_limit(50).unwrap();
+    // `FakeNvml::touch` panics on any access after the suspend.
+    assert_eq!(control(&b, control_id::GPU_POWER_LIMIT).status, ControlStatus::Deferred);
+    assert_eq!(driver.0.lock().unwrap().open, 0);
+    write_file(&pci.join("power/runtime_status"), "active");
+    b.tick();
+    assert_eq!(driver.current_w(GPU), 50);
+}
+
+#[test]
+fn a_swap_is_noticed_while_the_new_gpu_sleeps_even_if_only_the_board_differs() {
+    let (t, pci) = nvidia_tree("e2e-board", "active");
+    write_file(&pci.join("subsystem_vendor"), "0x1025");
+    write_file(&pci.join("subsystem_device"), "0x1111");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    let mut b = backend(&t, &driver, None, false);
+    b.set_dgpu_tgp_limit(50).unwrap();
+    assert!(b.snapshot().capabilities.has_dgpu_tgp_control);
+
+    write_file(&pci.join("power/runtime_status"), "suspended");
+    write_file(&pci.join("subsystem_device"), "0x2222");
+    b.tick();
+    let snap = b.snapshot();
+    assert!(!snap.capabilities.has_dgpu_tgp_control);
+    assert_eq!(snap.device.dgpu_max_tgp_w, 0, "the old bounds are forgotten");
+    assert!(!b.power.gpu_power.owns_limit());
+    assert!(control(&b, control_id::GPU_POWER_LIMIT).device.ends_with("1025:2222"));
+}
+
+#[test]
+fn idle_gpu_is_polled_less_often_unless_something_needs_it() {
+    let polls = |driver: &FakeDriver| driver.0.lock().unwrap().polls;
+    let (t, pci) = nvidia_tree("e2e-backoff", "active");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    let mut b = backend(&t, &driver, None, false);
+    let start = polls(&driver);
+    for _ in 0..60 {
+        b.tick();
+    }
+    assert!(polls(&driver) - start <= 5, "{} polls", polls(&driver) - start);
+    assert_eq!(b.snapshot().telemetry.gpu_temp_c, 41.0, "last sample stays visible");
+
+    // A client appears: every tick again.
+    let fd = t.proc.join("4000001/fd");
+    fs::create_dir_all(&fd).unwrap();
+    write_file(&t.proc.join("4000001/comm"), "game");
+    std::os::unix::fs::symlink("/dev/nvidia0", fd.join("3")).unwrap();
+    b.tick();
+    let start = polls(&driver);
+    for _ in 0..10 {
+        b.tick();
+    }
+    assert_eq!(polls(&driver) - start, 10);
+
+    // No client, but a custom fan curve depends on the temperature.
+    fs::remove_dir_all(t.proc.join("4000001")).unwrap();
+    b.capabilities.has_custom_fan_curve = true;
+    b.config.active_profile_mut().fan_mode = FanMode::Custom;
+    b.tick();
+    let start = polls(&driver);
+    for _ in 0..10 {
+        b.tick();
+    }
+    assert_eq!(polls(&driver) - start, 10);
+
+    // Waking up is always looked at immediately.
+    b.config.active_profile_mut().fan_mode = FanMode::Auto;
+    write_file(&pci.join("power/runtime_status"), "suspended");
+    b.tick();
+    write_file(&pci.join("power/runtime_status"), "active");
+    let start = polls(&driver);
+    b.tick();
+    assert_eq!(polls(&driver) - start, 1);
+}
+
+/// Time passes while awake.
+struct AwakeClock(Arc<Mutex<Duration>>);
+
+impl Clock for AwakeClock {
+    fn monotonic(&self) -> Duration {
+        *self.0.lock().unwrap()
+    }
+    fn boottime(&self) -> Duration {
+        *self.0.lock().unwrap()
+    }
+}
+
+#[test]
+fn a_cached_gpu_temperature_is_stale_until_a_custom_curve_needs_it() {
+    let (t, _) = nvidia_tree("e2e-cached-temp", "active");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    let mut b = backend(&t, &driver, None, false);
+    let now = Arc::new(Mutex::new(Duration::from_secs(100)));
+    b.clock = Box::new(AwakeClock(now.clone()));
+    b.resume = ResumeDetector::new(b.clock.as_ref());
+    b.power.gpu_poll.reset();
+    b.tick();
+    let status = |b: &LinuxStandardBackend| b.telemetry.sensors.as_ref().unwrap().gpu_temp.status;
+    assert_eq!(status(&b), SampleStatus::Valid);
+
+    *now.lock().unwrap() += Duration::from_secs(10);
+    b.tick();
+    assert_eq!(status(&b), SampleStatus::Stale);
+    assert_eq!(b.telemetry.gpu_temp_c, 41.0);
+
+    b.capabilities.has_custom_fan_curve = true;
+    b.config.active_profile_mut().fan_mode = FanMode::Custom;
+    b.tick();
+    assert_eq!(status(&b), SampleStatus::Valid);
+}
+
+#[test]
+fn capability_probe_does_not_disturb_an_idle_gpu_meant_to_sleep() {
+    let (t, _) = nvidia_tree("e2e-noprobe", "active");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    let mut b = backend(&t, &driver, None, false);
+    b.tick();
+    assert!(driver.writes().is_empty());
+    b.set_chord(ChordId::Max).unwrap();
+    assert_eq!(driver.writes(), [(GPU.to_string(), 80_000)]);
+    assert!(b.snapshot().capabilities.has_dgpu_tgp_control);
+}
+
+#[test]
+fn pci_removal_is_refused_while_a_drm_node_is_open_or_usage_is_unknown() {
+    for (label, setup) in [
+        ("drm", Some("/dev/dri/renderD129")),
+        ("unknown", None),
+    ] {
+        let t = TempTree::new("e2e-remove");
+        let dgpu = add_card(&t.sys, "card1", "0000:03:00.0", VENDOR_AMD, &[]);
+        write_file(&dgpu.join("removable"), "removable");
+        write_file(&dgpu.join("power/runtime_status"), "active");
+        write_file(&dgpu.join("power/control"), "auto");
+        write_file(&dgpu.join("remove"), "");
+        for node in ["card1", "renderD129"] {
+            fs::create_dir_all(dgpu.join("drm").join(node)).unwrap();
+        }
+        write_file(&t.proc.join("50/comm"), "app");
+        if let Some(node) = setup {
+            fs::create_dir_all(t.proc.join("50/fd")).unwrap();
+            std::os::unix::fs::symlink(node, t.proc.join("50/fd/3")).unwrap();
+        } else {
+            // A process whose descriptors cannot be listed.
+            write_file(&t.proc.join("50/fd"), "");
+        }
+        let path = save_config(&t, |c| c.allow_pcie_remove = true);
+        let mut b = backend(&t, &FakeDriver::default(), Some(path), false);
+        b.set_chord(ChordId::Low).unwrap();
+        assert!(fault::writes("remove").is_empty(), "{label}");
+        let state = control(&b, control_id::GPU_RUNTIME_PM);
+        assert_eq!(state.status, ControlStatus::Applied, "{label}");
+        assert!(state.reason.unwrap().contains("PID 50"), "{label}");
+    }
+}
+
+#[test]
+fn idle_battery_without_adapter_data_does_not_switch_profiles() {
+    let t = TempTree::new("e2e-idle");
+    let bat = t.sys.join("class/power_supply/BAT0");
+    write_file(&bat.join("type"), "Battery");
+    write_file(&bat.join("status"), "Discharging");
+    let mut b = backend(&t, &FakeDriver::default(), None, true);
+    b.set_chord(ChordId::Low).unwrap();
+    write_file(&bat.join("status"), "Not charging");
+    b.tick();
+    assert_eq!(b.snapshot().active_chord, ChordId::Low);
+    assert!(!b.snapshot().telemetry.on_ac_power);
+}
+
+#[test]
+fn vendor_switch_without_a_usable_readback_is_unverified() {
+    for answer in ["-1", ""] {
+        let t = TempTree::new("e2e-unverified");
+        let lcd = t.sys.join("devices/platform/acer-wmi/nitro_sense/lcd_override");
+        write_file(&lcd, answer);
+        fault::inject(&lcd, fault::Fault::Ignore);
+        let mut b = backend(&t, &FakeDriver::default(), None, false);
+        b.set_chord(ChordId::Max).unwrap();
+        let state = control(&b, control_id::LCD_OVERDRIVE);
+        assert_eq!(state.status, ControlStatus::Unverified);
+        assert_eq!(state.applied, None);
+        assert!(!b.snapshot().telemetry.warnings.iter().any(|w| w.contains("lcd")));
+
+        // A driver that does answer is believed again.
+        fault::clear();
+        b.set_lcd_overdrive(true).unwrap();
+        assert_eq!(control(&b, control_id::LCD_OVERDRIVE).status, ControlStatus::Applied);
+    }
+}
+
+#[test]
+fn every_vendor_control_reports_whether_it_was_confirmed() {
+    let t = TempTree::new("e2e-vendor");
+    let acer = t.sys.join("devices/platform/acer-wmi");
+    write_file(&acer.join("nitro_sense/usb_charging"), "0");
+    write_file(&acer.join("nitro_sense/boot_animation_sound"), "-1");
+    let limiter = acer.join("nitro_sense/battery_limiter");
+    write_file(&limiter, "-1");
+    write_file(&acer.join("four_zoned_kb/per_zone_mode"), "");
+    let mut b = backend(&t, &FakeDriver::default(), None, false);
+    fault::inject(&acer.join("nitro_sense/boot_animation_sound"), fault::Fault::Ignore);
+    fault::inject(&limiter, fault::Fault::Ignore);
+    b.set_usb_off_charging(UsbOffCharging::Limit30).unwrap();
+    b.set_boot_sound(true).unwrap();
+    b.set_keyboard(KeyboardConfig::default()).unwrap();
+    b.set_battery_charge_limit_80(true).unwrap();
+    let usb = control(&b, control_id::USB_OFF_CHARGING);
+    assert_eq!((usb.status, usb.applied), (ControlStatus::Applied, Some("limit30".into())));
+    for id in [control_id::BOOT_SOUND, control_id::KEYBOARD, control_id::BATTERY_CHARGE_LIMIT] {
+        let state = control(&b, id);
+        assert_eq!((state.status, state.applied), (ControlStatus::Unverified, None), "{id}");
+    }
 }
