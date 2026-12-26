@@ -85,9 +85,9 @@ impl MockNitro16Backend {
         Self::new(None)
     }
 
-    fn persist_config(&self) {
+    fn persist_config(&mut self) {
         if let Some(path) = &self.config_path {
-            let _ = self.config.save_to_path(path);
+            self.config.persist(path);
         }
     }
 
@@ -410,7 +410,7 @@ impl HardwareBackend for MockNitro16Backend {
             capabilities: self.capabilities.clone(),
             config: self.config.clone(),
             active_chord: self.config.active_chord,
-            telemetry: TelemetrySnapshot {
+            telemetry: self.config.annotate(TelemetrySnapshot {
                 cpu_temp_c: (self.cpu_temp_c * 10.0).round() / 10.0,
                 gpu_temp_c: (self.gpu_temp_c * 10.0).round() / 10.0,
                 cpu_usage_pct: (self.cpu_usage_pct * 10.0).round() / 10.0,
@@ -431,7 +431,7 @@ impl HardwareBackend for MockNitro16Backend {
                 on_ac_power: self.sim.on_ac_power,
                 active_refresh_hz: self.config.active_profile().display_refresh_hz,
                 warnings: self.warnings.clone(),
-            },
+            }),
             sim: self.sim.clone(),
             backend_name: "MockNitro16Backend".to_string(),
             is_mock: true,

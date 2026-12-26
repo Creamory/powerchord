@@ -2,6 +2,7 @@ pub mod acer;
 pub mod backend;
 pub mod chord;
 pub mod config;
+pub mod config_store;
 pub mod device;
 pub mod display;
 pub mod fan;
@@ -16,6 +17,7 @@ pub use chord::{ChordId, ChordProfile, CpuEpp, DgpuPolicy, FanMode, PlatformProf
 pub use config::{
     AutomationConfig, KeyboardConfig, PowerChordConfig, RgbEffect, ThemeId, UsbOffCharging,
 };
+pub use config_store::is_rgb_hex;
 pub use device::{DeviceCapabilities, DeviceInfo};
 pub use display::{
     is_internal_panel_name, parse_hyprland_monitors_json, parse_kscreen_json,

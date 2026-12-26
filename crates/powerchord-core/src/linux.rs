@@ -230,9 +230,9 @@ impl LinuxStandardBackend {
         self.last_note.as_deref()
     }
 
-    fn persist_config(&self) {
+    fn persist_config(&mut self) {
         if let Some(path) = &self.config_path {
-            let _ = self.config.save_to_path(path);
+            self.config.persist(path);
         }
     }
 
@@ -1300,7 +1300,7 @@ impl HardwareBackend for LinuxStandardBackend {
             capabilities: self.capabilities.clone(),
             config: self.config.clone(),
             active_chord: self.config.active_chord,
-            telemetry: self.telemetry.clone(),
+            telemetry: self.config.annotate(self.telemetry.clone()),
             sim: SimScenarioState {
                 hdmi_connected: !self.connected_dgpu_outputs().is_empty(),
                 discord_gpu_hog: false,
