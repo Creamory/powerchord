@@ -99,7 +99,15 @@ fn apply_request(backend: &mut dyn HardwareBackend, request: IpcRequest) -> IpcR
     }
 }
 
-async fn handle_client(stream: UnixStream, backend: SharedBackend) {
+fn is_authorized_peer(peer_uid: Option<u32>, daemon_uid: u32) -> bool {
+    match peer_uid {
+        Some(uid) => uid == 0 || uid == daemon_uid || (uid >= 1000 && uid != 65534),
+        None => false,
+    }
+}
+
+async fn handle_client(stream: UnixStream, backend: SharedBackend, daemon_uid: u32) {
+    let peer_uid = stream.peer_cred().ok().map(|c| c.uid());
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
@@ -115,8 +123,18 @@ async fn handle_client(stream: UnixStream, backend: SharedBackend) {
                 }
                 let response = match serde_json::from_str::<IpcRequest>(trimmed) {
                     Ok(req) => {
-                        let mut guard = backend.lock().await;
-                        apply_request(guard.as_mut(), req)
+                        if !matches!(req, IpcRequest::GetSnapshot)
+                            && !is_authorized_peer(peer_uid, daemon_uid)
+                        {
+                            IpcResponse::Error {
+                                message: format!(
+                                    "yetkisiz IPC istemcisi (uid={peer_uid:?}): durum değiştirme reddedildi"
+                                ),
+                            }
+                        } else {
+                            let mut guard = backend.lock().await;
+                            apply_request(guard.as_mut(), req)
+                        }
                     }
                     Err(err) => IpcResponse::Error {
                         message: format!("invalid JSON request: {err}"),
@@ -287,7 +305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match accepted {
                     Ok((stream, _)) => {
                         let client_backend = Arc::clone(&backend);
-                        tokio::spawn(handle_client(stream, client_backend));
+                        tokio::spawn(handle_client(stream, client_backend, uid));
                     }
                     Err(err) => {
                         error!("accept error: {err}");

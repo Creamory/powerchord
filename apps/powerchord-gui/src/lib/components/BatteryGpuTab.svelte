@@ -26,6 +26,16 @@
   const t = $derived(snapshot.telemetry);
   const auto = $derived(snapshot.config.automation);
   const sim = $derived(snapshot.sim);
+  const connectedOutputNames = $derived.by(() => {
+    const matches = t.dgpu_wake_reasons
+      .map((r) => r.split(" ")[0])
+      .filter((name) => snapshot.capabilities.dgpu_wired_outputs.includes(name));
+    if (matches.length > 0) return Array.from(new Set(matches)).join(", ");
+    if (snapshot.capabilities.dgpu_wired_outputs.length > 0) {
+      return snapshot.capabilities.dgpu_wired_outputs.join(", ");
+    }
+    return "Harici Ekran";
+  });
 
   function patchAuto(partial: Partial<AutomationConfig>) {
     onSetAutomation({ ...auto, ...partial });
@@ -123,8 +133,8 @@
         {#if sim.hdmi_connected}
           <div class="alert-box danger" role="alert">
             <div>
-              <strong>HDMI-A-2 Fiziksel Bağlantı Engeli:</strong> Bu çıkış doğrudan RTX 4060'a
-              bağlı olduğu için Düşük modda bile harici ekran kartı D3cold uykusuna geçemez.
+              <strong>{connectedOutputNames} Fiziksel Bağlantı Engeli:</strong> Bu çıkış doğrudan
+              harici ekran kartına bağlı olduğu için Düşük modda bile dGPU D3cold uykusuna geçemez.
             </div>
           </div>
         {:else if t.dgpu_power_state === "d3-cold"}

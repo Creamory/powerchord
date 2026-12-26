@@ -83,6 +83,19 @@ If `power-profiles-daemon` already owns the bus name, `powerchordd` logs a warni
 - Filters out wireless peripheral batteries (`scope != "System"`) and computes wattage from `current_now * voltage_now` when `power_now` is absent.
 - Checks PCI `power/runtime_status` BEFORE touching NVML (`libnvidia-ml.so.1`, loaded dynamically via `libloading`) so suspended dGPUs are never woken up by polling.
 - Supports direct NVML power limits with locked-clock fallback on mobile VBIOSes returning `NotSupported`.
+- Drops `NvmlClient` immediately after polling/writes when `DgpuPolicy` is `Sleep` or `OnDemand`, closing `/dev/nvidiactl` so RTD3 `D3cold` is never blocked, and excludes `powerchordd`'s own PID from dGPU process listings.
+- Unix socket server checks `stream.peer_cred()` before executing mutating commands.
+
+### 7. Pluggable `VendorExtension` & `AcerNitroExtension` (Phase 3)
+`crates/powerchord-core/src/acer.rs` implements the pluggable `VendorExtension` trait layered onto `LinuxStandardBackend`:
+- Detects `<sysfs>/devices/platform/acer-wmi/nitro_sense` (or `predator_sense`), `four_zoned_kb`, and mainline fallbacks (`acer-wmi-battery/*/health_mode`, `BAT*/charge_behaviour`).
+- Prioritizes `hwmon` device `name == "acer"` for `fan1_input` / `fan2_input` RPM readings.
+- Applies exact kernel sysfs protocols:
+  - `fan_speed`: `"0,0"` (Auto), `"100,100"` (Max), `"{1..=100},{1..=100}"` (Custom) with write deduplication and safe `"0,0"` reset on daemon shutdown (`Drop`).
+  - `battery_limiter`, `usb_charging`, `lcd_override`, `backlight_timeout`, `boot_animation_sound`.
+  - `per_zone_mode`: 6-char hex without `#` (`"{z1},{z2},{z3},{z4},{brightness}"` for Static; `"000000,000000,000000,000000,0"` for Off).
+  - `four_zone_mode`: `"1,0,{brightness},0,{r},{g},{b}"` for Breathing; `"3,5,{brightness},1,0,0,0"` for Wave.
+- Kernel 7.4+ DKMS driver package lives in `drivers/powerchord-acer-wmi/` (patched `strncpy` -> `memcpy` and bitwise `&` -> logical `&&`, auto-enabling `LLVM=1` on Clang-built kernels like CachyOS). Manual installer helper: `scripts/install-acer-driver.sh`.
 
 ### 6. Multi-Distro & Compositor Roadmap
 - Display refresh rate and brightness adapters (Phase 4) will use modular compositor backends: KDE (`kscreen-doctor`), GNOME (Mutter D-Bus), Hyprland (`hyprctl`).

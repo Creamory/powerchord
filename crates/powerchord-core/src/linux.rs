@@ -3,6 +3,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use crate::acer::{AcerNitroExtension, VendorExtension};
 use crate::backend::{CoreError, HardwareBackend};
 use crate::chord::{ChordId, ChordProfile, CpuEpp, DgpuPolicy, FanMode, PlatformProfile};
 use crate::config::{AutomationConfig, KeyboardConfig, PowerChordConfig, ThemeId, UsbOffCharging};
@@ -23,6 +24,8 @@ const NON_RELEASABLE_PROCESS_NAMES: &[&str] = &[
     "sway",
     "nvidia-powerd",
     "systemd",
+    "powerchordd",
+    "powerchord-gui",
 ];
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -61,6 +64,7 @@ pub struct LinuxStandardBackend {
     prev_cpu_stat: Option<CpuStatTotals>,
     cpu_curve_state: FanCurveState,
     gpu_curve_state: FanCurveState,
+    vendor: Option<Box<dyn VendorExtension>>,
     telemetry: TelemetrySnapshot,
     last_note: Option<String>,
     tick_count: u64,
@@ -94,7 +98,16 @@ impl LinuxStandardBackend {
             None => PowerChordConfig::default(),
         };
 
-        let discovery = discover_hardware(&sysfs_root, &proc_root);
+        let mut discovery = discover_hardware(&sysfs_root, &proc_root);
+        let vendor: Option<Box<dyn VendorExtension>> =
+            AcerNitroExtension::probe(&sysfs_root).map(|ext| {
+                ext.augment_capabilities(&mut discovery.capabilities);
+                Box::new(ext) as Box<dyn VendorExtension>
+            });
+        let mut config = config;
+        if let Some(ref ext) = vendor {
+            ext.sync_initial_config(&mut config);
+        }
 
         let initial_telemetry = TelemetrySnapshot {
             cpu_temp_c: 0.0,
@@ -134,6 +147,7 @@ impl LinuxStandardBackend {
             prev_cpu_stat: None,
             cpu_curve_state: FanCurveState::new(),
             gpu_curve_state: FanCurveState::new(),
+            vendor,
             telemetry: initial_telemetry,
             last_note: None,
             tick_count: 0,
@@ -167,6 +181,18 @@ impl LinuxStandardBackend {
             self.nvml = NvmlClient::try_load();
         }
         self.nvml.as_ref()
+    }
+
+    /// Drops `NvmlClient` so `/dev/nvidiactl` is closed when RTD3 sleep or on-demand is desired.
+    fn release_nvml_if_idle_policy(&mut self) {
+        if matches!(
+            self.config.active_profile().dgpu_policy,
+            DgpuPolicy::Sleep | DgpuPolicy::OnDemand
+        ) && self.nvml.is_some()
+        {
+            self.nvml = None;
+            self.nvml_load_attempted = false;
+        }
     }
 
     fn write_sysfs_best_effort(&self, path: &Path, value: &str) {
@@ -211,6 +237,7 @@ impl LinuxStandardBackend {
     }
 
     fn scan_proc_nvidia_processes(&self) -> Vec<DgpuProcess> {
+        let self_pid = std::process::id();
         let Ok(entries) = fs::read_dir(&self.proc_root) else {
             return Vec::new();
         };
@@ -220,6 +247,9 @@ impl LinuxStandardBackend {
             let Ok(pid) = pid_str.parse::<u32>() else {
                 continue;
             };
+            if pid == self_pid {
+                continue;
+            }
             let fd_dir = entry.path().join("fd");
             let Ok(fds) = fs::read_dir(fd_dir) else {
                 continue;
@@ -255,12 +285,18 @@ impl LinuxStandardBackend {
     }
 
     fn merge_dgpu_processes(&self, nvml_telemetry: Option<&NvmlTelemetry>) -> Vec<DgpuProcess> {
+        let self_pid = std::process::id();
         let mut by_pid: BTreeMap<u32, DgpuProcess> = BTreeMap::new();
         for proc_info in self.scan_proc_nvidia_processes() {
-            by_pid.insert(proc_info.pid, proc_info);
+            if proc_info.pid != self_pid {
+                by_pid.insert(proc_info.pid, proc_info);
+            }
         }
         if let Some(tel) = nvml_telemetry {
             for (pid, vram_mb) in &tel.processes {
+                if *pid == self_pid {
+                    continue;
+                }
                 if let Some(existing) = by_pid.get_mut(pid) {
                     existing.vram_mb = existing.vram_mb.max(*vram_mb);
                 } else {
@@ -553,10 +589,15 @@ impl LinuxStandardBackend {
                         Some(tel) => (tel.temp_c, tel.gpu_usage_pct, tel.power_w),
                         None => (0.0, 0.0, 0.0),
                     };
+                    self.release_nvml_if_idle_policy();
                     (DgpuPowerState::D0Active, t, u, w, processes)
                 }
                 // "suspended", missing PCI device (removed), or no dGPU -> D3Cold, ZERO NVML calls.
-                _ => (DgpuPowerState::D3Cold, 0.0, 0.0, 0.0, Vec::new()),
+                _ => {
+                    self.nvml = None;
+                    self.nvml_load_attempted = false;
+                    (DgpuPowerState::D3Cold, 0.0, 0.0, 0.0, Vec::new())
+                }
             };
 
         if self.read_only {
@@ -777,6 +818,7 @@ fn read_hwmon_cpu_and_fans(sysfs_root: &Path) -> (f32, Vec<u16>) {
     let mut best_rank = usize::MAX;
     let mut best_temp = 0.0_f32;
     let mut fans = Vec::new();
+    let mut acer_fans: Vec<u16> = Vec::new();
 
     for entry in entries.flatten() {
         let dir = entry.path();
@@ -803,13 +845,22 @@ fn read_hwmon_cpu_and_fans(sysfs_root: &Path) -> (f32, Vec<u16>) {
                 })
                 .collect();
             local_fans.sort_by(|a, b| a.0.cmp(&b.0));
-            if fans.is_empty() && !local_fans.is_empty() {
-                fans = local_fans.into_iter().map(|(_, rpm)| rpm).collect();
+            if !local_fans.is_empty() {
+                let rpms: Vec<u16> = local_fans.into_iter().map(|(_, rpm)| rpm).collect();
+                if name == "acer" {
+                    acer_fans = rpms;
+                } else if fans.is_empty() {
+                    fans = rpms;
+                }
             }
         }
     }
 
-    (best_temp, fans)
+    if !acer_fans.is_empty() {
+        (best_temp, acer_fans)
+    } else {
+        (best_temp, fans)
+    }
 }
 
 fn read_battery_and_ac(sysfs_root: &Path) -> BatteryReading {
@@ -956,6 +1007,18 @@ impl HardwareBackend for LinuxStandardBackend {
     fn tick(&mut self) {
         self.tick_count += 1;
         self.refresh_telemetry();
+        let active_profile = self.config.active_profile().clone();
+        if active_profile.fan_mode == FanMode::Custom && self.vendor.is_some() {
+            let cpu_pct = self
+                .cpu_curve_state
+                .evaluate(&active_profile.cpu_fan_curve, self.telemetry.cpu_temp_c);
+            let gpu_pct = self
+                .gpu_curve_state
+                .evaluate(&active_profile.gpu_fan_curve, self.telemetry.gpu_temp_c);
+            if let Some(ref mut ext) = self.vendor {
+                let _ = ext.apply_custom_fan_speeds(cpu_pct, gpu_pct, self.read_only);
+            }
+        }
     }
 
     fn set_chord(&mut self, chord: ChordId) -> Result<(), CoreError> {
@@ -973,6 +1036,9 @@ impl HardwareBackend for LinuxStandardBackend {
         self.cpu_curve_state.reset();
         self.gpu_curve_state.reset();
         self.persist_config();
+        if let Some(ref mut ext) = self.vendor {
+            ext.set_fan_mode(mode, self.read_only)?;
+        }
         Ok(())
     }
 
@@ -997,6 +1063,7 @@ impl HardwareBackend for LinuxStandardBackend {
                             }
                         }
                     }
+                    self.release_nvml_if_idle_policy();
                 }
             }
         }
@@ -1036,6 +1103,9 @@ impl HardwareBackend for LinuxStandardBackend {
     fn set_battery_charge_limit_80(&mut self, enabled: bool) -> Result<(), CoreError> {
         self.config.battery_charge_limit_80 = enabled;
         self.persist_config();
+        if let Some(ref mut ext) = self.vendor {
+            ext.set_battery_charge_limit_80(enabled, self.read_only)?;
+        }
         Ok(())
     }
 
@@ -1046,26 +1116,40 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_keyboard(&mut self, keyboard: KeyboardConfig) -> Result<(), CoreError> {
-        self.config.keyboard = keyboard;
+        let mut kb = keyboard;
+        kb.brightness = kb.brightness.min(100);
+        self.config.keyboard = kb.clone();
         self.persist_config();
+        if let Some(ref mut ext) = self.vendor {
+            ext.set_keyboard(&kb, self.read_only)?;
+        }
         Ok(())
     }
 
     fn set_usb_off_charging(&mut self, mode: UsbOffCharging) -> Result<(), CoreError> {
         self.config.usb_off_charging = mode;
         self.persist_config();
+        if let Some(ref mut ext) = self.vendor {
+            ext.set_usb_off_charging(mode, self.read_only)?;
+        }
         Ok(())
     }
 
     fn set_lcd_overdrive(&mut self, enabled: bool) -> Result<(), CoreError> {
         self.config.lcd_overdrive = enabled;
         self.persist_config();
+        if let Some(ref mut ext) = self.vendor {
+            ext.set_lcd_overdrive(enabled, self.read_only)?;
+        }
         Ok(())
     }
 
     fn set_boot_sound(&mut self, enabled: bool) -> Result<(), CoreError> {
         self.config.boot_sound = enabled;
         self.persist_config();
+        if let Some(ref mut ext) = self.vendor {
+            ext.set_boot_sound(enabled, self.read_only)?;
+        }
         Ok(())
     }
 
@@ -1127,6 +1211,14 @@ impl HardwareBackend for LinuxStandardBackend {
         Err(CoreError::InvalidParameter(
             "Simülasyon komutları yalnızca mock backend üzerinde çalışır".to_string(),
         ))
+    }
+}
+
+impl Drop for LinuxStandardBackend {
+    fn drop(&mut self) {
+        if let Some(ref mut ext) = self.vendor {
+            ext.restore_safe_defaults(self.read_only);
+        }
     }
 }
 
@@ -1292,5 +1384,27 @@ mod tests {
         assert_eq!(NvmlClient::watts_to_clock_cap_mhz(140), 2400);
         let mid = NvmlClient::watts_to_clock_cap_mhz(90);
         assert!(mid > 1500 && mid < 1700);
+    }
+
+    #[test]
+    fn excludes_self_pid_from_dgpu_process_scan() {
+        let (base, sysfs, procfs) = make_temp_roots("selfpid");
+        let self_pid = std::process::id();
+        let self_fd_dir = procfs.join(self_pid.to_string()).join("fd");
+        fs::create_dir_all(&self_fd_dir).unwrap();
+        symlink("/dev/nvidiactl", self_fd_dir.join("3")).unwrap();
+        write_file(&procfs.join(self_pid.to_string()).join("comm"), "powerchordd\n");
+
+        let other_fd_dir = procfs.join("42424").join("fd");
+        fs::create_dir_all(&other_fd_dir).unwrap();
+        symlink("/dev/nvidia0", other_fd_dir.join("4")).unwrap();
+        write_file(&procfs.join("42424").join("comm"), "blender\n");
+
+        let backend = LinuxStandardBackend::with_roots(sysfs, procfs, None, true, false);
+        let procs = backend.scan_proc_nvidia_processes();
+        assert!(!procs.iter().any(|p| p.pid == self_pid));
+        assert!(procs.iter().any(|p| p.pid == 42424 && p.releasable));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

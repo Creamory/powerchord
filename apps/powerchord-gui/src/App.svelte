@@ -129,7 +129,7 @@
           {:else if snapshot.read_only}
             Servis Bağlı (Salt-Okunur)
           {:else}
-            Servis Bağlı (Linux)
+            Servis Bağlı (Aktif)
           {/if}
         {:else}
           Gömülü Simülasyon

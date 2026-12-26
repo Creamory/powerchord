@@ -28,11 +28,15 @@ Unprivileged user-space workspace with zero changes to `/sys`, `/etc`, or `/usr`
 - [x] `packaging/systemd/powerchordd.service` unit template
 - [x] Fake-sysfs unit tests + live unprivileged read-only hardware smoke test on Acer Nitro AN16-41
 
-## Phase 3 — Acer Nitro 16 Kernel 7.4+ WMI/DKMS Layer
-- [ ] Safe DKMS / WMI integration verified against Kernel 7.4+
-- [ ] Independent CPU & GPU fan curve hardware programming
-- [ ] 80% battery charge limit control
-- [ ] 4-zone keyboard RGB, USB power-off charging, LCD overdrive, and boot sound controls
+## Phase 3 — Acer Nitro 16 Kernel 7.4+ WMI/DKMS Layer (Completed)
+- [x] Phase 2 live-audit fixes (drop NVML under `Sleep`/`OnDemand`, exclude self PID from dGPU blockers, `peer_cred` validation on mutating IPC commands, dynamic GUI status badge / `D3cold` `"Uykuda"` / dynamic output warnings)
+- [x] Kernel 7.4+ compatible DKMS driver package in `drivers/powerchord-acer-wmi/` (`strncpy` -> `memcpy`, bitwise `&` -> logical `&&`, `LLVM=1` auto-detection for Clang-built CachyOS kernels)
+- [x] Unprivileged module compile verification on `7.4.0-5-cachyos` (`powerchord_acer_wmi.ko` built with 0 errors and 0 warnings)
+- [x] `packaging/modprobe.d/powerchord-acer.conf` and manual `scripts/install-acer-driver.sh` installer helper (not executed automatically)
+- [x] Pluggable `VendorExtension` trait and `AcerNitroExtension` (`nitro_sense` / `predator_sense` / `four_zoned_kb` / mainline battery-limit fallbacks)
+- [x] Exact sysfs protocol support: fan curves with `1..=100` clamp + write deduplication + safe `"0,0"` reset on shutdown, battery limiter, USB charging, LCD overdrive, boot sound, backlight timeout, and 4-zone RGB (`Static`/`Off`/`Breathing`/`Wave`)
+- [x] Initial hardware state sync and CLI subcommands (`battery-limit`, `rgb`, `overdrive`)
+- [x] Fake-sysfs unit tests for `AcerNitroExtension` and live read-only check confirming `powerchordd` is excluded from dGPU processes
 
 ## Phase 4 — Wayland Automation & Workload Detection
 - [ ] Compositor-aware refresh rate / brightness switching (KDE, GNOME, Hyprland)

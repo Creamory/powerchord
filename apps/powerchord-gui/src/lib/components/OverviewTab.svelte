@@ -102,7 +102,7 @@
           <div class="dgpu-heading">
             <span class="metric-value">
               {t.dgpu_power_state === "d3-cold"
-                ? "Uykuda (0W)"
+                ? "Uykuda"
                 : `${t.gpu_temp_c.toFixed(1)}°C`}
             </span>
             <span

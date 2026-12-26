@@ -1,3 +1,4 @@
+pub mod acer;
 pub mod backend;
 pub mod chord;
 pub mod config;
@@ -8,6 +9,7 @@ pub mod mock;
 pub mod nvml;
 pub mod telemetry;
 
+pub use acer::{normalize_hex6, AcerNitroExtension, VendorExtension};
 pub use backend::{CoreError, HardwareBackend};
 pub use chord::{ChordId, ChordProfile, CpuEpp, DgpuPolicy, FanMode, PlatformProfile};
 pub use config::{

@@ -2,7 +2,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use powerchord_core::{ChordId, DgpuPowerState, FanMode, MockWorkload, SystemSnapshot};
+use powerchord_core::{
+    normalize_hex6, ChordId, DgpuPowerState, FanMode, KeyboardConfig, MockWorkload, RgbEffect,
+    SystemSnapshot,
+};
 use powerchord_ipc::{default_socket_path, send_request, IpcRequest, IpcResponse};
 
 #[derive(Debug, Parser)]
@@ -30,6 +33,21 @@ enum Command {
     Fan { mode: FanArg },
     /// Set RTX 4060 TGP Watt limit (45..140).
     Tgp { watts: u16 },
+    /// Enable or disable 80% battery charge limit.
+    #[command(name = "battery-limit")]
+    BatteryLimit { state: OnOff },
+    /// Control 4-zone keyboard RGB lighting.
+    Rgb {
+        effect: RgbEffectArg,
+        /// Hex RGB color (e.g. `38bdf8` or `#38bdf8`).
+        #[arg(long, default_value = "38bdf8")]
+        color: String,
+        /// Backlight brightness percentage (0..100).
+        #[arg(long, default_value_t = 65)]
+        brightness: u8,
+    },
+    /// Enable or disable LCD Overdrive.
+    Overdrive { state: OnOff },
     /// Toggle mock Nitro 16 simulation scenarios.
     Sim {
         #[command(subcommand)]
@@ -70,6 +88,25 @@ impl From<FanArg> for FanMode {
             FanArg::Auto => FanMode::Auto,
             FanArg::Max => FanMode::Max,
             FanArg::Custom => FanMode::Custom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum RgbEffectArg {
+    Static,
+    Breathing,
+    Wave,
+    Off,
+}
+
+impl From<RgbEffectArg> for RgbEffect {
+    fn from(value: RgbEffectArg) -> Self {
+        match value {
+            RgbEffectArg::Static => RgbEffect::Static,
+            RgbEffectArg::Breathing => RgbEffect::Breathing,
+            RgbEffectArg::Wave => RgbEffect::Wave,
+            RgbEffectArg::Off => RgbEffect::Off,
         }
     }
 }
@@ -222,6 +259,32 @@ fn main() -> ExitCode {
         ),
         Command::Fan { mode } => (IpcRequest::SetFanMode { mode: mode.into() }, false),
         Command::Tgp { watts } => (IpcRequest::SetDgpuTgpLimit { watts }, false),
+        Command::BatteryLimit { state } => (
+            IpcRequest::SetBatteryChargeLimit80 {
+                enabled: state.as_bool(),
+            },
+            false,
+        ),
+        Command::Rgb {
+            effect,
+            color,
+            brightness,
+        } => {
+            let hex = format!("#{}", normalize_hex6(&color));
+            let keyboard = KeyboardConfig {
+                zones: [hex.clone(), hex.clone(), hex.clone(), hex],
+                brightness: brightness.min(100),
+                effect: effect.into(),
+                timeout_30s: true,
+            };
+            (IpcRequest::SetKeyboard { keyboard }, false)
+        }
+        Command::Overdrive { state } => (
+            IpcRequest::SetLcdOverdrive {
+                enabled: state.as_bool(),
+            },
+            false,
+        ),
         Command::Sim { action } => match action {
             SimAction::Hdmi { state } => (
                 IpcRequest::SetSimHdmi {
