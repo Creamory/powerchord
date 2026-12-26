@@ -1,14 +1,16 @@
 //! Injectable, time-bounded execution of the desktop's display tools.
 
-use std::io::Read;
+use std::io::{ErrorKind, Read};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+/// How long pipes may stay open after the tool exited, in case a helper inherited them.
+const HELPER_GRACE: Duration = Duration::from_millis(100);
 
 /// A display tool invocation. Never passed through a shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,14 +73,102 @@ impl SystemRunner {
     }
 }
 
-fn read_in_background(source: impl Read + Send + 'static) -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = source.take(MAX_OUTPUT_BYTES).read_to_end(&mut bytes);
-        let _ = tx.send(String::from_utf8_lossy(&bytes).into_owned());
-    });
-    rx
+/// Read end of a child's pipe that never blocks. Closed at end of file.
+struct Pipe {
+    source: Option<std::fs::File>,
+    data: Vec<u8>,
+}
+
+impl Pipe {
+    fn new(fd: impl Into<OwnedFd>) -> std::io::Result<Self> {
+        let source = std::fs::File::from(fd.into());
+        // SAFETY: fcntl on a descriptor owned by `source`.
+        let result = unsafe {
+            let flags = libc::fcntl(source.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(source.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
+        };
+        if result < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            source: Some(source),
+            data: Vec::new(),
+        })
+    }
+
+    /// Takes what is available. `Err` when the output limit is exceeded.
+    fn drain(&mut self) -> Result<(), ()> {
+        let mut chunk = [0; 16 * 1024];
+        while let Some(source) = &mut self.source {
+            match source.read(&mut chunk) {
+                Ok(0) => self.source = None,
+                Ok(count) if self.data.len() + count > MAX_OUTPUT_BYTES => return Err(()),
+                Ok(count) => self.data.extend_from_slice(&chunk[..count]),
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => self.source = None,
+            }
+        }
+        Ok(())
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.data).into_owned()
+    }
+}
+
+/// Sleeps until one of the open pipes is readable, at most `limit`.
+fn wait_readable(pipes: [&Pipe; 2], limit: Duration) {
+    let mut fds: Vec<libc::pollfd> = pipes
+        .iter()
+        .filter_map(|pipe| pipe.source.as_ref())
+        .map(|source| libc::pollfd {
+            fd: source.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let millis = limit.as_millis().clamp(1, 1000) as libc::c_int;
+    // SAFETY: `fds` is a valid array of the given length for the whole call.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+}
+
+/// Has the child exited? It is left unreaped, so its process group id stays reserved.
+fn has_exited(child: &Child) -> bool {
+    // SAFETY: a zeroed siginfo_t is valid, and waitid only writes to it.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, child.id(), &mut info, flags) == 0 && info.si_pid() != 0
+    }
+}
+
+/// Collects output until the child is done. The error is the reason for giving up.
+fn supervise(
+    child: &Child,
+    stdout: &mut Pipe,
+    stderr: &mut Pipe,
+    deadline: Instant,
+) -> Result<(), &'static str> {
+    let mut exited_at = None;
+    loop {
+        if exited_at.is_none() && has_exited(child) {
+            exited_at = Some(Instant::now());
+        }
+        // After the exit check, so that everything the tool wrote is included.
+        if stdout.drain().and(stderr.drain()).is_err() {
+            return Err("çok uzun çıktı üretti");
+        }
+        let closed = stdout.source.is_none() && stderr.source.is_none();
+        if exited_at.is_some_and(|at| closed || at.elapsed() >= HELPER_GRACE) {
+            return Ok(());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() && exited_at.is_none() {
+            return Err("zaman aşımına uğradı");
+        }
+        wait_readable([stdout, stderr], left.min(Duration::from_millis(10)));
+    }
 }
 
 impl CommandRunner for SystemRunner {
@@ -90,43 +180,36 @@ impl CommandRunner for SystemRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // Own process group, so that a timeout also ends helpers the tool started.
+            // Own process group, so that helpers started by the tool can be ended with it.
             .process_group(0)
             .spawn()
             .map_err(|err| match err.kind() {
-                std::io::ErrorKind::NotFound => format!("{program} bulunamadı"),
+                ErrorKind::NotFound => format!("{program} bulunamadı"),
                 _ => format!("{program} çalıştırılamadı: {err}"),
             })?;
-        let stdout = child.stdout.take().map(read_in_background);
-        let stderr = child.stderr.take().map(read_in_background);
-
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
-                result => {
-                    // SAFETY: plain syscall. The child is not reaped yet, so its id, which is also
-                    // the group id, cannot have been reused.
-                    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-                    let _ = child.wait();
-                    return Err(match result {
-                        Err(err) => format!("{program} beklenemedi: {err}"),
-                        _ => format!("{program} zaman aşımına uğradı"),
-                    });
-                }
-            }
+        let pipes = (child.stdout.take(), child.stderr.take());
+        let result = match pipes {
+            (Some(stdout), Some(stderr)) => Pipe::new(stdout)
+                .and_then(|stdout| Ok((stdout, Pipe::new(stderr)?)))
+                .map_err(|_| "çıktısı okunamadı")
+                .and_then(|(mut stdout, mut stderr)| {
+                    let deadline = Instant::now() + self.timeout;
+                    supervise(&child, &mut stdout, &mut stderr, deadline)?;
+                    Ok((stdout.text(), stderr.text()))
+                }),
+            _ => Err("çıktısı okunamadı"),
         };
-        // A grandchild may still hold the pipes open, so never block on the readers.
-        let collect = |rx: Option<mpsc::Receiver<String>>| {
-            let left = deadline.saturating_duration_since(Instant::now());
-            rx.and_then(|rx| rx.recv_timeout(left.max(Duration::from_millis(50))).ok())
-                .ok_or_else(|| format!("{program} çıktısı okunamadı"))
-        };
+        // SAFETY: plain syscall. The child is not reaped before `wait` below, so its id, which
+        // is also the group id, cannot have been reused.
+        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+        let status = child
+            .wait()
+            .map_err(|err| format!("{program} beklenemedi: {err}"))?;
+        let (stdout, stderr) = result.map_err(|reason| format!("{program} {reason}"))?;
         Ok(CommandOutput {
             success: status.success(),
-            stdout: collect(stdout)?,
-            stderr: collect(stderr)?,
+            stdout,
+            stderr,
         })
     }
 

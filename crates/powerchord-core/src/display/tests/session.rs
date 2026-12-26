@@ -68,3 +68,51 @@ fn system_runner_reports_output_missing_tools_and_timeouts() {
     assert!(err.contains("zaman aşımı"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(4));
 }
+
+/// Marks the processes a test starts, so that they can be found in /proc afterwards.
+fn processes_running(marker: &str) -> usize {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
+        .filter(|cmdline| String::from_utf8_lossy(cmdline).contains(marker))
+        .count()
+}
+
+fn threads_waiting_for(prefix: &str) -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join("comm")).ok())
+        .filter(|comm| comm.starts_with(prefix))
+        .count()
+}
+
+#[test]
+fn helpers_that_inherit_stdout_neither_block_nor_leak() {
+    let marker = format!("/dev/null/powerchord-helper-{}", std::process::id());
+    // The tool exits at once; its helper keeps both pipes open.
+    let script = format!("echo done; tail -F {marker} 2>&1 & echo $! >/dev/null");
+    std::thread::Builder::new()
+        .name("pc-leak".to_string())
+        .spawn(move || {
+            let output = SystemRunner::default()
+                .run(&CommandSpec::new("sh", ["-c", &script]))
+                .unwrap();
+            assert!(output.success);
+            assert!(output.stdout.contains("done"), "{output:?}");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(processes_running(&marker), 0, "helper is still running");
+    assert_eq!(threads_waiting_for("pc-leak"), 0, "reader thread is still waiting");
+}
+
+#[test]
+fn endless_output_is_cut_off() {
+    let err = SystemRunner::default()
+        .run(&CommandSpec::new("sh", ["-c", "yes"]))
+        .unwrap_err();
+    assert!(err.contains("çok uzun"), "{err}");
+}
