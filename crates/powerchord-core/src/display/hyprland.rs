@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use super::{
-    hz_to_mhz, CommandOutput, CommandSpec, DisplayMode, DisplayOutput, VariableRefresh,
+    hz_to_mhz, is_safe_connector_name, CommandOutput, CommandSpec, DisplayMode, DisplayOutput, VariableRefresh,
 };
 
 #[derive(Deserialize)]
@@ -159,9 +159,87 @@ pub(super) fn vrr_option_command() -> CommandSpec {
     CommandSpec::new("hyprctl", ["-j", "getoption", "misc:vrr"])
 }
 
-pub(super) fn parse_vrr_option(raw: &str) -> Option<i64> {
-    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    value.get("int")?.as_i64()
+/// Lists the text of every loaded configuration file, including sourced ones.
+pub(super) fn config_command() -> CommandSpec {
+    CommandSpec::new("hyprctl", ["systeminfo", "-c"])
+}
+
+/// Monitor rule properties that `hyprctl monitors` does not report, or not unambiguously.
+const HIDDEN_PROPERTIES: &[&str] = &[
+    "vrr",
+    "addreserved",
+    "reserved",
+    "icc",
+    "sdr_eotf",
+    "supports_wide_color",
+    "supports_hdr",
+    "min_luminance",
+    "max_luminance",
+    "max_avg_luminance",
+];
+
+/// Finds a hidden property that may belong to the rule of monitor `name`. This errs on the safe
+/// side: variables, `desc:` rules, wildcards and key bindings that set it all count.
+fn hidden_property(config: &str, name: &str) -> Option<&'static str> {
+    let mut blocks: Vec<&str> = Vec::new();
+    for line in config.lines() {
+        let line = line.trim();
+        // Within a line `##` is an escaped hash, not a comment.
+        let line = match line.split_once('#') {
+            Some(("", _)) => continue,
+            Some((code, _)) if !line.contains("##") => code.trim(),
+            _ => line,
+        };
+        let (key, value) = line.split_once('=').unwrap_or((line, ""));
+        let (key, value) = (key.trim(), value.trim());
+        let in_misc = blocks.last() == Some(&"misc");
+        let global = key == "misc:vrr" || (in_misc && key == "vrr");
+        let target = value.split(',').next().unwrap_or_default().trim();
+        let other_monitor = key == "monitor"
+            && target != name
+            && target.contains('-')
+            && is_safe_connector_name(target);
+        if !global && !other_monitor {
+            let mut words = line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            if let Some(found) = words.find_map(|word| {
+                HIDDEN_PROPERTIES
+                    .iter()
+                    .find(|property| property.eq_ignore_ascii_case(word))
+            }) {
+                return Some(found);
+            }
+        }
+        if line.ends_with('{') {
+            blocks.push(line.trim_end_matches('{').trim());
+        } else if line.starts_with('}') {
+            blocks.pop();
+        }
+    }
+    None
+}
+
+/// The VRR policy monitor `name` runs with: the value of `misc:vrr`, once it is certain that the
+/// monitor has no rule of its own.
+///
+/// `hyprctl monitors` only says whether VRR is on at this moment. An "off" can be the global
+/// default, an override, a fullscreen-only policy that is idle, or a panel without VRR.
+pub(super) fn vrr_policy(name: &str, option: &str, system_info: &str) -> Result<i64, String> {
+    let unknown = || refusal("değişken yenileme (VRR) kuralı okunamadığı");
+    let config = system_info
+        .split_once("======Config-Start======")
+        .and_then(|(_, rest)| rest.split_once("======Config-End"))
+        .map(|(config, _)| config)
+        .filter(|config| config.contains("Read Succeeded") && !config.contains("Read Failed"))
+        .ok_or_else(unknown)?;
+    if let Some(property) = hidden_property(config, name) {
+        return Err(refusal(&format!("monitör kuralındaki `{property}` ayarı korunamayacağı")));
+    }
+    let option: serde_json::Value = serde_json::from_str(option).map_err(|_| unknown())?;
+    option["int"].as_i64().ok_or_else(unknown)
+}
+
+fn refusal(why: &str) -> String {
+    format!("Hyprland: {why} için mod değiştirilmedi")
 }
 
 /// `hyprctl` rounds the scale to two decimals, but Hyprland works in 1/120 steps that divide the
@@ -187,9 +265,9 @@ fn exact_scale(scale: f64, mode: &DisplayMode) -> Option<String> {
 pub(super) fn switch_command(
     output: &DisplayOutput,
     mode: &DisplayMode,
-    global_vrr: Option<i64>,
+    vrr_policy: i64,
 ) -> Result<CommandSpec, String> {
-    let refuse = |what: &str| Err(format!("Hyprland: {what} korunamayacağı için mod değiştirilmedi"));
+    let refuse = |what: &str| Err(refusal(&format!("{what} korunamayacağı")));
     let setting = |key: &str| output.settings.get(key).map(String::as_str);
     let number = |key: &str| setting(key).and_then(|v| v.parse::<f64>().ok());
 
@@ -233,13 +311,10 @@ pub(super) fn switch_command(
             rule.push_str(&format!(",{keyword},{value}"));
         }
     }
-    // A rule without `vrr` follows misc:vrr. hyprctl reports whether VRR is on right now, not
-    // the per-monitor policy, so an override is only restated when it is unambiguous.
-    match (output.variable_refresh, global_vrr) {
-        (None, _) => {}
-        (Some(VariableRefresh::Off), Some(0)) | (Some(VariableRefresh::On), Some(1)) => {}
-        (Some(VariableRefresh::Off), Some(1)) => rule.push_str(",vrr,0"),
-        (Some(_), Some(2 | 3)) => {}
+    // The restated rule has no `vrr` and so follows misc:vrr. A state that contradicts misc:vrr
+    // means an override set at runtime, which is not in the configuration files.
+    match (output.variable_refresh, vrr_policy) {
+        (Some(VariableRefresh::Off), 0) | (Some(VariableRefresh::On), 1) | (Some(_), 2 | 3) => {}
         _ => return refuse("değişken yenileme (VRR) kuralı"),
     }
     Ok(CommandSpec::new("hyprctl", ["keyword", "monitor", &rule]))

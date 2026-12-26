@@ -66,11 +66,11 @@ pub fn plan_switch(
     match backend {
         DisplayBackendKind::KdeKscreen => Ok(kde::switch_command(output, mode)),
         DisplayBackendKind::Hyprland => {
-            let global_vrr = runner
-                .run(&hyprland::vrr_option_command())
-                .ok()
-                .and_then(|reply| hyprland::parse_vrr_option(&reply.stdout));
-            hyprland::switch_command(output, mode, global_vrr)
+            let option = runner.run(&hyprland::vrr_option_command())?;
+            let system_info = runner.run(&hyprland::config_command())?;
+            let policy =
+                hyprland::vrr_policy(&output.name, &option.stdout, &system_info.stdout)?;
+            hyprland::switch_command(output, mode, policy)
         }
         DisplayBackendKind::Sway => Ok(sway::switch_command(output, mode)),
         DisplayBackendKind::X11Xrandr => Ok(xrandr::switch_command(output, mode)),

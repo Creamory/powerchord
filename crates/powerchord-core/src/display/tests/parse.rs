@@ -1,6 +1,6 @@
 //! Hand-written fixtures in the tools' real output shape, without serials or EDID data.
 
-use super::fake::{output, FakeDesktop};
+use super::fake::{hyprland_config, output, FakeDesktop};
 use crate::display::*;
 
 /// Field names and number formats as printed by kscreen-doctor 6.8; outputs are made up.
@@ -63,7 +63,7 @@ fn hyprland(extra: &str) -> DisplayOutput {
     hyprland::parse(&format!("[{fields}]")).unwrap().remove(0)
 }
 
-fn hyprland_rule(extra: &str, vrr: Option<i64>) -> Result<String, String> {
+fn hyprland_rule(extra: &str, vrr: i64) -> Result<String, String> {
     let panel = hyprland(extra);
     let Decision::Switch(mode) = decide(&panel, &[], 60, &Default::default()) else {
         panic!("expected a switch");
@@ -85,15 +85,14 @@ fn hyprland_keeps_exact_rate_original_string_and_deduplicates() {
 fn hyprland_rule_restates_every_active_property() {
     let plain = "hyprctl keyword monitor eDP-1,1920x1200@60.03Hz,-1440x120,1.333333";
     let cases = [
-        ("", Some(0), ""),
-        (r#""transform":3"#, Some(0), ",transform,3"),
-        (r#""currentFormat":"XBGR2101010""#, Some(0), ",bitdepth,10"),
-        (r#""colorManagementPreset":"dp3""#, Some(0), ",cm,dp3"),
-        (r#""sdrBrightness":1.2,"sdrSaturation":0.98"#, Some(0), ",sdrbrightness,1.2,sdrsaturation,0.98"),
-        (r#""vrr":true"#, Some(1), ""),
-        (r#""vrr":true"#, Some(2), ""),
-        // Off although the global default is on: a per-monitor override (or no VRR support).
-        (r#""vrr":false"#, Some(1), ",vrr,0"),
+        ("", 0, ""),
+        (r#""transform":3"#, 0, ",transform,3"),
+        (r#""currentFormat":"XBGR2101010""#, 0, ",bitdepth,10"),
+        (r#""colorManagementPreset":"dp3""#, 0, ",cm,dp3"),
+        (r#""sdrBrightness":1.2,"sdrSaturation":0.98"#, 0, ",sdrbrightness,1.2,sdrsaturation,0.98"),
+        (r#""vrr":true"#, 1, ""),
+        (r#""vrr":true"#, 2, ""),
+        (r#""vrr":false"#, 2, ""),
     ];
     for (extra, vrr, suffix) in cases {
         assert_eq!(hyprland_rule(extra, vrr), Ok(format!("{plain}{suffix}")), "{extra}");
@@ -103,13 +102,15 @@ fn hyprland_rule_restates_every_active_property() {
 #[test]
 fn hyprland_refuses_what_it_cannot_restate() {
     for (extra, vrr) in [
-        (r#""vrr":true"#, Some(0)),
-        (r#""vrr":false"#, None),
-        (r#""currentFormat":"Invalid""#, Some(0)),
-        (r#""currentFormat":null"#, Some(0)),
-        (r#""colorManagementPreset":"hdr""#, Some(0)),
-        (r#""sdrMaxLuminance":200"#, Some(0)),
-        (r#""scale":1.10"#, Some(0)),
+        // Contradicts the global policy: overridden at runtime, or no VRR support.
+        (r#""vrr":true"#, 0),
+        (r#""vrr":false"#, 1),
+        (r#""vrr":null"#, 0),
+        (r#""currentFormat":"Invalid""#, 0),
+        (r#""currentFormat":null"#, 0),
+        (r#""colorManagementPreset":"hdr""#, 0),
+        (r#""sdrMaxLuminance":200"#, 0),
+        (r#""scale":1.10"#, 0),
     ] {
         let err = hyprland_rule(extra, vrr).unwrap_err();
         assert!(err.contains("korunamayacağı"), "{extra}: {err}");
@@ -117,6 +118,46 @@ fn hyprland_refuses_what_it_cannot_restate() {
     let mirrored = hyprland(r#""mirrorOf":"1""#);
     let decision = decide(&mirrored, &[], 60, &Default::default());
     assert_eq!(decision, Decision::Keep(KeepReason::Mirrored));
+}
+
+#[test]
+fn hyprland_vrr_policy_must_be_certain() {
+    let policy = |global: i64, config: &str| {
+        let option = format!(r#"{{"option": "misc:vrr", "int": {global}, "set": true }}"#);
+        hyprland::vrr_policy("eDP-1", &option, &hyprland_config(config))
+    };
+    for harmless in [
+        "",
+        "misc {\n  vrr = 2 # fullscreen\n}\nmonitor = eDP-1, 1920x1200@165, 0x0, 1.33",
+        "misc:vrr = 2",
+        "# monitor = eDP-1, preferred, auto, 1, vrr, 0",
+        "######## VRR ########",
+        "monitor = DP-1, preferred, auto, 1, vrr, 0",
+        "windowrule = novrr, class:game",
+    ] {
+        assert_eq!(policy(2, harmless), Ok(2), "{harmless}");
+    }
+    for override_ in [
+        "monitor = eDP-1, preferred, auto, 1, vrr, 0",
+        "monitor=,preferred,auto,1,vrr,1",
+        "monitor = desc:Some Panel, preferred, auto, 1, vrr, 2",
+        "$panel = eDP-1, preferred, auto, 1, vrr, 0\nmonitor = $panel",
+        "monitorv2 {\n  output = eDP-1\n  vrr = 0\n}",
+        "misc {\n  vrr = 2\n}\nmonitorv2 {\n  output = eDP-1\n  vrr = 0\n}",
+        "bind = SUPER, V, exec, hyprctl keyword monitor eDP-1,preferred,auto,1,vrr,1",
+        "monitor = eDP-1, addreserved, 10, 0, 0, 0",
+        "monitorv2 {\n  output = eDP-1\n  icc = /x.icc\n}",
+    ] {
+        for global in 0..=3 {
+            assert!(policy(global, override_).is_err(), "{override_}");
+        }
+    }
+    let option = r#"{"option": "misc:vrr", "int": 2, "set": true }"#;
+    let unread = hyprland_config("").replace("Read Succeeded", "Read Failed");
+    for info in ["", "unknown request", "Hyprland 0.52.0\n", &unread] {
+        assert!(hyprland::vrr_policy("eDP-1", option, info).is_err(), "{info}");
+    }
+    assert!(hyprland::vrr_policy("eDP-1", "no such option", &hyprland_config("")).is_err());
 }
 
 #[test]
@@ -136,7 +177,7 @@ fn hyprland_scales_survive_two_decimal_rounding() {
             height: size.1,
             ..panel.modes[1].clone()
         };
-        let rule = hyprland::switch_command(&panel, &mode, Some(0)).unwrap();
+        let rule = hyprland::switch_command(&panel, &mode, 0).unwrap();
         assert!(rule.args[2].ends_with(&format!("-1440x120,{exact}")), "{}", rule.args[2]);
     }
 }

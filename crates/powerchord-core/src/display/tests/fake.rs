@@ -12,6 +12,15 @@ pub const ALL_BACKENDS: [DisplayBackendKind; 4] = [
     DisplayBackendKind::X11Xrandr,
 ];
 
+/// `hyprctl systeminfo -c` with one configuration file.
+pub fn hyprland_config(text: &str) -> String {
+    format!(
+        "Hyprland 0.52.0\nMonitor info:\n\t\tvrr capable 1\n\n======Config-Start======\n\n\n\
+         Config File: /home/user/.config/hypr/hyprland.conf: Read Succeeded\n{text}\n\
+         ======Config-End========\n"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FakeOutput {
     pub name: &'static str,
@@ -309,6 +318,9 @@ impl CommandRunner for FakeDesktop {
         let line = command.args.join(" ");
         if line.contains("getoption") {
             return ok(r#"{"option": "misc:vrr", "int": 0, "set": false }"#);
+        }
+        if line == "systeminfo -c" {
+            return ok(&hyprland_config("monitor = , preferred, auto, 1"));
         }
         if ["-j", "-j monitors all", "-r -t get_outputs", "--current --verbose"]
             .contains(&line.as_str())
