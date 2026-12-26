@@ -34,6 +34,9 @@ const LOGIND_MARKERS: [&str; 3] = [
     "/usr/share/dbus-1/system-services/org.freedesktop.login1.service",
 ];
 const LOGIND: &str = "org.freedesktop.login1";
+/// Errors that say that a session does not exist. Any other error says nothing about it.
+const SESSION_GONE: [&str; 2] =
+    ["org.freedesktop.DBus.Error.UnknownObject", "org.freedesktop.login1.NoSuchSession"];
 const OPT_IN_GROUP: &str = "powerchord";
 /// Must stay below the 2 s read timeout of existing clients.
 const LOOKUP_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -202,7 +205,7 @@ impl SystemSessions {
                     }
                 }
                 // The session ended after it was listed.
-                Err(zbus::Error::MethodError(..)) => {}
+                Err(zbus::Error::MethodError(name, ..)) if SESSION_GONE.contains(&name.as_str()) => {}
                 Err(err) => return Err(err),
             }
         }
@@ -423,17 +426,21 @@ mod tests {
         ];
         let mut uids: Vec<u32> = sessions.iter().map(|(uid, _)| *uid).collect();
         uids.push(1006); // listed, but the object is already gone
+        uids.push(1007); // answers with another error
+        let failing = session_path(uids.len() - 1);
         let connection = bus.connect().await;
         let server = connection.object_server();
         server.at("/org/freedesktop/login1", FakeManager(uids)).await.unwrap();
         for (index, (_, session)) in sessions.into_iter().enumerate() {
             server.at(session_path(index), session).await.unwrap();
         }
+        server.at(failing, FakeManager(Vec::new())).await.unwrap();
         connection.request_name(LOGIND).await.unwrap();
 
         let source = SystemSessions::with(vec!["/".into()], "/nonexistent".into(), Some(bus.address()));
         let mut allowed = Vec::new();
-        for uid in 1000..=1007 {
+        assert!(source.may_control(1007).await.is_err(), "says nothing about the session");
+        for uid in [1000, 1001, 1002, 1003, 1004, 1005, 1006, 1008] {
             if source.may_control(uid).await.unwrap() {
                 allowed.push(uid);
             }
