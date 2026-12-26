@@ -7,6 +7,8 @@
 //!
 //! The root daemon only uses a file that nobody but root can write. It neither reads settings from
 //! nor writes to any other file, and works with defaults instead.
+//!
+//! A file that could not be read, or that appeared after the start, is never overwritten.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -43,8 +45,10 @@ pub struct ConfigRuntime {
     load_notes: Vec<String>,
     save_warning: Option<String>,
     backup_pending: bool,
-    /// The file was refused as untrusted. It stays as it is until the daemon starts again.
+    /// The file was never read, or refused as untrusted. It stays as it is until the next start.
     refused: bool,
+    /// There was no file. The first save may create one, but not replace one.
+    absent: bool,
 }
 
 impl PowerChordConfig {
@@ -64,8 +68,25 @@ impl PowerChordConfig {
         let bytes = match content {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(reason)) => return Self::refused(path, &reason),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Self::default(),
-            Err(err) => return Self::unusable(path, &err.to_string()),
+            // The target of a link may appear later, for example on a disk not mounted yet.
+            Err(err)
+                if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+                    && !path.is_symlink() =>
+            {
+                let mut cfg = Self::default();
+                cfg.runtime.absent = true;
+                return cfg;
+            }
+            Err(err) => {
+                let mut cfg = Self::default();
+                cfg.runtime.refused = true;
+                cfg.runtime.load_warnings.push(format!(
+                    "Yapılandırma dosyası okunamadı ve değiştirilmeyecek; varsayılan ayarlarla \
+                     başlandı ({}): {err}. Sorunu giderip PowerChord'u yeniden başlatın",
+                    path.display()
+                ));
+                return cfg;
+            }
         };
         let parsed = std::str::from_utf8(&bytes)
             .map_err(|err| err.to_string())
@@ -202,6 +223,7 @@ impl PowerChordConfig {
             Ok(backup) => {
                 self.runtime.save_warning = None;
                 self.runtime.backup_pending = false;
+                self.runtime.absent = false;
                 if let Some(backup) = backup {
                     self.runtime.load_warnings.push(format!(
                         "Önceki yapılandırma dosyası korundu: {}",
@@ -221,10 +243,10 @@ impl PowerChordConfig {
     /// Returns the backup created for this save, if one was needed.
     fn store(&self, path: &Path, owner: Option<u32>) -> Result<Option<PathBuf>, CoreError> {
         if self.runtime.refused {
-            let reason = "güvenli olmayan dosyanın üzerine yazılmaz";
+            let reason = "başlangıçta okunamayan veya güvenli olmayan dosyanın üzerine yazılmaz; \
+                          düzelttikten sonra PowerChord'u yeniden başlatın";
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason).into());
         }
-        let target = Target::open(path, owner)?;
         let serialized = match self.runtime.chosen {
             Some(chosen) => {
                 let mut on_disk = self.clone();
@@ -235,6 +257,14 @@ impl PowerChordConfig {
             }
             None => toml::to_string_pretty(self)?,
         };
+        if owner.is_some() && serialized.len() as u64 > MAX_TRUSTED_BYTES {
+            // It would be refused at the next start.
+            return Err(io::Error::other("yapılandırma 1 MiB sınırını aşıyor").into());
+        }
+        let target = Target::open(path, owner)?;
+        if self.runtime.absent && target.existing.is_some() {
+            return Err(appeared().into());
+        }
         let backup = if self.runtime.backup_pending {
             target.back_up()?
         } else {
@@ -518,7 +548,11 @@ impl Target {
             let mode = self.existing.as_ref().map_or(0o644, |meta| meta.mode() & 0o777);
             tmp.set_permissions(fs::Permissions::from_mode(mode))?;
             tmp.sync_all()?;
-            self.directory.rename(&tmp_name, &self.name)
+            if self.existing.is_some() {
+                self.directory.rename(&tmp_name, &self.name)
+            } else {
+                self.create_from(&tmp_name)
+            }
         })();
         if let Err(err) = written {
             let _ = self.directory.remove_file(&tmp_name);
@@ -529,6 +563,26 @@ impl Target {
             Err(err) if err.kind() != io::ErrorKind::InvalidInput => Err(err),
             _ => Ok(()),
         }
+    }
+
+    /// Gives a finished temporary file its name, but never replaces another file.
+    fn create_from(&self, tmp_name: &OsStr) -> io::Result<()> {
+        let created = match self.directory.hard_link(tmp_name, &self.name) {
+            Ok(()) => {
+                let _ = self.directory.remove_file(tmp_name);
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
+            // Not every filesystem has hard links.
+            Err(_) => self
+                .directory
+                .open_file(&self.name, CREATE_NEW, 0o600)
+                .and_then(|_| self.directory.rename(tmp_name, &self.name)),
+        };
+        created.map_err(|err| match err.kind() {
+            io::ErrorKind::AlreadyExists => appeared(),
+            _ => err,
+        })
     }
 
     fn create_temp(&self) -> io::Result<(OsString, File)> {
@@ -544,6 +598,12 @@ impl Target {
             }
         }
     }
+}
+
+fn appeared() -> io::Error {
+    let reason = "dosya PowerChord başladıktan sonra oluşturulmuş, üzerine yazılmadı; \
+                  kullanmak için PowerChord'u yeniden başlatın";
+    io::Error::new(io::ErrorKind::AlreadyExists, reason)
 }
 
 /// Fails rather than leaving the file to someone else, who might then be unable to use it, or able
@@ -894,10 +954,86 @@ mod tests {
         fs::remove_file(&link).unwrap();
         symlink("home/missing/config.toml", &link).unwrap();
         let mut cfg = PowerChordConfig::load_owned_by(&link, root());
-        assert!(cfg.storage_warnings().is_empty(), "there is no file yet");
         cfg.persist_owned_by(&link, root());
-        assert_eq!(cfg.storage_warnings().len(), 1);
+        assert_eq!(cfg.storage_warnings().len(), 2);
         assert!(!home.join("missing").exists());
+    }
+
+    #[test]
+    fn a_file_that_was_never_read_is_not_overwritten() {
+        for owner in [None, root()] {
+            let dir = TempDir::new("unseen");
+            let path = dir.0.join("config.toml");
+            let refuses = |cfg: &mut PowerChordConfig, path: &Path| {
+                cfg.persist_owned_by(path, owner);
+                assert_eq!(fs::read_to_string(path).unwrap(), MAX_CHORD);
+                let warnings = cfg.storage_warnings();
+                let last = warnings.last().unwrap();
+                last.contains("kaydedilemedi") && last.contains("yeniden başlatın")
+            };
+
+            // Created by someone else after the start.
+            let mut late = PowerChordConfig::load_owned_by(&path, owner);
+            assert!(late.storage_warnings().is_empty());
+            fs::write(&path, MAX_CHORD).unwrap();
+            assert!(refuses(&mut late, &path));
+            // The target of a link, for example on a disk that is mounted later.
+            let link = dir.0.join("link.toml");
+            symlink("disk/config.toml", &link).unwrap();
+            let mut linked = PowerChordConfig::load_owned_by(&link, owner);
+            assert!(linked.storage_warnings()[0].contains("okunamadı"));
+            fs::create_dir(dir.0.join("disk")).unwrap();
+            linked.persist_owned_by(&link, owner);
+            assert!(!dir.0.join("disk/config.toml").exists(), "would be hidden by the mount");
+            fs::write(dir.0.join("disk/config.toml"), MAX_CHORD).unwrap();
+            assert!(refuses(&mut linked, &link));
+            // An error other than a missing file.
+            fs::remove_file(&link).unwrap();
+            symlink("link.toml", &link).unwrap();
+            let mut broken = PowerChordConfig::load_owned_by(&link, owner);
+            assert!(broken.storage_warnings()[0].contains("okunamadı"));
+            fs::remove_file(&link).unwrap();
+            fs::write(&link, MAX_CHORD).unwrap();
+            assert!(refuses(&mut broken, &link));
+            assert_eq!(dir.names(), ["config.toml", "disk", "link.toml"], "no backup or leftovers");
+
+            // Without a file the first save creates it and later ones replace it.
+            fs::remove_file(&path).unwrap();
+            for chord in [ChordId::Low, ChordId::Max] {
+                late.active_chord = chord;
+                late.persist_owned_by(&path, owner);
+                assert!(late.storage_warnings().is_empty());
+                assert_eq!(PowerChordConfig::load_owned_by(&path, owner).active_chord, chord);
+            }
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o644);
+        }
+    }
+
+    #[test]
+    fn a_first_save_never_replaces_a_file_that_appears_meanwhile() {
+        let dir = TempDir::new("race");
+        let path = dir.0.join("config.toml");
+        let target = Target::open(&path, None).unwrap();
+        fs::write(&path, MAX_CHORD).unwrap();
+        assert!(target.replace(b"new", keep_owner).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), MAX_CHORD);
+        assert_eq!(dir.names(), ["config.toml"]);
+    }
+
+    #[test]
+    fn root_never_saves_a_file_it_could_not_load_again() {
+        let dir = TempDir::new("growing");
+        // Just within the limit, but written one entry per line. The unknown field asks for a backup.
+        let names = "\"\",".repeat((1 << 20) / 3 - 40);
+        let content = format!("future = 1\n[display]\nexternal_connectors = [{names}]\n");
+        let path = dir.config(&content);
+        set_mode(&path, 0o644);
+        let mut cfg = PowerChordConfig::load_owned_by(&path, root());
+        assert!(cfg.storage_warnings().is_empty());
+        cfg.persist_owned_by(&path, root());
+        assert!(cfg.storage_warnings()[0].contains("1 MiB"), "{:?}", cfg.storage_warnings());
+        assert_eq!(dir.names(), ["config.toml"], "no backup");
+        assert!(fs::read_to_string(&path).unwrap() == content);
     }
 
     #[test]

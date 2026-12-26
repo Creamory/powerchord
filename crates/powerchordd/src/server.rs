@@ -230,6 +230,9 @@ fn redact(snapshot: &mut SystemSnapshot) {
     if let Some(report) = telemetry.display.as_mut().and_then(|d| d.report.as_mut()) {
         report.reason = None;
     }
+    if let Some(sensors) = &mut telemetry.sensors {
+        sensors.fan_control.reason = None;
+    }
     for control in &mut snapshot.controls.controls {
         control.reason = None;
     }
@@ -298,6 +301,7 @@ async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R, max: usize) -> std::
 mod tests {
     use super::*;
     use crate::auth::testing::FakeSessions;
+    use powerchord_core::control::ControlState;
     use powerchord_core::{FanCurve, MockNitro16Backend};
     use tokio::task::JoinHandle;
 
@@ -353,6 +357,19 @@ mod tests {
         assert_eq!(before, after);
     }
 
+    #[test]
+    fn explanations_are_hidden_from_other_users() {
+        let mut snapshot = MockNitro16Backend::in_memory().snapshot();
+        let secret = || Some("/home/alice/secret".to_string());
+        snapshot.telemetry.warnings.extend(secret());
+        snapshot.telemetry.sensors.as_mut().unwrap().fan_control.reason = secret();
+        let control = ControlState { reason: secret(), ..ControlState::default() };
+        snapshot.controls.controls.push(control);
+        redact(&mut snapshot);
+        let text = serde_json::to_string(&snapshot).unwrap();
+        assert!(!text.contains("secret"), "{text}");
+    }
+
     #[tokio::test]
     async fn control_follows_the_active_session_between_requests() {
         let sessions = FakeSessions::with(&[ALICE]);
@@ -390,8 +407,9 @@ mod tests {
             let stale = IpcRequest::ReleaseDgpuProcess { pid, start_time: Some(1) };
             assert!(matches!(ask(&daemon, uid, &stale).await, IpcResponse::Error { .. }));
         }
-        let from_old_client = IpcRequest::ReleaseDgpuProcess { pid, start_time: None };
-        let after = snapshot(ask(&daemon, ALICE, &from_old_client).await);
+        // Simulated processes have no start time.
+        let shown = IpcRequest::ReleaseDgpuProcess { pid, start_time: None };
+        let after = snapshot(ask(&daemon, ALICE, &shown).await);
         assert!(after.telemetry.dgpu_processes.is_empty());
     }
 

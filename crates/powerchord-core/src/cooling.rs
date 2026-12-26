@@ -12,7 +12,8 @@
 //!    following its curve. A running GPU without a readable temperature is a failure (rule 1).
 //! 5. Full speed set by someone else, such as the Acer turbo key, stays until it is cleared there or
 //!    the user chooses a profile, fan mode or curve here. Automation, holds, AC changes and resume
-//!    leave it alone. That key also overclocks, so lowering the fans would be unsafe.
+//!    leave it alone. That key also overclocks, so lowering the fans would be unsafe. Drivers lower
+//!    them as a side effect of a platform profile or AC change; full speed is put back then.
 //!
 //! Rule 5 has limits, because all that can be seen is a readback of 100 % for both fans:
 //!
@@ -104,6 +105,8 @@ enum Failure {
     GpuTemperature(SampleStatus),
     /// Another sensor took over the role. Its scale may differ, so start over.
     SourceChanged,
+    /// The policy did not run in time and the fans were handed over without it.
+    Stalled,
     Write(String),
 }
 
@@ -119,6 +122,7 @@ impl Failure {
             Self::CpuTemperature(s) => format!("CPU sıcaklığı okunamıyor ({})", status(s)),
             Self::GpuTemperature(s) => format!("GPU sıcaklığı okunamıyor ({})", status(s)),
             Self::SourceChanged => "Sıcaklık sensörü değişti".to_string(),
+            Self::Stalled => "Fan denetimi zamanında çalışamadı".to_string(),
             Self::Write(err) => format!("Fan ayarı yazılamadı: {err}"),
         }
     }
@@ -141,6 +145,9 @@ pub struct CoolingController {
     /// Last command confirmed by the provider.
     applied: Option<FanCommand>,
     write_error: Option<String>,
+    /// The interface did not take the last speed it was given. Returning to the firmware, which
+    /// may well work, says nothing about that.
+    refuses_speeds: bool,
     reassert_ticks: u32,
     /// Ticks since a manual speed was last rewritten.
     manual_ticks: u32,
@@ -149,6 +156,10 @@ pub struct CoolingController {
     left_max: bool,
     /// Full speed was set by someone else and is left alone.
     external_max: bool,
+    /// That speed was lost as a side effect and has to be put back.
+    lost_max: bool,
+    /// Ticks for which its loss is put down to the last power event.
+    power_event_ticks: u32,
     stopped: bool,
 }
 
@@ -164,12 +175,21 @@ impl CoolingController {
         if self.stopped || read_only || !vendor.has_fan_control() {
             return;
         }
+        self.refuses_speeds = false;
         let result = restore_with_retry(vendor);
         let _ = self.record(FanCommand::FIRMWARE, result);
     }
 
     /// Call after resume or an AC change, when the firmware or driver may have changed the fans.
     pub fn power_event(&mut self) {
+        // Firmware may refuse speeds on battery only.
+        self.refuses_speeds = false;
+        self.power_event_ticks = REASSERT_TICKS;
+        self.distrust_record();
+    }
+
+    /// Rewrites the setting for a few ticks and starts the curves over.
+    pub fn distrust_record(&mut self) {
         self.reassert_ticks = REASSERT_TICKS;
         self.reset_curves();
     }
@@ -214,23 +234,85 @@ impl CoolingController {
     pub fn claim(&mut self) {
         self.left_max = false;
         self.external_max = false;
+        self.lost_max = false;
     }
 
-    /// Whether someone else set full speed. Failing to read the setting does not end that.
-    fn yields_to_external_max(&mut self, vendor: &dyn VendorExtension) -> bool {
-        let unreadable = match vendor.read_fan_command() {
-            Some(seen) => {
-                self.external_max = self.left_max && seen == FanCommand::MAX;
-                None
-            }
-            None => Some("fan ayarı okunamıyor".to_string()),
+    /// Call when the fans were handed over from outside, by [`hand_over_fans`]. Custom control
+    /// resumes after the usual recovery period.
+    pub fn handed_over(&mut self, vendor: &mut dyn VendorExtension) {
+        vendor.invalidate_fan_state();
+        self.applied = None;
+        self.forget_sources();
+        self.reset_curves();
+        self.fallback = Some(Fallback {
+            failure: Failure::Stalled,
+            good_ticks: 0,
+        });
+    }
+
+    /// Whether the setting in force depends on temperatures, or may do so because it is unknown.
+    pub fn needs_attention(&self) -> bool {
+        let safe = [FanCommand::FIRMWARE, FanCommand::MAX];
+        !self.stopped && !self.external_max && self.applied.is_none_or(|c| !safe.contains(&c))
+    }
+
+    /// Runs `change`, which may make the driver lower the fans, and keeps full speed set by someone
+    /// else in force. After a change the user asked for, [`claim`](Self::claim) comes first.
+    pub fn keep_external_max<R>(
+        &mut self,
+        vendor: Option<&mut (dyn VendorExtension + 'static)>,
+        read_only: bool,
+        change: impl FnOnce() -> R,
+    ) -> R {
+        let vendor = vendor.filter(|v| !self.stopped && !read_only && v.has_fan_control());
+        let Some(vendor) = vendor else {
+            return change();
         };
+        self.watch_external_max(vendor.read_fan_command());
+        let result = change();
+        let seen = vendor.read_fan_command();
+        self.lost_max |= self.external_max && seen != Some(FanCommand::MAX);
+        if self.lost_max && seen.is_some() {
+            self.put_back_max(vendor);
+        }
+        result
+    }
+
+    /// Keeps track of full speed set by someone else. Failing to read the setting does not end it.
+    fn watch_external_max(&mut self, seen: Option<FanCommand>) {
+        match seen {
+            Some(FanCommand::MAX) => {
+                self.external_max = self.left_max;
+                self.lost_max = false;
+            }
+            Some(_) if self.external_max && (self.lost_max || self.power_event_ticks > 0) => {
+                self.lost_max = true;
+            }
+            Some(_) => self.external_max = false,
+            None => {}
+        }
+    }
+
+    fn put_back_max(&mut self, vendor: &mut dyn VendorExtension) {
+        vendor.invalidate_fan_state();
+        let result = vendor.apply_fan_command(FanCommand::MAX, false);
+        self.lost_max = result.is_err();
+        self.write_error = result.err().map(|err| err.to_string());
+    }
+
+    /// Whether someone else set full speed, which is then all there is to look after.
+    fn yields_to_external_max(&mut self, vendor: &mut dyn VendorExtension) -> bool {
+        let seen = vendor.read_fan_command();
+        self.watch_external_max(seen);
         if self.external_max {
             self.applied = None;
-            self.write_error = unreadable;
+            self.write_error = seen.is_none().then(|| "fan ayarı okunamıyor".to_string());
             self.fallback = None;
             self.reset_curves();
             self.forget_sources();
+            if self.lost_max && seen.is_some() {
+                self.put_back_max(vendor);
+            }
         }
         self.external_max
     }
@@ -246,7 +328,9 @@ impl CoolingController {
         if self.stopped || read_only || !vendor.has_fan_control() {
             return;
         }
-        if self.yields_to_external_max(vendor) {
+        let yields = self.yields_to_external_max(vendor);
+        self.power_event_ticks = self.power_event_ticks.saturating_sub(1);
+        if yields {
             return;
         }
         if self.reassert_ticks > 0 {
@@ -335,7 +419,7 @@ impl CoolingController {
             return Ok(());
         }
         self.fallback = None;
-        self.external_max = false;
+        self.claim();
         let result = restore_with_retry(vendor);
         self.applied = result.is_ok().then_some(FanCommand::FIRMWARE);
         self.write_error = result.as_ref().err().map(ToString::to_string);
@@ -350,6 +434,11 @@ impl CoolingController {
     /// Whether the last write, if any, was confirmed.
     pub fn is_working(&self) -> bool {
         self.write_error.is_none()
+    }
+
+    /// Whether the interface refused the last speed it was given, whatever happened since.
+    pub fn refuses_speeds(&self) -> bool {
+        self.refuses_speeds
     }
 
     pub fn status(
@@ -494,6 +583,9 @@ impl CoolingController {
         let result = result.map_err(|err| err.to_string());
         self.applied = result.is_ok().then_some(command);
         self.left_max |= result.is_ok() && command != FanCommand::MAX;
+        if command != FanCommand::FIRMWARE {
+            self.refuses_speeds = result.is_err();
+        }
         self.write_error = result.clone().err();
         result
     }
@@ -527,6 +619,25 @@ pub(crate) fn probe_fan_provider(sysfs_root: &Path) -> Option<Box<dyn VendorExte
     AcerNitroExtension::probe(sysfs_root)
         .map(|ext| Box::new(ext) as Box<dyn VendorExtension>)
         .filter(|ext| ext.has_fan_control())
+}
+
+/// Result of [`hand_over_fans`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandOver {
+    /// The firmware has the fans, or there are none to control.
+    Firmware,
+    /// They run at full speed, which is safe and may be somebody else's doing. Left alone.
+    FullSpeed,
+}
+
+/// Ends a manual speed that nobody looks after any more. Must not run at the same time as a
+/// [`CoolingController`], which has to be [told](CoolingController::handed_over) afterwards.
+pub(crate) fn hand_over_fans(sysfs_root: &Path) -> Result<HandOver, CoreError> {
+    let provider = probe_fan_provider(sysfs_root);
+    if provider.is_some_and(|p| p.read_fan_command() == Some(FanCommand::MAX)) {
+        return Ok(HandOver::FullSpeed);
+    }
+    restore_firmware_fans(sysfs_root).map(|_| HandOver::Firmware)
 }
 
 /// Returns all fans to firmware control without a running daemon. Idempotent.

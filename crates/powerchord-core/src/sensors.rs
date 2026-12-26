@@ -241,6 +241,11 @@ pub struct SensorChannel {
 }
 
 impl SensorChannel {
+    /// A GPU temperature measured by the laptop itself, so it is about the built-in GPU.
+    pub(crate) fn is_embedded_gpu_temp(&self) -> bool {
+        self.reading.class == SensorClass::Gpu && self.evidence == Evidence::VendorMap
+    }
+
     fn is_cpu_temp(&self) -> bool {
         matches!(
             self.reading.class,
@@ -299,12 +304,16 @@ impl GpuPower {
 pub enum SampleScope<'a> {
     /// Everything. For one-shot diagnostics.
     All,
-    /// Fans, the best CPU source and the discrete GPU at this PCI address. For the 1 Hz loop:
-    /// polling the rest costs battery life by interrupting idle cores (coretemp), the NVMe
-    /// controller's power saving and disk spin-down (drivetemp).
-    ///
-    /// Without `ask_gpu` nothing on that GPU is read; the last values are reported as stale.
-    Control { gpu: Option<&'a str>, ask_gpu: bool },
+    /// Fans, the best CPU source and the temperatures of `gpus`. For the 1 Hz loop: polling the
+    /// rest costs battery life by interrupting idle cores (coretemp), the NVMe controller's power
+    /// saving and disk spin-down (drivetemp).
+    Control {
+        /// PCI addresses.
+        gpus: &'a [&'a str],
+        /// The GPUs that may be touched in this pass. Nothing is read on any other one, not even
+        /// its fans; the last values are reported as stale.
+        ask: &'a [&'a str],
+    },
 }
 
 /// Samples sensors and remembers the last good value of each one.
@@ -359,11 +368,11 @@ impl SensorTracker {
         scope: SampleScope<'_>,
         now: Duration,
     ) -> Vec<SensorChannel> {
-        let left_alone = match scope {
-            SampleScope::Control { gpu, ask_gpu: false } => gpu,
-            _ => None,
+        let ask = match scope {
+            SampleScope::Control { ask, .. } => Some(ask),
+            SampleScope::All => None,
         };
-        let mut pending = self.discover(sysfs_root, left_alone);
+        let mut pending = self.discover(sysfs_root, ask);
         self.last_good
             .retain(|key, _| pending.iter().any(|p| &p.key == key));
         self.labels
@@ -371,14 +380,17 @@ impl SensorTracker {
         self.max_rpm
             .retain(|key, _| pending.iter().any(|p| &p.key == key));
 
-        if let SampleScope::Control { gpu, .. } = scope {
+        if let SampleScope::Control { gpus, .. } = scope {
             let cpu_source = best_cpu_evidence(pending.iter().map(|p| &p.channel));
             pending.retain(|p| match p.channel.reading.class {
                 _ if p.channel.reading.quantity == SensorQuantity::FanSpeed => true,
                 SensorClass::CpuPackage | SensorClass::CpuCore => {
                     Some(p.channel.evidence) == cpu_source
                 }
-                SensorClass::Gpu => p.channel.may_measure_gpu(gpu),
+                SensorClass::Gpu => {
+                    p.channel.may_measure_gpu(None)
+                        || gpus.iter().any(|bdf| p.channel.may_measure_gpu(Some(bdf)))
+                }
                 _ => false,
             });
         }
@@ -402,8 +414,9 @@ impl SensorTracker {
             .collect()
     }
 
-    /// Finds and classifies all channels without reading any measurement.
-    fn discover(&mut self, sysfs_root: &Path, left_alone: Option<&str>) -> Vec<Pending> {
+    /// Finds and classifies all channels without reading any measurement. `ask` limits the GPUs
+    /// that may be touched.
+    fn discover(&mut self, sysfs_root: &Path, ask: Option<&[&str]>) -> Vec<Pending> {
         let root = fs::canonicalize(sysfs_root).unwrap_or_else(|_| sysfs_root.to_path_buf());
         let mut devices: Vec<HwmonDevice> = list_dir(&root.join("class/hwmon"))
             .into_iter()
@@ -438,7 +451,7 @@ impl SensorTracker {
                 1 => device_id,
                 n => format!("{device_id}#{n}"),
             };
-            self.discover_hwmon(&root, hwmon, &key, left_alone, &mut pending);
+            self.discover_hwmon(&root, hwmon, &key, ask, &mut pending);
             keys.push(key);
         }
         self.discover_thermal_zones(&root, &devices, &mut pending);
@@ -471,16 +484,14 @@ impl SensorTracker {
         root: &Path,
         hwmon: &HwmonDevice,
         device_key: &str,
-        left_alone: Option<&str>,
+        ask: Option<&[&str]>,
         out: &mut Vec<Pending>,
     ) {
         let owner_pci = pci_ancestor(&hwmon.device).map(|(_, bdf)| bdf);
         // Must precede every attribute read except `name`, which the hwmon core answers itself.
         let untouched = if is_runtime_suspended(root, &hwmon.device) {
             Some(Outcome::Suspended)
-        } else if (left_alone.is_some() && owner_pci.as_deref() == left_alone)
-            || !may_touch_gpu(&hwmon.device)
-        {
+        } else if !may_touch_gpu(&hwmon.device, ask) {
             Some(Outcome::NotAsked)
         } else {
             None
@@ -803,13 +814,17 @@ fn is_runtime_suspended(root: &Path, device: &Path) -> bool {
 }
 
 /// Whether nothing speaks against reading a sensor of a GPU. The kernel has to say that it runs, or
-/// that it cannot be powered down. Always true for other devices.
-fn may_touch_gpu(device: &Path) -> bool {
-    let Some((pci, _)) = pci_ancestor(device) else {
+/// that it cannot be powered down, and it has to be among those to `ask`, if given. Always true for
+/// other devices.
+fn may_touch_gpu(device: &Path, ask: Option<&[&str]>) -> bool {
+    let Some((pci, bdf)) = pci_ancestor(device) else {
         return true;
     };
     if !read_text(&pci.join("class")).is_ok_and(|class| class.starts_with("0x03")) {
         return true;
+    }
+    if ask.is_some_and(|ask| !ask.contains(&bdf.as_str())) {
+        return false;
     }
     let status = read_text(&pci.join("power/runtime_status"));
     GpuPower::from_runtime_status(status.ok().as_deref(), true) == GpuPower::Active
@@ -991,11 +1006,20 @@ pub fn select_fan(channels: &[SensorChannel], class: SensorClass) -> SensorSampl
         .unwrap_or_default()
 }
 
+/// Like [`select_fan`] for `GpuFan`, but never a fan on another graphics card than the one at `bdf`.
+pub fn select_gpu_fan(channels: &[SensorChannel], bdf: Option<&str>) -> SensorSample {
+    let elsewhere = |c: &SensorChannel| {
+        c.evidence == Evidence::NativeDriver && bdf.is_some() && c.owner_pci.as_deref() != bdf
+    };
+    let own: Vec<_> = channels.iter().filter(|c| !elsewhere(c)).cloned().collect();
+    select_fan(&own, SensorClass::GpuFan)
+}
+
 /// Marks vendor-provided GPU temperatures as suspended while the GPU itself is off. The
 /// controller stays readable then, but what it returns describes no running GPU.
 pub fn mark_gpu_suspended(channels: &mut [SensorChannel]) {
     for channel in channels {
-        if channel.reading.class == SensorClass::Gpu && channel.evidence == Evidence::VendorMap {
+        if channel.is_embedded_gpu_temp() {
             channel.reading.value = None;
             channel.reading.status = SampleStatus::Suspended;
         }

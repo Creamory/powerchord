@@ -27,6 +27,10 @@ fi
 # shellcheck disable=SC2053
 [[ -n ${FAIL_TOO:-} && $command == $FAIL_TOO ]] && exit 1
 registered=$POWERCHORD_TEST_ROOT.dkms
+# Only fails for the new sources. The tests mark the old ones with a file.
+# shellcheck disable=SC2053
+[[ -n ${FAIL_NEW:-} && $command == $FAIL_NEW &&
+  ! -e $POWERCHORD_TEST_ROOT/usr/src/powerchord-acer-wmi-0.1.0/old ]] && exit 1
 package=powerchord-acer-wmi/0.1.0
 kernel=7.4 arch=x86_64
 [[ $command =~ \ -k\ ([^ ]+)\ -a\ ([^ ]+) ]] && kernel=${BASH_REMATCH[1]} arch=${BASH_REMATCH[2]}
@@ -176,12 +180,29 @@ done
 # The snapshot still knows every kernel, also after a second failure.
 FAIL_ON=$new_build run && fail "upgrade succeeded"
 [[ $(sort "$POWERCHORD_TEST_ROOT.dkms") == "$all_kernels" ]] || fail "not restored by the retry"
-# An upgrade serves the kernels that had the driver, but only the running one must work.
-FAIL_ON="dkms install*-k 7.3-lts*" run || fail "upgrade"
+# An upgrade that loses the driver for another kernel is a failed one.
+FAIL_NEW="dkms install*-k 7.3-lts*" run && fail "upgrade succeeded"
 grep -q "7.3-lts" "$tmp/output" || fail "does not mention the kernel without driver"
-echo "$all_kernels" >"$POWERCHORD_TEST_ROOT.dkms"
+[[ $(sort "$POWERCHORD_TEST_ROOT.dkms") == "$all_kernels" ]] || fail "old builds not restored"
+[[ -e $(source_copy)/old && $(loaded) == powerchord_acer_wmi ]] || fail "old driver not restored"
+[[ ! -e $snapshot ]] || fail "snapshot kept after a complete rollback"
 run || fail "upgrade"
 grep -qF "7.3-lts, x86_64: installed" "$POWERCHORD_TEST_ROOT.dkms" || fail "other kernel lost its driver"
+run --rollback || fail "rollback"
+expect_original
+
+begin snapshot-without-kernels-is-understood Acer
+run || fail "install"
+touch "$(source_copy)/old"
+echo "powerchord-acer-wmi/0.1.0, 7.3-lts, x86_64: installed" >>"$POWERCHORD_TEST_ROOT.dkms"
+FAIL_ON="dkms build*" FAIL_TOO="dkms add*" run && fail "upgrade succeeded"
+# An earlier version only noted that the driver was installed, not for which kernels.
+rm "$snapshot/builds"
+touch "$snapshot/installed"
+FAIL_ON=$new_build run && fail "upgrade succeeded"
+[[ -e $(source_copy)/old && $(loaded) == powerchord_acer_wmi ]] || fail "old driver not restored"
+grep -qF ", $(uname -r), $(uname -m): installed" "$POWERCHORD_TEST_ROOT.dkms" || fail "not installed"
+[[ ! -e $snapshot ]] || fail "snapshot kept after a complete rollback"
 run --rollback || fail "rollback"
 expect_original
 
@@ -197,6 +218,24 @@ run && fail "went on without understanding DKMS"
 if grep -qE "^(dkms (add|remove)|modprobe)" "$LOG"; then fail "changed something"; fi
 
 begin rollback-can-be-retried Acer
+run || fail "install"
+: >"$LOG"
+FAIL_ON="dkms status*" run --rollback && fail "went on without an answer from DKMS"
+if grep -qE "^(dkms remove|modprobe)" "$LOG"; then fail "changed something"; fi
+[[ -e $(source_copy) ]] && blacklisted || fail "removed files"
+grep -q "Nothing was changed" "$tmp/output" || fail "does not say that nothing was changed"
+FAIL_ON="modprobe -r*" run --rollback && fail "ignored that the driver is in use"
+grep -q "Nothing was changed" "$tmp/output" || fail "does not say that nothing was changed"
+# The machine must not stay without a driver, and the message must be true.
+FAIL_ON="dkms remove*" run --rollback && fail "ignored that DKMS failed"
+[[ $(loaded) == powerchord_acer_wmi ]] || fail "driver not loaded again"
+FAIL_ON="dkms remove*" FAIL_TOO="modprobe powerchord_acer_wmi" run --rollback && fail "ignored DKMS"
+[[ $(loaded) == acer_wmi ]] || fail "no driver loaded"
+if grep -qi "nothing" "$tmp/output"; then fail "claims that nothing was changed"; fi
+FAIL_ON="dkms remove*" run --rollback && fail "ignored that DKMS failed"
+[[ $(loaded) == acer_wmi ]] || fail "loaded a second driver: $(loaded)"
+run --rollback || fail "retry"
+expect_original
 run || fail "install"
 FAIL_ON="modprobe acer_wmi" run --rollback && fail "ignored that acer_wmi did not load"
 run --rollback || fail "retry"

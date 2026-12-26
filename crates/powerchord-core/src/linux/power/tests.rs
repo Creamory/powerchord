@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct DriverState {
     limits: BTreeMap<String, PowerLimits>,
+    /// Every board has its own, unless a test takes it away.
+    uuids: BTreeMap<String, String>,
     set_error: Option<PowerLimitError>,
     writes: Vec<(String, u32)>,
     loads: u32,
@@ -35,6 +37,7 @@ impl FakeDriver {
     fn with_gpu(self, t: &TempTree, bdf: &str, min_w: u32, max_w: u32, default_w: u32) -> Self {
         let mut s = self.0.lock().unwrap();
         s.sysfs = t.sys.clone();
+        s.uuids.insert(bdf.to_string(), format!("GPU-{bdf}"));
         s.limits.insert(
             bdf.to_string(),
             PowerLimits {
@@ -57,6 +60,15 @@ impl FakeDriver {
             s.open += 1;
             Some(Box::new(FakeNvml(driver.clone())) as Box<dyn NvmlApi>)
         })
+    }
+
+    /// Puts another board in the slot, or one without an identifier.
+    fn set_uuid(&self, bdf: &str, uuid: Option<&str>) {
+        let uuids = &mut self.0.lock().unwrap().uuids;
+        match uuid {
+            Some(uuid) => uuids.insert(bdf.to_string(), uuid.to_string()),
+            None => uuids.remove(bdf),
+        };
     }
 
     fn current_w(&self, bdf: &str) -> u32 {
@@ -90,6 +102,10 @@ impl NvmlApi for FakeNvml {
         self.touch(bdf);
         self.0 .0.lock().unwrap().polls += 1;
         Some(NvmlTelemetry { temp_c: Some(41.0), ..NvmlTelemetry::default() })
+    }
+    fn uuid(&self, bdf: &str) -> Option<String> {
+        self.touch(bdf);
+        self.0 .0.lock().unwrap().uuids.get(bdf).cloned()
     }
     fn power_limits(&self, bdf: &str) -> Result<PowerLimits, PowerLimitError> {
         self.touch(bdf);
@@ -178,6 +194,12 @@ fn backend(
         Box::new(SystemClock),
         driver.loader(),
     )
+}
+
+/// A fan driver that a curve can be written to.
+fn add_fan_interface(t: &TempTree, b: &mut LinuxStandardBackend) {
+    write_file(&t.sys.join("devices/platform/acer-wmi/nitro_sense/fan_speed"), "0,0");
+    b.vendor = probe_vendor(&t.sys);
 }
 
 fn control(b: &LinuxStandardBackend, id: &str) -> ControlState {
@@ -619,7 +641,8 @@ fn releasing_a_listed_process_requires_the_same_process() {
     b.tick();
     assert!(b.confirm_dgpu_process(4_000_000, seen).is_err());
     b.confirm_dgpu_process(4_000_000, Some(900)).unwrap();
-    b.confirm_dgpu_process(4_000_000, None).unwrap();
+    // A client that cannot say which process it means.
+    assert!(b.confirm_dgpu_process(4_000_000, None).is_err());
 }
 
 #[test]
@@ -794,7 +817,7 @@ fn idle_gpu_is_polled_less_often_unless_something_needs_it() {
 
     // No client, but a custom fan curve depends on the temperature.
     fs::remove_dir_all(t.proc.join("4000001")).unwrap();
-    b.capabilities.has_custom_fan_curve = true;
+    add_fan_interface(&t, &mut b);
     b.config.active_profile_mut().fan_mode = FanMode::Custom;
     b.tick();
     let start = polls(&driver);
@@ -843,7 +866,7 @@ fn a_cached_gpu_temperature_is_stale_until_a_custom_curve_needs_it() {
     assert_eq!(status(&b), SampleStatus::Stale);
     assert_eq!(b.telemetry.gpu_temp_c, 41.0);
 
-    b.capabilities.has_custom_fan_curve = true;
+    add_fan_interface(&t, &mut b);
     b.config.active_profile_mut().fan_mode = FanMode::Custom;
     b.tick();
     assert_eq!(status(&b), SampleStatus::Valid);
@@ -964,7 +987,7 @@ fn an_idle_gpu_is_left_alone_when_nothing_can_be_written_anyway() {
         let _ = b.set_dgpu_tgp_limit(50);
         if read_only {
             // The daemon does not drive the fans, so its curve needs no temperature.
-            b.capabilities.has_custom_fan_curve = true;
+            add_fan_interface(&t, &mut b);
             b.config.active_profile_mut().fan_mode = FanMode::Custom;
         }
         b.tick();
@@ -1120,6 +1143,96 @@ fn a_killed_daemon_leaves_enough_behind_to_restore_the_limit() {
 }
 
 #[test]
+fn an_identical_board_inherits_no_limit_across_a_restart() {
+    // (identifier when recorded, identifier found, removable) and the limit after the next run.
+    for (before, after, removable, expected) in [
+        (Some("GPU-a"), Some("GPU-a"), true, 80),
+        (Some("GPU-a"), Some("GPU-b"), false, 50),
+        (Some("GPU-a"), Some("GPU-b"), true, 50),
+        // Cannot be told apart, now or then.
+        (Some("GPU-a"), None, false, 50),
+        (None, Some("GPU-b"), false, 50),
+        (None, None, true, 50),
+        // Built in, so it is still the same one.
+        (None, None, false, 80),
+    ] {
+        let case = format!("{before:?} {after:?} {removable}");
+        let (t, pci) = nvidia_tree("e2e-twin-restart", "active");
+        write_file(&pci.join("removable"), if removable { "removable" } else { "fixed" });
+        let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+        driver.set_uuid(GPU, before);
+        let config = t.base.join("config.toml");
+        let mut b = recording(&t, &driver, &config);
+        b.set_dgpu_tgp_limit(50).unwrap();
+        std::mem::forget(b);
+        fs::remove_file(&config).unwrap();
+
+        driver.set_uuid(GPU, after);
+        drop(recording(&t, &driver, &config));
+        assert_eq!(driver.current_w(GPU), expected, "{case}");
+    }
+}
+
+#[test]
+fn an_identical_board_inherits_no_limit_while_running() {
+    for (before, after, noticed, expected) in [
+        (Some("GPU-a"), Some("GPU-a"), true, 80),
+        (Some("GPU-a"), Some("GPU-b"), true, 50),
+        // Exchanged between two looks at the bus.
+        (Some("GPU-a"), Some("GPU-b"), false, 50),
+        (None, None, true, 50),
+    ] {
+        let t = TempTree::new("e2e-twin");
+        add_nvidia(&t, "card5", OTHER, "active");
+        let driver = FakeDriver::default().with_gpu(&t, OTHER, 35, 80, 80);
+        driver.set_uuid(OTHER, before);
+        let config = t.base.join("config.toml");
+        let mut b = recording(&t, &driver, &config);
+        b.set_dgpu_tgp_limit(50).unwrap();
+        unplug(&t, "card5", OTHER);
+        if noticed {
+            b.tick();
+        }
+        driver.set_uuid(OTHER, after);
+        add_nvidia(&t, "card5", OTHER, "active");
+        if noticed {
+            b.tick();
+        }
+        b.set_dgpu_tgp_limit(0).unwrap();
+        b.tick();
+        drop(b);
+        assert_eq!(driver.current_w(OTHER), expected, "{before:?} {after:?} {noticed}");
+        assert!(!t.base.join("gpu-power-limits.json").exists());
+    }
+}
+
+#[test]
+fn amd_boards_are_told_apart_by_their_unique_id() {
+    for (before, after, expected) in [
+        ("1f2e3d4c5b6a7988", "1f2e3d4c5b6a7988", "100000000"),
+        ("1f2e3d4c5b6a7988", "8897a6b5c4d3e2f1", "50000000"),
+        // Zero is no identifier, and this GPU is removable.
+        ("0000000000000000", "0000000000000000", "50000000"),
+    ] {
+        let (t, pci, _) = amd_with_sensors("e2e-amd-twin", "active");
+        let cap = pci.join("hwmon/hwmon3/power1_cap");
+        write_file(&cap, "100000000");
+        write_file(&pci.join("hwmon/hwmon3/power1_cap_min"), "45000000");
+        write_file(&pci.join("hwmon/hwmon3/power1_cap_max"), "120000000");
+        write_file(&pci.join("unique_id"), before);
+        let config = t.base.join("config.toml");
+        let mut b = recording(&t, &FakeDriver::default(), &config);
+        b.set_dgpu_tgp_limit(50).unwrap();
+        std::mem::forget(b);
+        fs::remove_file(&config).unwrap();
+
+        write_file(&pci.join("unique_id"), after);
+        drop(recording(&t, &FakeDriver::default(), &config));
+        assert_eq!(read_trimmed(&cap).as_deref(), Some(expected), "{before} {after}");
+    }
+}
+
+#[test]
 fn a_gpu_asleep_at_shutdown_is_restored_by_the_next_run_when_it_wakes() {
     let (t, pci) = nvidia_tree("e2e-asleep-stop", "active");
     let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
@@ -1230,6 +1343,48 @@ fn sensors_on_an_idle_gpu_are_read_as_rarely_as_its_driver() {
     b.tick();
     b.tick();
     assert_eq!(gpu_samples(&b).0.status, SampleStatus::Valid);
+}
+
+#[test]
+fn the_fan_of_every_idle_gpu_is_read_rarely() {
+    let (t, pci, hwmon) = amd_with_sensors("e2e-other-idle", "active");
+    write_file(&pci.join("mem_info_vram_total"), &(8u64 << 30).to_string());
+    // Built in, so it is the selected one and has a pace of its own.
+    let selected = add_card(&t.sys, "card2", GPU, VENDOR_NVIDIA, &[]);
+    write_file(&selected.join("power/runtime_status"), "active");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    let mut b = backend(&t, &driver, None, false);
+    assert_eq!(b.dgpu_bdf.as_deref(), Some(GPU));
+    let looks = |b: &mut LinuxStandardBackend, ticks: u32| {
+        let look = |n: u32| {
+            write_file(&hwmon.join("fan1_input"), &(1000 + n).to_string());
+            b.tick();
+            // It must not pass for the fan of the selected GPU either.
+            assert_eq!(b.snapshot().telemetry.gpu_fan_rpm, 0);
+            let fan = gpu_samples(b).1;
+            assert_eq!(fan.status == SampleStatus::Valid, fan.value == Some(1000.0 + n as f32));
+            fan.status == SampleStatus::Valid
+        };
+        (0..ticks).map(look).filter(|fresh| *fresh).count()
+    };
+    let idle = looks(&mut b, 60);
+    assert!((1..=5).contains(&idle), "{idle} looks");
+    // The selected one being in use is no reason to look at the other.
+    b.config.active_profile_mut().dgpu_policy = DgpuPolicy::Active;
+    let idle = looks(&mut b, 60);
+    assert!((1..=2).contains(&idle), "{idle} looks");
+
+    // Any change of the GPUs starts over.
+    add_nvidia(&t, "card5", OTHER, "suspended");
+    assert_eq!(looks(&mut b, 5), 1);
+
+    let status = pci.join("power/runtime_status");
+    write_file(&status, "suspended");
+    assert_eq!(looks(&mut b, 5), 0);
+    write_file(&status, "active");
+    assert_eq!(looks(&mut b, 5), 1, "waking up is worth a look");
+    write_file(&t.sys.join("class/drm/card1-DP-1/status"), "connected");
+    assert_eq!(looks(&mut b, 5), 5, "a screen keeps it awake anyway");
 }
 
 #[test]

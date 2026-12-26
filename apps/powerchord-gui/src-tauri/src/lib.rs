@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -31,28 +30,6 @@ pub struct AppState {
     quitting: Arc<AtomicBool>,
     /// Wakes the display session thread so that a profile switch is applied without delay.
     display_nudge: Mutex<mpsc::Sender<()>>,
-    shown_processes: ShownProcesses,
-}
-
-/// Start times of the processes in the snapshot the frontend got last. The frontend only passes a
-/// PID, which may belong to another process by the time the user clicks.
-#[derive(Default)]
-struct ShownProcesses(Mutex<HashMap<u32, Option<u64>>>);
-
-impl ShownProcesses {
-    fn remember(&self, snapshot: &SystemSnapshot) {
-        let processes = snapshot.telemetry.dgpu_processes.iter();
-        if let Ok(mut shown) = self.0.lock() {
-            *shown = processes.map(|process| (process.pid, process.start_time)).collect();
-        }
-    }
-
-    fn release_request(&self, pid: u32) -> Result<IpcRequest, String> {
-        let start_time = self.0.lock().ok().and_then(|shown| shown.get(&pid).copied());
-        let start_time = start_time
-            .ok_or_else(|| format!("PID {pid} artık listede değil; süreç kapanmış olabilir"))?;
-        Ok(IpcRequest::ReleaseDgpuProcess { pid, start_time })
-    }
 }
 
 /// The frontend shows `active_refresh_hz` as the panel's current rate, but the daemon sends the
@@ -116,7 +93,6 @@ impl AppState {
             daemon_connected,
             quitting,
             display_nudge,
-            shown_processes: ShownProcesses::default(),
         }
     }
 
@@ -162,12 +138,6 @@ impl AppState {
     }
 
     fn dispatch(&self, request: IpcRequest) -> Result<GuiStateResponse, String> {
-        let response = self.exchange(request)?;
-        self.shown_processes.remember(&response.snapshot);
-        Ok(response)
-    }
-
-    fn exchange(&self, request: IpcRequest) -> Result<GuiStateResponse, String> {
         let socket = resolve_client_socket_path();
         let changes_state = !matches!(request, IpcRequest::GetSnapshot);
         match send_request(&socket, &request) {
@@ -292,8 +262,12 @@ fn set_theme(state: State<'_, AppState>, theme: ThemeId) -> Result<GuiStateRespo
 }
 
 #[tauri::command]
-fn release_dgpu_process(state: State<'_, AppState>, pid: u32) -> Result<GuiStateResponse, String> {
-    state.dispatch(state.shown_processes.release_request(pid)?)
+fn release_dgpu_process(
+    state: State<'_, AppState>,
+    pid: u32,
+    start_time: Option<u64>,
+) -> Result<GuiStateResponse, String> {
+    state.dispatch(IpcRequest::ReleaseDgpuProcess { pid, start_time })
 }
 
 #[tauri::command]
@@ -505,23 +479,6 @@ mod tests {
         show_observed_refresh(snapshot.clone())
             .telemetry
             .active_refresh_hz
-    }
-
-    #[test]
-    fn a_release_names_the_process_the_user_saw() {
-        let mut snapshot = MockNitro16Backend::in_memory().snapshot();
-        let pid = snapshot.telemetry.dgpu_processes[0].pid;
-        let shown = ShownProcesses::default();
-        assert!(shown.release_request(pid).is_err(), "nothing was shown yet");
-        for start_time in [Some(500), None] {
-            snapshot.telemetry.dgpu_processes[0].start_time = start_time;
-            shown.remember(&snapshot);
-            let expected = IpcRequest::ReleaseDgpuProcess { pid, start_time };
-            assert_eq!(shown.release_request(pid).unwrap(), expected);
-        }
-        snapshot.telemetry.dgpu_processes.clear();
-        shown.remember(&snapshot);
-        assert!(shown.release_request(pid).is_err());
     }
 
     #[test]

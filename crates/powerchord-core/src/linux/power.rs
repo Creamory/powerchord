@@ -39,6 +39,8 @@ pub(super) struct PowerRuntime {
     /// The GPU behind the legacy single-dGPU fields. Kept while it is removed from the bus on
     /// our own request, so it can be brought back.
     selected: Option<GpuDevice>,
+    /// The GPU that the laptop's own GPU fan cools, if that is certain. Not always the selected one.
+    fan_gpu: Option<GpuDevice>,
     gpu_power: GpuPowerController,
     /// Not selected any more, or left behind by an earlier run, with a limit of ours in force.
     former_gpus: Vec<FormerGpu>,
@@ -46,6 +48,8 @@ pub(super) struct PowerRuntime {
     /// What the shutdown could not restore.
     shutdown_notes: Vec<String>,
     gpu_poll: GpuPoll,
+    /// The same for the sensors of the other GPUs, by PCI address.
+    other_polls: BTreeMap<String, GpuPoll>,
     cpu_power: CpuPowerMonitor,
     battery: BatterySummary,
     /// Cached: some vendor drivers log every read of this attribute.
@@ -67,12 +71,14 @@ impl PowerRuntime {
         let ownership = runtime_dir.map(OwnershipFile::new);
         let mut runtime = Self {
             selected: None,
+            fan_gpu: built_in_gpu(&gpus),
             gpus,
-            gpu_power: GpuPowerController::attached(None, ownership.clone()),
+            gpu_power: GpuPowerController::attached(None, false, ownership.clone()),
             former_gpus: Vec::new(),
             ownership,
             shutdown_notes: Vec::new(),
             gpu_poll: GpuPoll::default(),
+            other_polls: BTreeMap::new(),
             cpu_power: CpuPowerMonitor::default(),
             battery: BatterySummary::default(),
             charge_limit: None,
@@ -99,7 +105,10 @@ impl PowerRuntime {
                 controller.invalidate();
                 controller
             }
-            None => GpuPowerController::attached(Some(identity), self.ownership.clone()),
+            None => {
+                let file = self.ownership.clone();
+                GpuPowerController::attached(Some(identity), gpu.removable, file)
+            }
         }
     }
 
@@ -129,7 +138,7 @@ impl PowerRuntime {
         if self.gpu_power.identity() != identity.as_deref() {
             let next = match &gpu {
                 Some(gpu) => self.controller_for(gpu),
-                None => GpuPowerController::attached(None, self.ownership.clone()),
+                None => GpuPowerController::attached(None, false, self.ownership.clone()),
             };
             let old = std::mem::replace(&mut self.gpu_power, next);
             if let Some(gpu) = self.selected.take() {
@@ -137,6 +146,10 @@ impl PowerRuntime {
             }
         }
         self.selected = gpu;
+    }
+
+    pub(super) fn fan_gpu_bdf(&self) -> Option<&str> {
+        self.fan_gpu.as_ref().map(|g| g.bdf.as_str())
     }
 
     /// External power as far as it is known. Unknown is neither AC nor battery.
@@ -159,6 +172,16 @@ impl PowerRuntime {
     fn publish(&mut self, states: Vec<ControlState>) {
         self.states.retain(|old| !states.iter().any(|new| new.id == old.id));
         self.states.extend(states);
+    }
+}
+
+/// The one discrete GPU inside the laptop. The kernel marks what sits behind an external port, but
+/// calls nothing built in, so with several unmarked ones it is anybody's guess.
+fn built_in_gpu(gpus: &[GpuDevice]) -> Option<GpuDevice> {
+    let mut inside = gpus.iter().filter(|g| g.role == GpuRole::Discrete && !g.removable);
+    match (inside.next(), inside.next()) {
+        (Some(gpu), None) => Some(gpu.clone()),
+        _ => None,
     }
 }
 
@@ -202,6 +225,7 @@ impl LinuxStandardBackend {
         let gpus_changed = ids(&gpus) != ids(&self.power.gpus);
         let found = gpus.iter().find(|g| g.selected).cloned();
         self.power.gpus = gpus;
+        self.power.forget_unidentified_boards();
 
         let removed_by_us = found.is_none()
             && self.config.allow_pcie_remove
@@ -213,8 +237,18 @@ impl LinuxStandardBackend {
             if gpus_changed {
                 self.close_nvml();
                 self.power.gpu_poll.reset();
+                self.power.other_polls.clear();
                 self.device.dgpu_model = dgpu_model_label(found.as_ref());
             }
+            let fan_gpu = built_in_gpu(&self.power.gpus);
+            let ids = [&fan_gpu, &self.power.fan_gpu].map(|g| g.as_ref().map(GpuDevice::identity));
+            if ids[0] != ids[1] {
+                // What was read so far is about another GPU. The firmware has the fan until the
+                // next look.
+                self.fan_gpu_power = GpuPower::Absent;
+                self.gpu_temp_now = SensorSample::default();
+            }
+            self.power.fan_gpu = fan_gpu;
             self.dgpu_bdf = found.as_ref().map(|g| g.bdf.clone());
             self.dgpu_card_name = found.as_ref().and_then(|g| g.card.clone());
             self.dgpu_audio_bdf = find_dgpu_audio(&self.sysfs_root, self.dgpu_bdf.as_deref());
@@ -282,9 +316,12 @@ impl LinuxStandardBackend {
     pub(super) fn apply_power_controls(&mut self, profile: &ChordProfile) {
         let (root, read_only) = (&self.sysfs_root, self.read_only);
 
-        // The platform profile goes first: firmware may reset CPU preferences when it changes.
-        let mut states =
-            vec![platform::apply_platform_profile(root, profile.platform_profile, read_only)];
+        // The platform profile goes first: firmware may reset CPU preferences when it changes. The
+        // Acer driver also returns the fans to the firmware for the quiet ones.
+        let platform = self.cooling.keep_external_max(self.vendor.as_deref_mut(), read_only, || {
+            platform::apply_platform_profile(root, profile.platform_profile, read_only)
+        });
+        let mut states = vec![platform];
         states.extend(cpu::apply_epp(root, profile.cpu_epp, read_only));
         states.push(cpu::apply_boost(root, profile.cpu_boost, read_only));
         states.extend(self.power.deep_power_save.apply(

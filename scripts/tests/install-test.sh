@@ -420,6 +420,21 @@ run_uninstall --no-init || fail "uninstall after a power loss"
 expect_clean
 [[ ! -e $FAKE/log ]] || fail "systemctl was called"
 
+begin rollback-keeps-links
+mkdir -p "$POWERCHORD_TEST_ROOT/usr/"{bin,lib/other}
+echo linked >"$POWERCHORD_TEST_ROOT/usr/lib/other/powerchordd"
+ln -s ../lib/other/powerchordd "$POWERCHORD_TEST_ROOT/usr/bin/powerchordd"
+ln -s /missing/powerchord "$POWERCHORD_TEST_ROOT/usr/bin/powerchord"
+for option in --no-init ""; do
+  FAIL_FILE=$new_file run_install $option && fail "ignored a copy that failed"
+  [[ $(installed_version) == linked ]] || fail "relative link lost ($option)"
+  [[ $(readlink "$POWERCHORD_TEST_ROOT/usr/bin/powerchordd") == ../lib/other/powerchordd ]] ||
+    fail "relative link changed"
+  [[ $(readlink "$POWERCHORD_TEST_ROOT/usr/bin/powerchord") == /missing/powerchord ]] ||
+    fail "dangling link lost"
+  [[ ! -e $POWERCHORD_TEST_ROOT/usr/bin/powerchord-gui ]] || fail "new file left behind"
+done
+
 begin no-init-and-systemd-transactions-do-not-mix
 run_install --no-init || fail "install"
 mkdir -p "$POWERCHORD_TEST_ROOT/usr/lib/systemd/system"
@@ -472,6 +487,29 @@ for installed_first in run_install run_acer; do
     expect_clean
   done
 done
+
+# A failed installation of one part must not bring DAMX back while the other part is there.
+begin_damx damx-failed-daemon-installation-beside-the-driver
+{ KILL_ON="enable powerchordd.service" run_install; } 2>/dev/null && fail "survived"
+run_acer || fail "driver install"
+FAIL_ON="restart powerchordd.service" run_install && fail "succeeded"
+expect "$PPD" "installed enabled active"
+expect "$DAMX" "installed enabled masked"
+grep -q "$DAMX stays off" "$tmp/output" || fail "does not say that DAMX stays off"
+[[ ! -e $POWERCHORD_TEST_ROOT/var/lib/powerchord/previous ]] || fail "snapshot kept"
+run_acer --rollback || fail "driver rollback"
+expect "$DAMX" "installed enabled active"
+expect_clean
+
+begin_damx damx-failed-driver-installation-beside-the-daemon
+{ KILL_ON="mask $DAMX" run_acer; } 2>/dev/null && fail "survived"
+run_install || fail "install"
+FAIL_FILE="*dkms.conf*" run_acer && fail "succeeded"
+expect "$DAMX" "installed enabled masked"
+[[ ! -e $POWERCHORD_TEST_ROOT/var/lib/powerchord/acer-previous ]] || fail "snapshot kept"
+run_uninstall || fail "uninstall"
+expect "$DAMX" "installed enabled active"
+expect_clean
 
 begin_damx damx-with-a-driver-from-the-first-release
 run_install || fail "install"
