@@ -108,8 +108,14 @@ impl Authorizer {
     }
 
     pub async fn is_authorized(&self, uid: u32) -> bool {
+        self.check(uid).await.unwrap_or(false)
+    }
+
+    /// Tells a definite "no" apart from a failed or slow lookup. Decide about new requests with
+    /// [`Self::is_authorized`] instead.
+    pub async fn check(&self, uid: u32) -> Result<bool, String> {
         if uid == 0 || uid == self.daemon_uid {
-            return true;
+            return Ok(true);
         }
         let result = timeout(LOOKUP_TIMEOUT, self.sessions.may_control(uid))
             .await
@@ -123,7 +129,7 @@ impl Authorizer {
             Ok(_) if was_failing => info!("oturum doğrulaması yeniden çalışıyor"),
             _ => {}
         }
-        result.unwrap_or(false)
+        result
     }
 }
 
