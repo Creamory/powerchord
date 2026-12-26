@@ -455,3 +455,36 @@ fn machines_without_a_fan_interface_are_left_alone() {
     assert_eq!(fs::read_to_string(pwm("pwm1")).unwrap(), "120\n");
     assert_eq!(fs::read_to_string(pwm("pwm1_enable")).unwrap(), "2\n");
 }
+
+#[test]
+fn losing_one_channel_of_a_sensor_group_is_a_sensor_loss() {
+    let tree = Tree::acer();
+    tree.remove_hwmon(1, K10TEMP);
+    let device = "devices/platform/coretemp.0";
+    let cores = [
+        ("temp2_input", "40000"),
+        ("temp2_label", "Core 0"),
+        ("temp3_input", "88000"),
+        ("temp3_label", "Core 1"),
+        ("temp4_input", "41000"),
+        ("temp4_label", "Core 2"),
+    ];
+    tree.hwmon(2, "coretemp", device, &cores);
+    let mut backend = custom(&tree);
+    assert_eq!(tree.fan(), "92,0");
+    fs::remove_file(tree.path(&format!("{device}/hwmon/hwmon2/temp3_input"))).unwrap();
+    backend.tick();
+    assert_eq!(tree.fan(), "0,0");
+}
+
+#[test]
+fn a_generic_gpu_zone_does_not_stand_in_for_the_discrete_gpu() {
+    let tree = Tree::acer().with_dgpu("active");
+    tree.write("class/thermal/thermal_zone0/type", "gpu-thermal\n");
+    tree.write("class/thermal/thermal_zone0/temp", "41000\n");
+    let mut backend = tree.backend();
+    backend.set_chord(ChordId::MaxLlm).unwrap();
+    backend.tick();
+    assert_eq!(tree.fan(), "0,0");
+    assert_eq!(sensors(&backend).gpu_temp.status, SampleStatus::Missing);
+}

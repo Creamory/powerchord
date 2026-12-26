@@ -258,10 +258,23 @@ fn fan_readings_distinguish_stopped_from_broken() {
         tree.hwmon(0, "acer", "devices/platform/acer-wmi", &[("fan1_input", raw)]);
         assert_eq!(readings(&tree)[0].status, status, "reading {raw}");
     }
-    let tree = Tree::new();
-    let attrs = [("fan1_input", "1200"), ("fan1_fault", "1")];
-    tree.hwmon(0, "acer", "devices/platform/acer-wmi", &attrs);
-    assert_eq!(readings(&tree)[0].status, SampleStatus::Invalid, "driver reports a fault");
+    for (fault, status) in [
+        ("0", SampleStatus::Valid),
+        ("1", SampleStatus::Invalid),
+        ("2", SampleStatus::Invalid),
+        ("", SampleStatus::Invalid),
+        ("ok", SampleStatus::Invalid),
+    ] {
+        let tree = Tree::new();
+        let attrs = [("fan1_input", "1200"), ("fan1_fault", fault)];
+        tree.hwmon(0, "acer", "devices/platform/acer-wmi", &attrs);
+        assert_eq!(readings(&tree)[0].status, status, "fault {fault:?}");
+        // Exists but cannot be read.
+        let path = tree.path("devices/platform/acer-wmi/hwmon/hwmon0/fan1_fault");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(readings(&tree)[0].status, SampleStatus::Invalid);
+    }
 }
 
 #[test]

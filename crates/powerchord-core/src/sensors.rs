@@ -242,12 +242,13 @@ impl SensorChannel {
     }
 
     /// Whether this can be the temperature of the discrete GPU at `bdf`: either a sensor on that
-    /// very device, or one of an embedded controller, which only knows the discrete GPU.
+    /// very device, or one that a vendor provider documents as such. A thermal zone or label that
+    /// merely says "GPU" may well mean the integrated one.
     fn may_measure_gpu(&self, bdf: Option<&str>) -> bool {
         self.reading.class == SensorClass::Gpu
             && match &self.owner_pci {
                 Some(owner) => Some(owner.as_str()) == bdf,
-                None => self.evidence > Evidence::NativeCore,
+                None => self.evidence == Evidence::VendorMap,
             }
     }
 }
@@ -361,10 +362,7 @@ impl SensorTracker {
                 let mut channel = p.channel;
                 let outcome = if p.suspended {
                     Outcome::Suspended
-                } else if p
-                    .fault
-                    .is_some_and(|path| read_text(&path).is_ok_and(|fault| fault == "1"))
-                {
+                } else if p.fault.is_some_and(|path| has_fault(&path)) {
                     Outcome::Invalid
                 } else {
                     read_channel(&p.input, channel.reading.quantity)
@@ -590,6 +588,14 @@ pub(crate) fn read_text(path: &Path) -> io::Result<String> {
     String::from_utf8(buf)
         .map(|s| s.trim().to_string())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
+}
+
+/// Only an absent flag or a clean 0 vouches for the reading.
+fn has_fault(path: &Path) -> bool {
+    match read_text(path) {
+        Ok(flag) => flag != "0",
+        Err(err) => err.kind() != io::ErrorKind::NotFound,
+    }
 }
 
 fn read_channel(path: &Path, quantity: SensorQuantity) -> Outcome {
@@ -825,7 +831,6 @@ pub fn select_cpu_temp(channels: &[SensorChannel]) -> SensorSample {
         .iter()
         .filter(|c| c.is_cpu_temp() && c.evidence == best)
         .collect();
-    let first = &group[0].reading;
     let mut sample = match group.iter().find(|c| c.reading.status != SampleStatus::Valid) {
         Some(broken) => SensorSample::from_reading(&broken.reading),
         None => group
@@ -834,12 +839,12 @@ pub fn select_cpu_temp(channels: &[SensorChannel]) -> SensorSample {
             .max_by(|a, b| a.value.unwrap_or(0.0).total_cmp(&b.value.unwrap_or(0.0)))
             .unwrap_or_default(),
     };
-    // Name the group, not its currently hottest member, so the source stays stable.
-    sample.source = Some(if group.len() == 1 {
-        first.id.clone()
-    } else {
-        format!("{}@{} (max)", first.driver, first.device)
-    });
+    // Name all members: the source must not change with the hottest one, but losing a member can
+    // hide the hottest spot and has to count as a different source.
+    if group.len() > 1 {
+        let members: Vec<&str> = group.iter().map(|c| c.reading.id.as_str()).collect();
+        sample.source = Some(format!("max({})", members.join(", ")));
+    }
     sample
 }
 
@@ -879,11 +884,11 @@ pub fn select_fan(channels: &[SensorChannel], class: SensorClass) -> SensorSampl
         .unwrap_or_default()
 }
 
-/// Marks embedded controller GPU temperatures as suspended while the GPU itself is off. The
+/// Marks vendor-provided GPU temperatures as suspended while the GPU itself is off. The
 /// controller stays readable then, but what it returns describes no running GPU.
 pub fn mark_gpu_suspended(channels: &mut [SensorChannel]) {
     for channel in channels {
-        if channel.reading.class == SensorClass::Gpu && channel.owner_pci.is_none() {
+        if channel.reading.class == SensorClass::Gpu && channel.evidence == Evidence::VendorMap {
             channel.reading.value = None;
             channel.reading.status = SampleStatus::Suspended;
         }
