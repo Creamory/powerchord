@@ -10,6 +10,7 @@ pub mod cooling;
 pub mod cpu;
 pub mod device;
 pub mod diagnostics;
+mod directory;
 pub mod display;
 pub mod fan;
 pub mod gpu;
@@ -25,6 +26,7 @@ pub mod sensors;
 pub mod telemetry;
 #[cfg(test)]
 mod testutil;
+mod wifi;
 
 pub use acer::{normalize_hex6, AcerNitroExtension, GenericLaptopExtension, VendorExtension};
 pub use backend::{CoreError, HardwareBackend};

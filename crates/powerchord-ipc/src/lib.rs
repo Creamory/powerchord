@@ -3,11 +3,11 @@ pub mod session;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use powerchord_core::process::effective_uid;
 use powerchord_core::{
     is_rgb_hex, AutomationConfig, ChordId, ChordProfile, DisplayReport, FanCurve, FanMode,
     KeyboardConfig, MockWorkload, SystemSnapshot, ThemeId, UsbOffCharging,
@@ -75,6 +75,10 @@ pub enum IpcRequest {
     },
     ReleaseDgpuProcess {
         pid: u32,
+        /// [`DgpuProcess::start_time`](powerchord_core::DgpuProcess) of the process the user chose.
+        /// The daemon refuses if `pid` is another process by now. Older clients do not send it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_time: Option<u64>,
     },
     /// One-shot repair of a GPU clock lock left by an older version. Added after 0.1.0; older
     /// daemons answer with an "invalid JSON request" error.
@@ -136,14 +140,8 @@ const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
 pub const SYSTEM_SOCKET_PATH: &str = "/run/powerchord/powerchord.sock";
 
-fn current_uid() -> u32 {
-    std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(1000)
-}
-
 fn user_runtime_socket_path() -> PathBuf {
-    user_socket_path_in(std::env::var_os("XDG_RUNTIME_DIR"), current_uid())
+    user_socket_path_in(std::env::var_os("XDG_RUNTIME_DIR"), effective_uid())
 }
 
 fn user_socket_path_in(runtime_dir: Option<OsString>, uid: u32) -> PathBuf {
@@ -161,7 +159,7 @@ pub fn default_daemon_socket_path() -> PathBuf {
             return PathBuf::from(override_path);
         }
     }
-    if current_uid() == 0 {
+    if effective_uid() == 0 {
         return PathBuf::from(SYSTEM_SOCKET_PATH);
     }
     user_runtime_socket_path()
@@ -219,7 +217,7 @@ fn trust_server(server_uid: u32, own_uid: u32) -> Result<(), IpcError> {
 /// Sends a single NDJSON request over a Unix Domain Socket and waits for one response line.
 pub fn send_request(socket_path: &Path, request: &IpcRequest) -> Result<IpcResponse, IpcError> {
     let mut stream = UnixStream::connect(socket_path)?;
-    trust_server(peer_uid(&stream)?, current_uid())?;
+    trust_server(peer_uid(&stream)?, effective_uid())?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
 
@@ -307,6 +305,20 @@ mod tests {
     }
 
     #[test]
+    fn process_start_time_is_optional_on_the_wire() {
+        let old = r#"{"cmd":"release_dgpu_process","pid":7}"#;
+        let request: IpcRequest = serde_json::from_str(old).unwrap();
+        assert_eq!(request, IpcRequest::ReleaseDgpuProcess { pid: 7, start_time: None });
+        assert_eq!(serde_json::to_string(&request).unwrap(), old);
+        let new = r#"{"cmd":"release_dgpu_process","pid":7,"start_time":99}"#;
+        let request: IpcRequest = serde_json::from_str(new).unwrap();
+        assert_eq!(request, IpcRequest::ReleaseDgpuProcess { pid: 7, start_time: Some(99) });
+        let process = r#"{"pid":7,"name":"game","vram_mb":1,"note":""}"#;
+        let process: powerchord_core::DgpuProcess = serde_json::from_str(process).unwrap();
+        assert_eq!(process.start_time, None);
+    }
+
+    #[test]
     fn snapshots_from_older_daemons_and_profiles_from_older_clients_still_parse() {
         let mut backend = MockNitro16Backend::in_memory();
         let mut old = serde_json::to_value(backend.snapshot()).unwrap();
@@ -332,7 +344,7 @@ mod tests {
         assert!(trust_server(1000, 0).is_err());
 
         let (left, _right) = UnixStream::pair().unwrap();
-        assert_eq!(peer_uid(&left).unwrap(), current_uid());
+        assert_eq!(peer_uid(&left).unwrap(), effective_uid());
     }
 
     #[test]

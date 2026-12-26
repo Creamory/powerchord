@@ -4,13 +4,16 @@
 //! Both are thin views of one [`Bridge`], so holds and profile changes are always shared.
 //! Changes require the same authorization as the Unix socket, based on the sender's UID.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use powerchord_core::{ChordId, HardwareBackend};
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 use zbus::export::futures_core::Stream;
 use zbus::fdo::{self, RequestNameFlags};
@@ -28,6 +31,12 @@ const UPOWER_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
 const HADESS: &str = "net.hadess.PowerProfiles";
 const HADESS_PATH: &str = "/net/hadess/PowerProfiles";
 const DBUS: &str = "org.freedesktop.DBus";
+
+/// How often the users behind active holds are checked again.
+const RECHECK_INTERVAL: Duration = Duration::from_secs(10);
+/// Consecutive failed lookups after which a user's holds end anyway. A restart of logind must not
+/// end them, but nobody may keep them for good by outliving it: this allows 20 to 30 seconds.
+const MAX_FAILED_CHECKS: u32 = 3;
 
 type Dict = HashMap<String, OwnedValue>;
 
@@ -67,6 +76,8 @@ struct Holds {
     table: HoldTable,
     /// Chord that was active before the first hold.
     base: Option<ChordId>,
+    /// Consecutive failed authorization checks by user.
+    failed_checks: HashMap<u32, u32>,
 }
 
 impl Holds {
@@ -119,13 +130,14 @@ impl Bridge {
         chord_to_ppd_name(chord).to_string()
     }
 
-    async fn authorize(&self, connection: &Connection, sender: &str) -> fdo::Result<()> {
+    /// Returns the sender's UID.
+    async fn authorize(&self, connection: &Connection, sender: &str) -> fdo::Result<u32> {
         let reply = connection
             .call_method(Some(DBUS), "/org/freedesktop/DBus", Some(DBUS), "GetConnectionUnixUser", &sender)
             .await;
         let uid: Option<u32> = reply.ok().and_then(|reply| reply.body().deserialize().ok());
         match uid {
-            Some(uid) if self.daemon.auth.is_authorized(uid).await => Ok(()),
+            Some(uid) if self.daemon.auth.is_authorized(uid).await => Ok(uid),
             _ => Err(fdo::Error::AccessDenied(
                 "güç profilini değiştirmek için etkin bir yerel oturum gerekir".to_string(),
             )),
@@ -155,7 +167,7 @@ impl Bridge {
         (profile, reason, application_id): (String, String, String),
         interface: &'static str,
     ) -> fdo::Result<u32> {
-        self.authorize(connection, sender).await?;
+        let uid = self.authorize(connection, sender).await?;
         let (cookie, cancelled) = {
             let mut holds = self.holds.lock().await;
             let mut backend = self.daemon.backend.lock().await;
@@ -165,7 +177,7 @@ impl Bridge {
             }
             let added = holds
                 .table
-                .add(&profile, reason, application_id, sender.to_string(), interface);
+                .add(&profile, reason, application_id, (sender.to_string(), uid), interface);
             let result = match added {
                 Ok(cookie) => match holds.apply(backend.as_mut()) {
                     Ok(()) => Ok(cookie),
@@ -220,6 +232,60 @@ impl Bridge {
             let mut backend = self.daemon.backend.lock().await;
             self.reapply(&mut holds, backend.as_mut());
         }
+        self.announce(connection).await;
+    }
+
+    /// Ends the holds of users who are no longer allowed to place them, for example because their
+    /// session is no longer in front. Nothing is locked while the sessions are looked up.
+    async fn recheck_holders(&self, connection: &Connection) {
+        let checked = self.holds.lock().await.table.holds().to_vec();
+        if checked.is_empty() {
+            return;
+        }
+        let mut lookups = JoinSet::new();
+        for uid in checked.iter().map(|hold| hold.uid).collect::<HashSet<_>>() {
+            let daemon = Arc::clone(&self.daemon);
+            lookups.spawn(async move { (uid, daemon.auth.check(uid).await) });
+        }
+        let answers = lookups.join_all().await;
+
+        let ended = {
+            let mut holds = self.holds.lock().await;
+            let mut denied = HashSet::new();
+            let mut failed_checks = HashMap::new();
+            for (uid, answer) in answers {
+                match answer {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        denied.insert(uid);
+                    }
+                    Err(_) => {
+                        let failures = holds.failed_checks.get(&uid).unwrap_or(&0) + 1;
+                        if failures >= MAX_FAILED_CHECKS {
+                            denied.insert(uid);
+                        } else {
+                            failed_checks.insert(uid, failures);
+                        }
+                    }
+                }
+            }
+            holds.failed_checks = failed_checks;
+            // Only what existed before the lookup. Newer holds were authorized just now.
+            let cookies: Vec<u32> = checked
+                .iter()
+                .filter(|hold| denied.contains(&hold.uid))
+                .map(|hold| hold.cookie)
+                .collect();
+            let ended = holds.table.revoke(&cookies);
+            if ended.is_empty() {
+                return;
+            }
+            let mut backend = self.daemon.backend.lock().await;
+            self.reapply(&mut holds, backend.as_mut());
+            ended
+        };
+        info!(count = ended.len(), "holds ended because their users may no longer change settings");
+        self.notify_released(connection, &ended).await;
         self.announce(connection).await;
     }
 
@@ -340,6 +406,9 @@ macro_rules! power_profiles_interface {
 
         #[interface(name = $name)]
         impl $type {
+            // `Bridge::announce` reports every change, on both interfaces. The generated setter
+            // repeats it on its own. zbus can only suppress that by claiming in the introspection
+            // data that there are no signals, which clients may rely on. A repeat is harmless.
             #[zbus(property)]
             async fn active_profile(&self) -> String {
                 self.0.active_profile().await
@@ -438,8 +507,17 @@ async fn watch_chord(bridge: Arc<Bridge>, connection: Connection) {
     }
 }
 
+async fn watch_holders(bridge: Arc<Bridge>, connection: Connection) {
+    let mut interval = tokio::time::interval(RECHECK_INTERVAL);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        bridge.recheck_holders(&connection).await;
+    }
+}
+
 /// Serves both names on an established connection. Fails when either name is taken.
-async fn serve(daemon: Arc<Daemon>, connection: &Connection) -> zbus::Result<()> {
+async fn serve(daemon: Arc<Daemon>, connection: &Connection) -> zbus::Result<Arc<Bridge>> {
     let profile = chord_to_ppd_name(daemon.chord.borrow().active);
     let bridge = Arc::new(Bridge {
         daemon,
@@ -462,8 +540,9 @@ async fn serve(daemon: Arc<Daemon>, connection: &Connection) -> zbus::Result<()>
         connection.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into()).await?;
     }
     tokio::spawn(watch_clients(Arc::clone(&bridge), connection.clone(), clients));
-    tokio::spawn(watch_chord(bridge, connection.clone()));
-    Ok(())
+    tokio::spawn(watch_chord(Arc::clone(&bridge), connection.clone()));
+    tokio::spawn(watch_holders(Arc::clone(&bridge), connection.clone()));
+    Ok(bridge)
 }
 
 /// Starts the bridge. Never fails the daemon: without a bus, or when another service such as
@@ -476,7 +555,7 @@ pub async fn start_dbus_bridge(daemon: Arc<Daemon>, use_session_bus: bool) -> Op
         Connection::system().await
     };
     let started = match connection {
-        Ok(connection) => serve(daemon, &connection).await.map(|()| connection),
+        Ok(connection) => serve(daemon, &connection).await.map(|_| connection),
         Err(err) => Err(err),
     };
     match started {
@@ -502,13 +581,16 @@ mod tests {
     use crate::auth::Authorizer;
     use crate::server::Limits;
     use crate::test_bus::TestBus;
+    use std::sync::atomic::Ordering;
+
     use powerchord_core::{LinuxStandardBackend, MockNitro16Backend, MockWorkload};
     use zbus::Proxy;
 
     struct Fixture {
         bus: TestBus,
         daemon: Arc<Daemon>,
-        _connection: Connection,
+        bridge: Arc<Bridge>,
+        connection: Connection,
         signals: MessageStream,
     }
 
@@ -538,8 +620,8 @@ mod tests {
                 .unwrap()
                 .build();
             let signals = MessageStream::for_match_rule(rule, &monitor, None).await.unwrap();
-            serve(Arc::clone(&daemon), &connection).await.unwrap();
-            Self { bus, daemon, _connection: connection, signals }
+            let bridge = serve(Arc::clone(&daemon), &connection).await.unwrap();
+            Self { bus, daemon, bridge, connection, signals }
         }
 
         async fn authorized() -> Self {
@@ -741,6 +823,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn holds_end_with_the_holders_session() {
+        let sessions = FakeSessions::with(&[own_uid()]);
+        let fixture = Fixture::new(sessions.clone(), own_uid() + 1).await;
+        let client = fixture.client().await;
+        let mut released = client.released().await;
+        let recheck = || fixture.bridge.recheck_holders(&fixture.connection);
+
+        let first = client.hold(PERFORMANCE).await.unwrap();
+        let second = client.hold_on(HADESS, POWER_SAVER).await.unwrap();
+        recheck().await;
+        assert_eq!(client.holds(UPOWER).await, 2);
+
+        sessions.active.lock().unwrap().clear();
+        recheck().await;
+        for cookie in [first, second] {
+            let signal = next_message(&mut released).await.unwrap().unwrap();
+            assert_eq!(signal.body().deserialize::<u32>().unwrap(), cookie);
+        }
+        assert_eq!(client.holds(UPOWER).await, 0);
+        assert_eq!(fixture.chord().await, ChordId::Medium);
+    }
+
+    #[tokio::test]
+    async fn failing_session_lookups_are_tolerated_for_a_while() {
+        let sessions = FakeSessions::with(&[own_uid()]);
+        let fixture = Fixture::new(sessions.clone(), own_uid() + 1).await;
+        let client = fixture.client().await;
+        client.hold(PERFORMANCE).await.unwrap();
+        let fail = |broken| sessions.broken.store(broken, Ordering::Relaxed);
+        let recheck = || fixture.bridge.recheck_holders(&fixture.connection);
+
+        // A success in between starts the count again.
+        for broken in [true, true, false, true, true] {
+            fail(broken);
+            recheck().await;
+            assert_eq!(client.holds(UPOWER).await, 1);
+        }
+        fail(true);
+        recheck().await;
+        assert_eq!(client.holds(UPOWER).await, 0);
+        assert_eq!(fixture.chord().await, ChordId::Medium);
+    }
+
+    #[tokio::test]
     async fn manual_change_cancels_holds_and_tells_the_holder() {
         let fixture = Fixture::authorized().await;
         let holder = fixture.client().await;
@@ -780,6 +906,31 @@ mod tests {
         fixture.daemon.tick().await;
         let value = fixture.announced(HADESS, "ActiveProfile").await;
         assert_eq!(value, OwnedValue::try_from(Value::from(PERFORMANCE)).unwrap());
+    }
+
+    #[tokio::test]
+    async fn every_change_is_announced_on_both_interfaces_in_order() {
+        let mut fixture = Fixture::authorized().await;
+        let client = fixture.client().await;
+        client.set(UPOWER, POWER_SAVER).await.unwrap();
+        client.set(UPOWER, POWER_SAVER).await.unwrap(); // not a change
+        client.set(HADESS, PERFORMANCE).await.unwrap();
+        fixture.set_chord(ChordId::Medium).await;
+
+        let mut seen = Vec::new();
+        while !seen.contains(&(HADESS.to_string(), BALANCED.to_string())) {
+            let message = next_message(&mut fixture.signals).await.unwrap().unwrap();
+            let body = message.body();
+            let (name, changed, _): (String, Dict, Vec<String>) = body.deserialize().unwrap();
+            let profile = changed["ActiveProfile"].try_clone().unwrap();
+            let entry = (name, String::try_from(profile).unwrap());
+            if !seen.contains(&entry) {
+                seen.push(entry);
+            }
+        }
+        let expected = [POWER_SAVER, PERFORMANCE, BALANCED]
+            .map(|profile| [UPOWER, HADESS].map(|name| (name.to_string(), profile.to_string())));
+        assert_eq!(seen, expected.concat());
     }
 
     #[tokio::test]
@@ -823,7 +974,7 @@ mod tests {
     async fn an_occupied_name_disables_the_bridge() {
         let fixture = Fixture::authorized().await;
         let second = fixture.bus.connect().await;
-        let result = serve(Arc::clone(&fixture.daemon), &second).await;
+        let result = serve(Arc::clone(&fixture.daemon), &second).await.map(|_| ());
         assert!(matches!(result, Err(zbus::Error::NameTaken)), "{result:?}");
     }
 }

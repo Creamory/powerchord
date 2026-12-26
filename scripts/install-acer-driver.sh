@@ -33,8 +33,7 @@ require_root
 name=powerchord-acer-wmi
 version=0.1.0
 module=powerchord_acer_wmi
-damx="damx-daemon.service"
-# root and state come from services.sh; root is empty outside the tests.
+# root, damx and state come from services.sh; root is empty outside the tests.
 # shellcheck disable=SC2154
 source_dir=$root/usr/src/$name-$version
 blacklist=$root/etc/modprobe.d/powerchord-acer.conf
@@ -54,6 +53,21 @@ is_loaded() {
 
 dkms_status() {
   dkms status -m "$name" -v "$version"
+}
+
+# Prints "kernel arch built|installed" for every build. Fails if DKMS says anything unknown about
+# this driver, because a rollback could not bring that back.
+dkms_builds() {
+  local status line
+  status=$(dkms_status) || return 1
+  while IFS= read -r line; do
+    if [[ $line =~ ^"$name"(/|,\ )"$version",\ ([^,]+),\ ([^:]+):\ (built|installed) ]]; then
+      echo "${BASH_REMATCH[2]} ${BASH_REMATCH[3]} ${BASH_REMATCH[4]}"
+    elif [[ $line == "$name"* && ! $line =~ :\ (added|broken) ]]; then
+      warn "Cannot interpret the DKMS state: $line"
+      return 1
+    fi
+  done <<<"$status"
 }
 
 unregister_driver() {
@@ -99,12 +113,14 @@ if [[ $mode == rollback ]]; then
     warn "The original driver could not be loaded. Reboot, or run $0 --rollback again."
     exit 1
   fi
-  # While PowerChord is installed it replaces DAMX as well, and uninstall.sh restores it.
-  if has_systemd; then
+  if has_systemd && is_recorded "$damx"; then
+    # Aborts if systemd gives no clear answer. Running this again continues here.
     query_unit powerchordd.service
     # load is set by query_unit.
     # shellcheck disable=SC2154
-    if [[ $load == not-found ]] && ! restore_damx; then
+    if [[ $load != not-found || -e $root/usr/bin/powerchordd || -d $state/previous ]]; then
+      echo "$damx stays off until PowerChord is uninstalled, which replaces it as well."
+    elif ! restore_damx; then
       warn "$damx could not be restored. Fix the cause and run $0 --rollback again."
       exit 1
     fi
@@ -140,6 +156,10 @@ if has_systemd; then
   plan_services "$damx"
 fi
 
+# Aborts here as well if the state is unclear.
+status=$(dkms_status)
+builds=$(dkms_builds)
+
 # $previous is the state before this run: files to bring back and flags for what was in use.
 install -d -m755 "$state"
 if [[ -d $previous ]]; then
@@ -153,8 +173,8 @@ else
   if [[ -f $blacklist ]]; then
     cp -a -- "$blacklist" "$previous.tmp/blacklist"
   fi
-  status=$(dkms_status)
-  if [[ $status == *installed* ]]; then touch "$previous.tmp/installed"; fi
+  # One line per kernel and architecture. Absent if the driver is not registered with DKMS.
+  if [[ -n $status ]]; then echo "$builds" >"$previous.tmp/builds"; fi
   if is_loaded "$module"; then touch "$previous.tmp/loaded"; fi
   if is_recorded "$damx"; then touch "$previous.tmp/damx-recorded"; fi
   sync
@@ -174,8 +194,31 @@ fi
 restore_source() {
   [[ -d $previous/source ]] || return 0
   cp -a -- "$previous/source" "$source_dir" || return 1
-  [[ -e $previous/installed ]] || return 0
-  dkms add -m "$name" -v "$version" && dkms install -m "$name" -v "$version"
+  [[ -e $previous/builds ]] || return 0
+  dkms add -m "$name" -v "$version" || return 1
+  local kernel arch result command failed=0
+  while read -r kernel arch result; do
+    [[ -n $kernel ]] || continue
+    command=install
+    [[ $result == installed ]] || command=build
+    if ! dkms "$command" -m "$name" -v "$version" -k "$kernel" -a "$arch" </dev/null; then
+      warn "The driver for kernel $kernel ($arch) could not be restored."
+      failed=1
+    fi
+  done <"$previous/builds"
+  return "$failed"
+}
+
+# The other kernels that had the driver lost it with the old version, but stay without acer_wmi.
+install_for_other_kernels() {
+  local kernel arch result
+  [[ -e $previous/builds ]] || return 0
+  while read -r kernel arch result; do
+    if [[ $result != installed || $kernel == "$(uname -r)" ]]; then continue; fi
+    if ! dkms install -m "$name" -v "$version" -k "$kernel" -a "$arch" </dev/null; then
+      warn "The driver was not installed for kernel $kernel ($arch). DKMS tries again when it boots."
+    fi
+  done <"$previous/builds"
 }
 
 restore_modules() {
@@ -244,8 +287,9 @@ if ! is_loaded "$module"; then
   warn "$module was built but did not load."
   exit 1
 fi
-# Last step: from the next boot on, the stock driver must not claim the device first.
+# From the next boot on, the stock driver must not claim the device first.
 install -Dm644 packaging/modprobe.d/powerchord-acer.conf "$blacklist"
+install_for_other_kernels
 
 trap - EXIT INT TERM HUP
 rm -rf -- "${trial:?}" "${previous:?}"

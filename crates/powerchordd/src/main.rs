@@ -5,15 +5,15 @@ mod server;
 mod socket;
 #[cfg(test)]
 mod test_bus;
+mod watchdog;
 
-use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
+use powerchord_core::process::effective_uid;
 use powerchord_core::{
     CoreError, FanRestoreOutcome, HardwareBackend, LinuxStandardBackend, MockNitro16Backend,
     PowerChordConfig,
@@ -24,6 +24,7 @@ use tracing::{error, info, warn};
 
 use crate::auth::{Authorizer, SystemSessions};
 use crate::server::{Daemon, Limits, SharedBackend};
+use crate::watchdog::{control_loop, Watchdog};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum BackendArg {
@@ -69,10 +70,6 @@ struct Args {
     restore_firmware_fans: bool,
 }
 
-fn current_uid() -> u32 {
-    fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000)
-}
-
 fn apply_request(backend: &mut dyn HardwareBackend, request: IpcRequest) -> IpcResponse {
     let result = match request {
         IpcRequest::GetSnapshot => Ok(()),
@@ -94,7 +91,9 @@ fn apply_request(backend: &mut dyn HardwareBackend, request: IpcRequest) -> IpcR
         IpcRequest::SetLcdOverdrive { enabled } => backend.set_lcd_overdrive(enabled),
         IpcRequest::SetBootSound { enabled } => backend.set_boot_sound(enabled),
         IpcRequest::SetTheme { theme } => backend.set_theme(theme),
-        IpcRequest::ReleaseDgpuProcess { pid } => backend.release_dgpu_process(pid),
+        IpcRequest::ReleaseDgpuProcess { pid, start_time } => backend
+            .confirm_dgpu_process(pid, start_time)
+            .and_then(|()| backend.release_dgpu_process(pid)),
         IpcRequest::ResetGpuClocks => backend.reset_gpu_clocks(),
         IpcRequest::SetSimHdmi { connected } => backend.set_sim_hdmi(connected),
         IpcRequest::SetSimDiscordHog { enabled } => backend.set_sim_discord_hog(enabled),
@@ -210,7 +209,7 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         .config
         .unwrap_or_else(PowerChordConfig::default_config_path);
 
-    let uid = current_uid();
+    let uid = effective_uid();
     // Before the backend, which applies the saved profile to the hardware on creation.
     // Every desktop user may connect to the root daemon; `auth` decides what they may do.
     let socket_mode = if uid == 0 { 0o666 } else { 0o600 };
@@ -272,6 +271,9 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         "powerchordd started"
     );
 
+    // Before D-Bus, which can take long to answer. The fans and the watchdog do not wait for it.
+    let mut ticker = tokio::spawn(control_loop(Arc::clone(&daemon), Watchdog::from_env()));
+
     // Keep the D-Bus connection alive for the lifetime of the daemon if enabled.
     let _dbus_conn = if !args.no_dbus && (uid == 0 || args.dbus_session) {
         dbus_bridge::start_dbus_bridge(Arc::clone(&daemon), args.dbus_session).await
@@ -281,15 +283,6 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         None
     };
-
-    let ticker_daemon = Arc::clone(&daemon);
-    let mut ticker = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-        loop {
-            interval.tick().await;
-            ticker_daemon.tick().await;
-        }
-    });
 
     let mut exit_code = ExitCode::SUCCESS;
     tokio::select! {
@@ -333,5 +326,8 @@ mod tests {
     fn the_unit_restores_fans_after_the_daemon_died() {
         let unit = include_str!("../../../packaging/systemd/powerchordd.service");
         assert!(unit.contains("\nExecStopPost=/usr/bin/powerchordd --restore-firmware-fans\n"));
+        // A stuck one is ended first. Only the main process sends the signs of life.
+        assert!(unit.contains("\nWatchdogSec=30\n"));
+        assert!(unit.contains("\nNotifyAccess=main\n"));
     }
 }
