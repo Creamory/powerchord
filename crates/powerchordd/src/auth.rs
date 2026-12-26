@@ -6,7 +6,8 @@
 //! 2. any other user needs an active local session: logind (or elogind) must report a session
 //!    of class `user` that is active, attached to a seat and not remote;
 //! 3. on systems without logind or elogind, membership in the `powerchord` group is required.
-//!    The group is not created automatically, so the default there is to deny.
+//!    The group is not created automatically, so the default there is to deny. It never counts
+//!    where logind or elogind is installed, even if that service is not working.
 //!
 //! A failed or slow lookup denies. Everyone else gets a reduced read-only snapshot.
 
@@ -24,9 +25,14 @@ use tokio::time::timeout;
 use tracing::{info, warn};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-/// Created by systemd-logind and elogind. Testing the directory instead of the bus name keeps a
-/// crashed logind or bus from being mistaken for a system without logind.
-const LOGIND_MARKER: &str = "/run/systemd/seats";
+/// Any of these means that logind is responsible: systemd is running, the service has run since
+/// boot, or systemd-logind or elogind is installed. Testing files instead of the bus name keeps a
+/// crashed, stopped or never started logind from being mistaken for a system without one.
+const LOGIND_MARKERS: [&str; 3] = [
+    "/run/systemd/system",
+    "/run/systemd/seats",
+    "/usr/share/dbus-1/system-services/org.freedesktop.login1.service",
+];
 const LOGIND: &str = "org.freedesktop.login1";
 const OPT_IN_GROUP: &str = "powerchord";
 /// Must stay below the 2 s read timeout of existing clients.
@@ -123,7 +129,8 @@ impl Authorizer {
 
 /// Production session source: logind or elogind, else the opt-in group.
 pub struct SystemSessions {
-    marker: PathBuf,
+    /// Logind is responsible when any of these exists.
+    markers: Vec<PathBuf>,
     accounts: PathBuf,
     /// `None` selects the system bus.
     bus_address: Option<String>,
@@ -132,12 +139,12 @@ pub struct SystemSessions {
 
 impl SystemSessions {
     pub fn new() -> Self {
-        Self::with(PathBuf::from(LOGIND_MARKER), PathBuf::from("/etc"), None)
+        Self::with(LOGIND_MARKERS.map(PathBuf::from).into(), PathBuf::from("/etc"), None)
     }
 
-    fn with(marker: PathBuf, accounts: PathBuf, bus_address: Option<String>) -> Self {
+    fn with(markers: Vec<PathBuf>, accounts: PathBuf, bus_address: Option<String>) -> Self {
         Self {
-            marker,
+            markers,
             accounts,
             bus_address,
             connection: Mutex::new(None),
@@ -207,7 +214,11 @@ impl SystemSessions {
 impl SessionSource for SystemSessions {
     fn may_control(&self, uid: u32) -> Lookup<'_> {
         Box::pin(async move {
-            if !self.marker.try_exists().map_err(|err| err.to_string())? {
+            let mut has_logind = false;
+            for marker in &self.markers {
+                has_logind |= marker.try_exists().map_err(|err| err.to_string())?;
+            }
+            if !has_logind {
                 return self.group_grants(uid);
             }
             let answer = self.ask_logind(uid).await;
@@ -414,7 +425,7 @@ mod tests {
         }
         connection.request_name(LOGIND).await.unwrap();
 
-        let source = SystemSessions::with("/".into(), "/nonexistent".into(), Some(bus.address()));
+        let source = SystemSessions::with(vec!["/".into()], "/nonexistent".into(), Some(bus.address()));
         let mut allowed = Vec::new();
         for uid in 1000..=1007 {
             if source.may_control(uid).await.unwrap() {
@@ -430,9 +441,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unreachable_bus_is_an_error_not_a_missing_logind() {
-        let address = Some("unix:path=/nonexistent/bus".to_string());
-        let source = SystemSessions::with("/".into(), "/etc".into(), address);
-        assert!(source.may_control(1000).await.is_err());
+    async fn the_group_counts_only_where_logind_does_not_exist() {
+        let dir = std::env::temp_dir().join(format!("powerchord-group-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("passwd"), "alice:x:1000:1000::/home/a:/bin/sh\n").unwrap();
+        fs::write(dir.join("group"), "powerchord:x:970:alice\n").unwrap();
+        let source = |markers: &[&str], address: &str| {
+            let markers = markers.iter().map(|name| dir.join(name)).collect();
+            SystemSessions::with(markers, dir.clone(), Some(address.to_string()))
+        };
+        let no_bus = "unix:path=/nonexistent/bus";
+        let markers = ["system", "seats", "login1.service"];
+        assert_eq!(source(&markers, no_bus).may_control(1000).await, Ok(true));
+        assert_eq!(source(&markers, no_bus).may_control(1001).await, Ok(false));
+
+        // The bus works, but nobody provides logind on it.
+        let bus = TestBus::start();
+        for marker in markers {
+            fs::write(dir.join(marker), "").unwrap();
+            for address in [no_bus, &bus.address()] {
+                let answer = source(&markers, address).may_control(1000).await;
+                assert!(answer.is_err(), "{marker}, {address}: {answer:?}");
+            }
+            fs::remove_file(dir.join(marker)).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
