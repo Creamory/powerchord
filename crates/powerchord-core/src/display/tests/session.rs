@@ -105,8 +105,12 @@ fn helpers_that_inherit_stdout_neither_block_nor_leak() {
         .unwrap()
         .join()
         .unwrap();
-    assert_eq!(processes_running(&marker), 0, "helper is still running");
-    assert_eq!(threads_waiting_for("pc-leak"), 0, "reader thread is still waiting");
+    // Killed processes and joined threads stay in /proc for a moment.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while processes_running(&marker) + threads_waiting_for("pc-leak") > 0 {
+        assert!(Instant::now() < deadline, "helper or reader thread is still there");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
