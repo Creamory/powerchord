@@ -11,6 +11,7 @@ pub mod fan;
 pub mod linux;
 pub mod mock;
 pub mod nvml;
+mod public_names;
 pub mod sensors;
 pub mod telemetry;
 

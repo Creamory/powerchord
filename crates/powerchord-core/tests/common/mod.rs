@@ -78,6 +78,8 @@ impl Tree {
         for (attr, value) in attrs {
             self.write(&format!("{dir}/{attr}"), &format!("{value}\n"));
         }
+        // Real drivers show up here, which is what makes their name safe to publish.
+        fs::create_dir_all(self.path(&format!("module/{driver}"))).unwrap();
         self.link(device, &format!("{dir}/device"));
         self.link(&dir, &format!("class/hwmon/hwmon{n}"));
     }

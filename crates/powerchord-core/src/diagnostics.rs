@@ -1,7 +1,7 @@
 //! One-shot, read-only sensor report that needs no daemon and is safe to share.
 //!
 //! The report is built from named fields only and contains no serial numbers, user or host names,
-//! processes or file contents beyond the sensor attributes themselves.
+//! processes. Names, paths and labels are allowlisted by `public_names`.
 
 use std::fs;
 use std::path::Path;
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::clock::{Clock, SystemClock};
 use crate::cooling::probe_fan_provider;
 use crate::sensors::{
-    mark_gpu_suspended, read_text, select_cpu_temp, select_fan, SampleScope, SensorClass,
+    is_pci_address, mark_gpu_suspended, read_text, select_cpu_temp, select_fan, SampleScope, SensorClass,
     SensorReading, SensorSample, SensorTracker,
 };
 
@@ -90,8 +90,10 @@ fn list_gpus(sysfs_root: &Path) -> Vec<GpuReport> {
         .flatten()
         .map(|entry| (entry.file_name(), entry.path()))
         .filter(|(_, dir)| read_text(&dir.join("class")).is_ok_and(|c| c.starts_with("0x03")))
-        .map(|(name, dir)| GpuReport {
-            pci_address: name.to_string_lossy().into_owned(),
+        .map(|(name, dir)| (name.to_string_lossy().into_owned(), dir))
+        .filter(|(address, _)| is_pci_address(address))
+        .map(|(pci_address, dir)| GpuReport {
+            pci_address,
             pci_vendor: read_text(&dir.join("vendor")).ok(),
             runtime_status: read_text(&dir.join("power/runtime_status")).ok(),
             boot_display: read_text(&dir.join("boot_vga")).is_ok_and(|v| v == "1"),
