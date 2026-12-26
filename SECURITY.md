@@ -16,6 +16,7 @@ The system daemon runs as root. Any local user can connect to its socket, and ev
 - Where neither logind nor elogind is installed, members of a `powerchord` group may change settings. PowerChord never creates that group, and it has no effect elsewhere.
 - The same rules apply to both D-Bus names. Profile holds end when their owner disconnects, and about 10 s after the owner loses the active session.
 - The system configuration must be a regular file of at most 1 MiB, owned by root and writable by nobody else. A link to such a file is fine. Otherwise the daemon starts with defaults, says so, saves nothing and needs a restart once the file is repaired.
+- The runtime directory must belong to the daemon's user and be writable by nobody else. The record of changed GPU limits in it, `gpu-power-limits.json`, contains the GPU's unique ID and is readable only by that user. Leave the ID out of bug reports.
 - A process is stopped only if it is the one the client was shown. This needs pidfd support, Linux 5.3 or later.
 - Clients refuse a daemon that runs neither as root nor as themselves.
 

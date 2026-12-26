@@ -44,6 +44,7 @@ Phases 6 to 9 of the [handoff](HANDOFF.md). See [what has been tested on hardwar
 - No control has been verified on physical hardware in this release.
 - GNOME has no display adapter. Refresh rates stay as they are.
 - A GPU limit left by a killed daemon, or while the GPU sleeps at shutdown, stays until the daemon runs again and the GPU wakes. Without systemd there is no record of the original.
+- The original GPU limit is restored only on the board it was read from and only if nothing else changed the limit since. Otherwise the limit stays as found.
 - Stopping a GPU process needs Linux 5.3 or later.
 - Packages exist only for Arch. Other distributions use `install.sh`. ARM is untested.
 

@@ -77,7 +77,7 @@ The watt values stored in the built-in profiles (45, 70, 90 and 140 W) belong to
 
 ### 6. Power
 - GPUs are identified by PCI address, vendor, device and subsystem, and re-checked before each driver access. `power/runtime_status` is read first. A suspended GPU is never queried.
-- Limits come from NVML or amdgpu `power1_cap` and are read again for every write. The original limit is restored on shutdown if PowerChord changed it. If the GPU sleeps then, or the daemon is killed, a record in `/run/powerchord/gpu-power-limits.json` lets the next start restore it once the GPU wakes. The record counts only for the same device while its limit still is the last value PowerChord set. A working GPU stays selected when another one appears.
+- Limits come from NVML or amdgpu `power1_cap` and are read again for every write. The original limit is restored on shutdown if PowerChord changed it. If the GPU sleeps then, or the daemon is killed, a record in `/run/powerchord/gpu-power-limits.json` lets the next start restore it once the GPU wakes. The record counts only for the same board, by NVML UUID or amdgpu `unique_id`, and only while the limit is recognizably PowerChord's: the value it set, or the nearest bound after the allowed range shrank. When in doubt nothing is written. A removable GPU without such an ID loses its record on unplug and restart. A working GPU stays selected when another one appears.
 - PowerChord sets no GPU clocks. A clock cap cannot guarantee watts and an existing lock cannot be read. `powerchord gpu-reset-clocks` clears a lock left by older versions.
 - RAPL package domains are shown, not written. EPP, boost and platform profiles do not establish a CPU watt range.
 - Battery capacity is measured, dual batteries are combined, and missing AC data is not treated as unplugged. A percentage threshold, a firmware-defined limit (Lenovo conservation, `Long_Life`) and stopped charging (`inhibit-charge`) are different things. Only exactly 80 or 100% counts as `applied`, and `observations` lists each battery.
@@ -96,6 +96,6 @@ The watt values stored in the built-in profiles (45, 70, 90 and 140 W) belong to
 - The driver in `drivers/powerchord-acer-wmi/` restored saved manual speeds on AC changes, with nothing watching the temperature. The version here does not, and returns the fans to the firmware when it is unloaded. It has been compiled, not loaded.
 
 ### 9. Automation and configuration
-- AC and workload changes switch the profile with 2 ticks to enter and 8 to leave, and respect a manual choice. An idle `ollama serve` does not count as a workload.
+- AC and workload changes switch the profile with 2 ticks to enter and 8 to leave, and respect a manual choice. An idle `ollama serve` does not count as a workload. Workloads are followed during a hold and count once it ends. One whose rule is off never displaces one whose rule is on.
 - Only the profile the user chose is saved. Automatic switches and holds are temporary. The battery rule also applies at startup. Turning a rule off ends its effect at the next tick.
 - A single bad value in `config.toml` falls back to its default and the rest is kept. Before anything is lost, the original is preserved as `config.toml.bak-N`. Saves are atomic.
