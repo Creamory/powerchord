@@ -22,7 +22,7 @@ const TMP_NAME: &str = "gpu-power-limits.json.tmp";
 const MAX_BYTES: u64 = 64 * 1024;
 
 /// Microwatts, like everything in `gpu_power`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LimitRecord {
     /// Limit in force before our first change.
     pub original: u64,
@@ -34,6 +34,9 @@ pub(crate) struct LimitRecord {
     /// Where firmware was seen to move `last_set` when the range no longer had room for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clamped: Option<u64>,
+    /// Tells this board from an identical one in the same slot, if the driver can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
 }
 
 /// The file, keyed by GPU identity.
@@ -126,12 +129,15 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
+    const RECORD: LimitRecord =
+        LimitRecord { original: 1, last_set: 5, previous: None, clamped: None, board: None };
+
     #[test]
     fn records_are_kept_per_gpu_and_the_file_goes_with_the_last_one() {
         let t = TempTree::new("ownership");
         let file = OwnershipFile::new(&t.base);
         let path = t.base.join(FILE_NAME);
-        let record = |original| LimitRecord { original, last_set: 5, previous: None, clamped: None };
+        let record = |original| LimitRecord { original, ..RECORD };
         file.update("a", Some(record(1))).unwrap();
         file.update("b", Some(record(2))).unwrap();
         file.update("a", Some(record(3))).unwrap();
@@ -155,7 +161,7 @@ mod tests {
         let file = OwnershipFile::new(&t.base);
         let path = t.base.join(FILE_NAME);
         let elsewhere = t.sys.join("planted.json");
-        let record = LimitRecord { original: 1, last_set: 5, previous: None, clamped: None };
+        let record = || Some(RECORD);
         let chmod = |path: &Path, mode| {
             fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
         };
@@ -163,13 +169,13 @@ mod tests {
             let believed = !file.load().is_empty();
             // Whatever it was gives way to a proper file.
             let _ = fs::remove_dir(&path);
-            file.update("b", Some(record)).unwrap();
+            file.update("b", record()).unwrap();
             assert!(fs::symlink_metadata(&path).unwrap().is_file(), "{case}");
             assert_eq!(file.load().contains_key("a"), believed, "{case}");
-            file.update("a", Some(record)).unwrap();
+            file.update("a", record()).unwrap();
             believed
         };
-        file.update("a", Some(record)).unwrap();
+        file.update("a", record()).unwrap();
         assert!(believed("own file"));
 
         fs::rename(&path, &elsewhere).unwrap();

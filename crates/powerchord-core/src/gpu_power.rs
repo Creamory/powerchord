@@ -9,6 +9,8 @@
 //!   on principle marks the device as unsupported.
 //! - The limit found before the first change is restored when no request is in force. Only a
 //!   limit PowerChord changed is ever restored, by this process or by the one before it.
+//! - A limit belongs to one board. An identical one in the same slot inherits nothing, and
+//!   without an identifier nothing is restored on a removable GPU that may have been exchanged.
 //! - Every write goes through one function that asks the driver for its bounds again first.
 //!
 //! Internally everything is in microwatts, the finest native unit, so no bound is widened and no
@@ -18,7 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::control::{
-    control_id, is_writable_attr, read_u64, sysfs_write, ControlRange, ControlState,
+    control_id, is_writable_attr, read_trimmed, read_u64, sysfs_write, ControlRange, ControlState,
     ControlStatus, ControlValue,
 };
 use crate::gpu::pci_dir;
@@ -102,6 +104,8 @@ impl NativeLimits {
 /// One awake device whose limit can be read and possibly written.
 pub(crate) trait PowerLimitPort {
     fn source(&self) -> &'static str;
+    /// An identifier no other board has, or `None` if the driver offers none.
+    fn board(&self) -> Result<Option<String>, PowerLimitError>;
     fn limits(&self) -> Result<NativeLimits, PowerLimitError>;
     fn set_uw(&self, microwatts: u64) -> Result<(), PowerLimitError>;
 }
@@ -114,6 +118,9 @@ pub(crate) struct NvmlPort<'a> {
 impl PowerLimitPort for NvmlPort<'_> {
     fn source(&self) -> &'static str {
         "nvml"
+    }
+    fn board(&self) -> Result<Option<String>, PowerLimitError> {
+        Ok(self.api.uuid(self.bdf))
     }
     fn limits(&self) -> Result<NativeLimits, PowerLimitError> {
         self.api.power_limits(self.bdf).map(Into::into)
@@ -130,16 +137,18 @@ impl PowerLimitPort for NvmlPort<'_> {
 /// numbering is not stable.
 pub(crate) struct HwmonPort {
     dir: PathBuf,
+    pci: PathBuf,
 }
 
 impl HwmonPort {
     pub fn find(sysfs_root: &Path, bdf: &str) -> Option<Self> {
-        let entries = fs::read_dir(pci_dir(sysfs_root, bdf).join("hwmon")).ok()?;
+        let pci = pci_dir(sysfs_root, bdf);
+        let entries = fs::read_dir(pci.join("hwmon")).ok()?;
         entries
             .flatten()
             .map(|e| e.path())
             .find(|p| p.join("power1_cap").exists())
-            .map(|dir| Self { dir })
+            .map(|dir| Self { dir, pci })
     }
 
     fn read(&self, name: &str) -> Option<u64> {
@@ -150,6 +159,12 @@ impl HwmonPort {
 impl PowerLimitPort for HwmonPort {
     fn source(&self) -> &'static str {
         "hwmon:power1_cap"
+    }
+
+    fn board(&self) -> Result<Option<String>, PowerLimitError> {
+        // Missing on older ASICs. Zero stands for unknown.
+        let id = read_trimmed(&self.pci.join("unique_id"));
+        Ok(id.filter(|id| id.chars().any(|c| c != '0')))
     }
 
     fn limits(&self) -> Result<NativeLimits, PowerLimitError> {
@@ -228,8 +243,9 @@ impl Owned {
         ours.then_some(Self { clamped, ..Self::written(record.original, value, None, range) })
     }
 
-    fn record(&self) -> LimitRecord {
+    fn record(&self, board: Option<String>) -> LimitRecord {
         LimitRecord {
+            board,
             original: self.original,
             last_set: self.value,
             previous: self.previous,
@@ -278,6 +294,10 @@ pub(crate) enum Release {
 #[derive(Debug, Default)]
 pub(crate) struct GpuPowerController {
     identity: Option<String>,
+    /// Could be exchanged for an identical one without a reboot.
+    removable: bool,
+    /// Which board `owned` and `claim` are about, as far as it can be told.
+    board: Option<String>,
     limits: Option<NativeLimits>,
     /// The device has a limit interface: bounds were read, or asking failed for another reason.
     seen: bool,
@@ -330,17 +350,54 @@ fn check_range(request_w: u16, (min, max): (u64, u64)) -> Result<u64, String> {
 
 impl GpuPowerController {
     /// Attached to a device, with what an earlier run left in `file` about it.
-    pub fn attached(identity: Option<String>, file: Option<OwnershipFile>) -> Self {
+    pub fn attached(
+        identity: Option<String>,
+        removable: bool,
+        file: Option<OwnershipFile>,
+    ) -> Self {
         let mut controller = Self::default();
         controller.claim = file
             .as_ref()
             .zip(identity.as_ref())
             .and_then(|(file, identity)| file.load().remove(identity));
-        controller.recorded = controller.claim;
+        controller.recorded = controller.claim.clone();
+        controller.board = controller.claim.as_ref().and_then(|claim| claim.board.clone());
         controller.file = file;
         controller.identity = identity;
+        controller.removable = removable;
+        // While nobody was watching it may have been exchanged as well.
+        controller.unplugged();
         controller.invalidate();
         controller
+    }
+
+    /// The device is not there any more. If it can come back as an identical one and there is no
+    /// telling them apart, its limit is given up.
+    pub fn unplugged(&mut self) {
+        if self.removable && self.board.is_none() && self.owns_limit() {
+            self.disown();
+        }
+    }
+
+    fn disown(&mut self) {
+        (self.owned, self.claim) = (None, None);
+        self.record(None);
+    }
+
+    /// Compares the board being asked with the one known so far.
+    fn identify(&mut self, board: Option<String>) -> Result<(), PowerLimitError> {
+        if self.board == board {
+            return Ok(());
+        }
+        if board.is_none() {
+            let why = "GPU'nun kimliği okunamadı; güç sınırına dokunulmadı";
+            return Err(PowerLimitError::Other(why.into()));
+        }
+        // Another one, or one that could not be told from others when its limit was set.
+        self.disown();
+        self.invalidate();
+        self.board = board;
+        Ok(())
     }
 
     pub fn identity(&self) -> Option<&str> {
@@ -556,7 +613,7 @@ impl GpuPowerController {
                 && (current != owned.original || owned.clamped.is_some());
             ours.then_some(owned)
         });
-        self.record(self.owned.map(|o| o.record()));
+        self.save();
         self.limits = Some(limits);
     }
 
@@ -566,6 +623,8 @@ impl GpuPowerController {
         settling: bool,
     ) -> Result<NativeLimits, PowerLimitError> {
         let limits = port.limits()?;
+        // After the limits, so that they cannot be those of an earlier board.
+        self.identify(port.board()?)?;
         self.learn(limits, settling);
         Ok(limits)
     }
@@ -733,14 +792,18 @@ impl GpuPowerController {
         let previous = self.owned.map(|_| before);
         let written = Owned::written(original, target, previous, range);
         if target != original {
-            self.record(Some(written.record()));
+            self.record(Some(written.record(self.board.clone())));
         }
         if let Err(err) = port.set_uw(target) {
-            self.record(self.owned.map(|o| o.record()));
+            self.save();
             return Err(self.write_refused(&err));
         }
         self.owned = Some(written);
         Ok((before, Some(target)))
+    }
+
+    fn save(&mut self) {
+        self.record(self.owned.map(|owned| owned.record(self.board.clone())));
     }
 
     /// Keeps the file in step. Without it the limit still works, but a crash forgets the original.
@@ -751,7 +814,7 @@ impl GpuPowerController {
         if self.recorded == record {
             return;
         }
-        self.record_error = file.update(identity, record).err().map(|err| {
+        self.record_error = file.update(identity, record.clone()).err().map(|err| {
             format!("GPU'nun özgün güç sınırı çökmeye karşı kaydedilemedi: {err}.")
         });
         if self.record_error.is_none() {
@@ -936,6 +999,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::testutil::TempTree;
     use std::cell::{Cell, RefCell};
+    use std::os::unix::fs::PermissionsExt;
 
     pub(crate) const NO_REQUEST: GpuPowerRequest = GpuPowerRequest {
         watts: 0,
@@ -997,6 +1061,9 @@ pub(crate) mod tests {
         fn source(&self) -> &'static str {
             "fake"
         }
+        fn board(&self) -> Result<Option<String>, PowerLimitError> {
+            Ok(None)
+        }
         fn limits(&self) -> Result<NativeLimits, PowerLimitError> {
             let seen = self.limits.get();
             match self.shrink_after_reads.get() {
@@ -1031,7 +1098,7 @@ pub(crate) mod tests {
     }
 
     fn controller() -> GpuPowerController {
-        let mut c = GpuPowerController::attached(Some("pci:test".into()), None);
+        let mut c = GpuPowerController::attached(Some("pci:test".into()), false, None);
         c.allow_probe(true);
         c
     }
@@ -1347,7 +1414,7 @@ pub(crate) mod tests {
     }
 
     fn recording(t: &TempTree) -> GpuPowerController {
-        GpuPowerController::attached(Some("pci:test".into()), Some(OwnershipFile::new(&t.base)))
+        GpuPowerController::attached(Some("pci:test".into()), false, Some(OwnershipFile::new(&t.base)))
     }
 
     #[test]
@@ -1370,6 +1437,7 @@ pub(crate) mod tests {
             // Killed right before or right after the driver took the value.
             for (in_force, expected) in [(before, 80), (after, 80), (44, 44)] {
                 fs::write(&path, record).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
                 port.update(|l| l.current_mw = Some(u32::from(in_force) * 1000));
                 recording(&t).release(&port).unwrap();
                 assert_eq!(port.current(), expected * 1000, "{before} to {after}: {in_force}");

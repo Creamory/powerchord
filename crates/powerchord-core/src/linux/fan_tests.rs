@@ -22,6 +22,9 @@ impl NvmlApi for Thermometer {
         let temp_c = Some(*self.0.lock().unwrap());
         Some(NvmlTelemetry { temp_c, ..NvmlTelemetry::default() })
     }
+    fn uuid(&self, _: &str) -> Option<String> {
+        None
+    }
     fn power_limits(&self, _: &str) -> Result<PowerLimits, PowerLimitError> {
         Err(PowerLimitError::NotSupported)
     }
