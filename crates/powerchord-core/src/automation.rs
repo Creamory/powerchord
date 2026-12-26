@@ -15,7 +15,7 @@ pub(crate) enum Rule {
 }
 
 impl Rule {
-    fn is_enabled(self, config: &AutomationConfig) -> bool {
+    pub fn is_enabled(self, config: &AutomationConfig) -> bool {
         match self {
             Self::Battery => config.auto_low_on_battery,
             Self::Gaming => config.auto_max_on_gaming,
@@ -48,8 +48,10 @@ impl ActiveRules {
 
     /// `rule` is `Gaming`, `LocalLlm` or `None` for no known workload.
     pub fn set_workload(&mut self, rule: Option<Rule>) {
-        self.workload = rule;
-        self.battery_is_newer &= rule.is_none();
+        if self.workload != rule {
+            self.workload = rule;
+            self.battery_is_newer &= rule.is_none();
+        }
     }
 
     /// The user chose a chord: no rule may override that until something changes again.

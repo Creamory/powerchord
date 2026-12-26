@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct DriverState {
     limits: BTreeMap<String, PowerLimits>,
+    /// Every board has its own, unless a test takes it away.
+    uuids: BTreeMap<String, String>,
     set_error: Option<PowerLimitError>,
     writes: Vec<(String, u32)>,
     loads: u32,
@@ -35,6 +37,7 @@ impl FakeDriver {
     fn with_gpu(self, t: &TempTree, bdf: &str, min_w: u32, max_w: u32, default_w: u32) -> Self {
         let mut s = self.0.lock().unwrap();
         s.sysfs = t.sys.clone();
+        s.uuids.insert(bdf.to_string(), format!("GPU-{bdf}"));
         s.limits.insert(
             bdf.to_string(),
             PowerLimits {
@@ -57,6 +60,15 @@ impl FakeDriver {
             s.open += 1;
             Some(Box::new(FakeNvml(driver.clone())) as Box<dyn NvmlApi>)
         })
+    }
+
+    /// Puts another board in the slot, or one without an identifier.
+    fn set_uuid(&self, bdf: &str, uuid: Option<&str>) {
+        let uuids = &mut self.0.lock().unwrap().uuids;
+        match uuid {
+            Some(uuid) => uuids.insert(bdf.to_string(), uuid.to_string()),
+            None => uuids.remove(bdf),
+        };
     }
 
     fn current_w(&self, bdf: &str) -> u32 {
@@ -90,6 +102,10 @@ impl NvmlApi for FakeNvml {
         self.touch(bdf);
         self.0 .0.lock().unwrap().polls += 1;
         Some(NvmlTelemetry { temp_c: Some(41.0), ..NvmlTelemetry::default() })
+    }
+    fn uuid(&self, bdf: &str) -> Option<String> {
+        self.touch(bdf);
+        self.0 .0.lock().unwrap().uuids.get(bdf).cloned()
     }
     fn power_limits(&self, bdf: &str) -> Result<PowerLimits, PowerLimitError> {
         self.touch(bdf);
@@ -625,7 +641,8 @@ fn releasing_a_listed_process_requires_the_same_process() {
     b.tick();
     assert!(b.confirm_dgpu_process(4_000_000, seen).is_err());
     b.confirm_dgpu_process(4_000_000, Some(900)).unwrap();
-    b.confirm_dgpu_process(4_000_000, None).unwrap();
+    // A client that cannot say which process it means.
+    assert!(b.confirm_dgpu_process(4_000_000, None).is_err());
 }
 
 #[test]
@@ -1123,6 +1140,96 @@ fn a_killed_daemon_leaves_enough_behind_to_restore_the_limit() {
     drop(b);
     assert_eq!(driver.current_w(GPU), 80);
     assert!(!record.exists());
+}
+
+#[test]
+fn an_identical_board_inherits_no_limit_across_a_restart() {
+    // (identifier when recorded, identifier found, removable) and the limit after the next run.
+    for (before, after, removable, expected) in [
+        (Some("GPU-a"), Some("GPU-a"), true, 80),
+        (Some("GPU-a"), Some("GPU-b"), false, 50),
+        (Some("GPU-a"), Some("GPU-b"), true, 50),
+        // Cannot be told apart, now or then.
+        (Some("GPU-a"), None, false, 50),
+        (None, Some("GPU-b"), false, 50),
+        (None, None, true, 50),
+        // Built in, so it is still the same one.
+        (None, None, false, 80),
+    ] {
+        let case = format!("{before:?} {after:?} {removable}");
+        let (t, pci) = nvidia_tree("e2e-twin-restart", "active");
+        write_file(&pci.join("removable"), if removable { "removable" } else { "fixed" });
+        let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+        driver.set_uuid(GPU, before);
+        let config = t.base.join("config.toml");
+        let mut b = recording(&t, &driver, &config);
+        b.set_dgpu_tgp_limit(50).unwrap();
+        std::mem::forget(b);
+        fs::remove_file(&config).unwrap();
+
+        driver.set_uuid(GPU, after);
+        drop(recording(&t, &driver, &config));
+        assert_eq!(driver.current_w(GPU), expected, "{case}");
+    }
+}
+
+#[test]
+fn an_identical_board_inherits_no_limit_while_running() {
+    for (before, after, noticed, expected) in [
+        (Some("GPU-a"), Some("GPU-a"), true, 80),
+        (Some("GPU-a"), Some("GPU-b"), true, 50),
+        // Exchanged between two looks at the bus.
+        (Some("GPU-a"), Some("GPU-b"), false, 50),
+        (None, None, true, 50),
+    ] {
+        let t = TempTree::new("e2e-twin");
+        add_nvidia(&t, "card5", OTHER, "active");
+        let driver = FakeDriver::default().with_gpu(&t, OTHER, 35, 80, 80);
+        driver.set_uuid(OTHER, before);
+        let config = t.base.join("config.toml");
+        let mut b = recording(&t, &driver, &config);
+        b.set_dgpu_tgp_limit(50).unwrap();
+        unplug(&t, "card5", OTHER);
+        if noticed {
+            b.tick();
+        }
+        driver.set_uuid(OTHER, after);
+        add_nvidia(&t, "card5", OTHER, "active");
+        if noticed {
+            b.tick();
+        }
+        b.set_dgpu_tgp_limit(0).unwrap();
+        b.tick();
+        drop(b);
+        assert_eq!(driver.current_w(OTHER), expected, "{before:?} {after:?} {noticed}");
+        assert!(!t.base.join("gpu-power-limits.json").exists());
+    }
+}
+
+#[test]
+fn amd_boards_are_told_apart_by_their_unique_id() {
+    for (before, after, expected) in [
+        ("1f2e3d4c5b6a7988", "1f2e3d4c5b6a7988", "100000000"),
+        ("1f2e3d4c5b6a7988", "8897a6b5c4d3e2f1", "50000000"),
+        // Zero is no identifier, and this GPU is removable.
+        ("0000000000000000", "0000000000000000", "50000000"),
+    ] {
+        let (t, pci, _) = amd_with_sensors("e2e-amd-twin", "active");
+        let cap = pci.join("hwmon/hwmon3/power1_cap");
+        write_file(&cap, "100000000");
+        write_file(&pci.join("hwmon/hwmon3/power1_cap_min"), "45000000");
+        write_file(&pci.join("hwmon/hwmon3/power1_cap_max"), "120000000");
+        write_file(&pci.join("unique_id"), before);
+        let config = t.base.join("config.toml");
+        let mut b = recording(&t, &FakeDriver::default(), &config);
+        b.set_dgpu_tgp_limit(50).unwrap();
+        std::mem::forget(b);
+        fs::remove_file(&config).unwrap();
+
+        write_file(&pci.join("unique_id"), after);
+        drop(recording(&t, &FakeDriver::default(), &config));
+        assert_eq!(read_trimmed(&cap).as_deref(), Some(expected), "{before} {after}");
+    }
 }
 
 #[test]

@@ -23,6 +23,9 @@ impl NvmlApi for Thermometer {
         let temp_c = Some(*self.0.lock().unwrap());
         Some(NvmlTelemetry { temp_c, ..NvmlTelemetry::default() })
     }
+    fn uuid(&self, _: &str) -> Option<String> {
+        None
+    }
     fn power_limits(&self, _: &str) -> Result<PowerLimits, PowerLimitError> {
         Err(PowerLimitError::NotSupported)
     }
@@ -169,6 +172,9 @@ impl NvmlApi for Thermometers {
         self.asked.lock().unwrap().push(bdf.to_string());
         let temp_c = self.temps.lock().unwrap().get(bdf).copied();
         Some(NvmlTelemetry { temp_c, ..NvmlTelemetry::default() })
+    }
+    fn uuid(&self, _: &str) -> Option<String> {
+        None
     }
     fn power_limits(&self, _: &str) -> Result<PowerLimits, PowerLimitError> {
         Err(PowerLimitError::NotSupported)
@@ -656,6 +662,9 @@ impl NvmlApi for Blocking {
             let _ = self.release.lock().unwrap().recv();
         }
         Some(NvmlTelemetry { temp_c: Some(50.0), ..NvmlTelemetry::default() })
+    }
+    fn uuid(&self, _: &str) -> Option<String> {
+        None
     }
     fn power_limits(&self, _: &str) -> Result<PowerLimits, PowerLimitError> {
         Err(PowerLimitError::NotSupported)

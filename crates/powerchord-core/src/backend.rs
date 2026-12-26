@@ -86,10 +86,17 @@ pub trait HardwareBackend: Send {
 
     /// Rejects a selection made from an outdated list, where `pid` may have been another process.
     /// The release that follows verifies that the listed process still is the running one.
+    /// Only simulated processes have no start time.
     fn confirm_dgpu_process(&self, pid: u32, start_time: Option<u64>) -> Result<(), CoreError> {
-        let listed = self.snapshot().telemetry.dgpu_processes;
-        if start_time.is_none() || listed.iter().any(|p| p.pid == pid && p.start_time == start_time)
-        {
+        let snapshot = self.snapshot();
+        if start_time.is_none() && !snapshot.is_mock {
+            return Err(CoreError::InvalidParameter(
+                "süreç seçimi doğrulanamıyor; PowerChord uygulamasını güncelleyip yeniden açın"
+                    .to_string(),
+            ));
+        }
+        let mut listed = snapshot.telemetry.dgpu_processes.iter();
+        if listed.any(|p| p.pid == pid && p.start_time == start_time) {
             return Ok(());
         }
         Err(CoreError::ProcessNotFound(pid))

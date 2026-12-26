@@ -73,7 +73,7 @@ impl PowerRuntime {
             selected: None,
             fan_gpu: built_in_gpu(&gpus),
             gpus,
-            gpu_power: GpuPowerController::attached(None, ownership.clone()),
+            gpu_power: GpuPowerController::attached(None, false, ownership.clone()),
             former_gpus: Vec::new(),
             ownership,
             shutdown_notes: Vec::new(),
@@ -105,7 +105,10 @@ impl PowerRuntime {
                 controller.invalidate();
                 controller
             }
-            None => GpuPowerController::attached(Some(identity), self.ownership.clone()),
+            None => {
+                let file = self.ownership.clone();
+                GpuPowerController::attached(Some(identity), gpu.removable, file)
+            }
         }
     }
 
@@ -135,7 +138,7 @@ impl PowerRuntime {
         if self.gpu_power.identity() != identity.as_deref() {
             let next = match &gpu {
                 Some(gpu) => self.controller_for(gpu),
-                None => GpuPowerController::attached(None, self.ownership.clone()),
+                None => GpuPowerController::attached(None, false, self.ownership.clone()),
             };
             let old = std::mem::replace(&mut self.gpu_power, next);
             if let Some(gpu) = self.selected.take() {
@@ -222,6 +225,7 @@ impl LinuxStandardBackend {
         let gpus_changed = ids(&gpus) != ids(&self.power.gpus);
         let found = gpus.iter().find(|g| g.selected).cloned();
         self.power.gpus = gpus;
+        self.power.forget_unidentified_boards();
 
         let removed_by_us = found.is_none()
             && self.config.allow_pcie_remove

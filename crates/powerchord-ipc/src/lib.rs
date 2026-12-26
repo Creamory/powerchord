@@ -76,7 +76,8 @@ pub enum IpcRequest {
     ReleaseDgpuProcess {
         pid: u32,
         /// [`DgpuProcess::start_time`](powerchord_core::DgpuProcess) of the process the user chose.
-        /// The daemon refuses if `pid` is another process by now. Older clients do not send it.
+        /// The daemon refuses if `pid` is another process by now, or if a real process is
+        /// named without it, as older clients do.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start_time: Option<u64>,
     },
