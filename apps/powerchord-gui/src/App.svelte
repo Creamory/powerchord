@@ -1,364 +1,509 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import {
+    readFinish,
+    rememberFinish,
+    type Appearance,
+  } from "./lib/appearance";
+  import { onMount, tick } from "svelte";
   import { api } from "./lib/api";
-  import type {
-    AutomationConfig,
-    ChordId,
-    ChordProfile,
-    FanCurve,
-    FanMode,
-    GuiStateResponse,
-    KeyboardConfig,
-    MockWorkload,
-    SystemSnapshot,
-    ThemeId,
-    UsbOffCharging,
-  } from "./lib/types";
+  import type { GuiStateResponse, SystemSnapshot, ChordId } from "./lib/types";
+  import { profiles, gpuName, power, remaining } from "./lib/display";
+  import Icon from "./lib/components/Icon.svelte";
   import OverviewTab from "./lib/components/OverviewTab.svelte";
   import PerformanceTab from "./lib/components/PerformanceTab.svelte";
   import BatteryGpuTab from "./lib/components/BatteryGpuTab.svelte";
   import DeviceKeyboardTab from "./lib/components/DeviceKeyboardTab.svelte";
-
-  type TabId = "overview" | "performance" | "battery-gpu" | "device";
-
-  const tabs: { id: TabId; label: string }[] = [
-    { id: "overview", label: "Özet" },
-    { id: "performance", label: "Performans & Fan" },
-    { id: "battery-gpu", label: "Pil & GPU Bekçisi" },
-    { id: "device", label: "Cihaz & Klavye" },
-  ];
-
-  let activeTab = $state<TabId>("overview");
-  let snapshot = $state<SystemSnapshot | null>(null);
-  let connection = $state<"daemon" | "embedded">("embedded");
-  let errorMsg = $state<string | null>(null);
-
-  function applyResponse(res: GuiStateResponse) {
-    snapshot = res.snapshot;
-    connection = res.connection;
-    errorMsg = null;
-    document.documentElement.dataset.theme = res.snapshot.config.theme;
-  }
-
-  async function runAction(promise: Promise<GuiStateResponse>) {
-    try {
-      const res = await promise;
-      applyResponse(res);
-    } catch (err) {
-      errorMsg = String(err);
-    }
-  }
-
-  function handleTabKeydown(ev: KeyboardEvent, idx: number) {
-    let nextIdx: number | null = null;
-    if (ev.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
-    else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
-    else if (ev.key === "Home") nextIdx = 0;
-    else if (ev.key === "End") nextIdx = tabs.length - 1;
-
-    if (nextIdx !== null) {
-      ev.preventDefault();
-      activeTab = tabs[nextIdx].id;
-      document.getElementById(`tab-${tabs[nextIdx].id}`)?.focus();
-    }
-  }
-
-  onMount(() => {
-    void runAction(api.getState());
-    const timer = window.setInterval(() => {
-      void api
-        .getState()
-        .then(applyResponse)
-        .catch(() => {});
-    }, 1000);
-    return () => window.clearInterval(timer);
-  });
-
-  const handleSelectChord = (chord: ChordId) => runAction(api.setChord(chord));
-  const handleSetFanMode = (mode: FanMode) => runAction(api.setFanMode(mode));
-  const handleSetTgp = (watts: number) => runAction(api.setDgpuTgpLimit(watts));
-  const handleUpdateProfile = (profile: ChordProfile) =>
-    runAction(api.updateChordProfile(profile));
-  const handleSetFanCurves = (cpu: FanCurve, gpu: FanCurve) => {
-    if (!snapshot) return;
-    void runAction(api.setFanCurves(snapshot.active_chord, cpu, gpu));
+  const tabs = {
+    overview: "Özet",
+    performance: "Performans & Fan",
+    battery: "Pil & GPU",
+    device: "Klavye & Cihaz",
   };
-  const handleSetBatteryLimit = (enabled: boolean) =>
-    runAction(api.setBatteryChargeLimit80(enabled));
-  const handleSetAutomation = (automation: AutomationConfig) =>
-    runAction(api.setAutomation(automation));
-  const handleReleaseProcess = (pid: number) =>
-    runAction(api.releaseDgpuProcess(pid));
-  const handleSetSimHdmi = (connected: boolean) =>
-    runAction(api.setSimHdmi(connected));
-  const handleSetSimDiscord = (enabled: boolean) =>
-    runAction(api.setSimDiscordHog(enabled));
-  const handleSetSimAc = (onAc: boolean) => runAction(api.setSimAcPower(onAc));
-  const handleSetSimWorkload = (workload: MockWorkload) =>
-    runAction(api.setSimWorkload(workload));
-  const handleSetKeyboard = (keyboard: KeyboardConfig) =>
-    runAction(api.setKeyboard(keyboard));
-  const handleSetUsbOffCharging = (mode: UsbOffCharging) =>
-    runAction(api.setUsbOffCharging(mode));
-  const handleSetLcdOverdrive = (enabled: boolean) =>
-    runAction(api.setLcdOverdrive(enabled));
-  const handleSetBootSound = (enabled: boolean) =>
-    runAction(api.setBootSound(enabled));
-  const handleSetTheme = (theme: ThemeId) => runAction(api.setTheme(theme));
+  const ids = Object.keys(tabs) as (keyof typeof tabs)[];
+  const modes: ChordId[] = ["low", "medium", "max-llm", "max"];
+  let tab = $state<keyof typeof tabs>("overview");
+  let snapshot = $state.raw<SystemSnapshot>();
+  let t = $derived(snapshot?.telemetry);
+  let busy = $state(false),
+    offline = $state(false),
+    error = $state(false);
+  let history = $state.raw<{ cpu: number; gpu: number | null }[]>([]);
+  let revision = 0,
+    reading = false;
+  let finish = $state(readFinish());
+  const appearance = $derived(
+    snapshot?.config.theme === "nitro-clean" ? finish : snapshot?.config.theme,
+  );
+  $effect(() => {
+    if (appearance) document.documentElement.dataset.theme = appearance;
+  });
+  function chooseAppearance(value: Appearance) {
+    if (!snapshot || locked || value === appearance) return;
+    const theme = value === "graphite" ? "nitro-clean" : value;
+    const selectFinish = () => {
+      if (value === "graphite" || value === "nitro-clean") {
+        finish = value;
+        rememberFinish(value);
+      }
+    };
+    if (theme === snapshot.config.theme) {
+      selectFinish();
+      return;
+    }
+    void write(async () => {
+      const res = await api.setTheme(theme);
+      if (res.snapshot.config.theme === theme) selectFinish();
+      return res;
+    });
+  }
+
+  function apply({ snapshot: next }: GuiStateResponse) {
+    snapshot = next;
+    offline = false;
+  }
+  async function poll() {
+    if (reading) return;
+    reading = true;
+    const before = revision;
+    try {
+      const response = await api.getState();
+      if (before !== revision || busy) return;
+      apply(response);
+      const sample = response.snapshot.telemetry;
+      history = [
+        ...history.slice(-59),
+        {
+          cpu: sample.cpu_temp_c,
+          gpu: sample.dgpu_power_state === "d3-cold" ? null : sample.gpu_temp_c,
+        },
+      ];
+    } catch {
+      if (before === revision && !busy) offline = true;
+    } finally {
+      reading = false;
+    }
+  }
+  async function write(action: () => Promise<GuiStateResponse>) {
+    if (!snapshot || busy || offline || snapshot.read_only) return;
+    const focused = document.activeElement;
+    busy = true;
+    revision++;
+    error = false;
+    try {
+      apply(await action());
+    } catch {
+      error = true;
+    } finally {
+      revision++;
+      busy = false;
+      // WebKit may drop keyboard focus while controls are disabled during an IPC write.
+      await tick();
+      if (
+        document.activeElement === document.body &&
+        focused instanceof HTMLElement &&
+        focused.isConnected
+      ) {
+        focused.focus({ preventScroll: true });
+      }
+    }
+  }
+  onMount(() => {
+    void poll();
+    const timer = setInterval(poll, 1000);
+    return () => clearInterval(timer);
+  });
+  function navigate(e: KeyboardEvent, i: number) {
+    const next: Record<string, number> = {
+      Home: 0,
+      End: 3,
+      ArrowDown: i + 1,
+      ArrowUp: i - 1,
+      ArrowRight: i + 1,
+      ArrowLeft: i - 1,
+    };
+    if (!(e.key in next)) return;
+    e.preventDefault();
+    tab = ids[(next[e.key] + ids.length) % ids.length];
+    document.getElementById(tab)?.focus();
+  }
+  let locked = $derived(busy || offline || !!snapshot?.read_only);
 </script>
 
 <div class="shell">
-  <header class="topbar">
-    <div class="brand">
-      <div class="brand-mark" aria-hidden="true">
-        <span></span><span></span><span></span>
-      </div>
-      <div>
-        <h1>PowerChord</h1>
-        <p class="device-line">
-          {snapshot ? `${snapshot.device.vendor} ${snapshot.device.model}` : "Başlatılıyor…"}
-        </p>
-      </div>
+  <header>
+    <div class="brand flex">
+      <span class="symbol" aria-hidden="true"></span>
+      <span>Power<span class="accent">Chord</span></span>
     </div>
-
-    <div class="topbar-meta">
-      <span class={["badge", connection === "daemon" ? "good" : "accent"]}>
-        {#if connection === "daemon" && snapshot}
-          {#if snapshot.is_mock}
-            Servis Bağlı (Simülasyon)
-          {:else if snapshot.read_only}
-            Servis Bağlı (Salt-Okunur)
-          {:else}
-            Servis Bağlı (Aktif)
-          {/if}
-        {:else}
-          Gömülü Simülasyon
-        {/if}
-      </span>
-      {#if snapshot}
-        <span class="badge mono">
-          {snapshot.telemetry.on_ac_power ? "AC" : "Pil"} · %{Math.round(snapshot.telemetry.battery_pct)}
-        </span>
-      {/if}
-    </div>
-  </header>
-
-  <div class="tablist" role="tablist" aria-label="PowerChord kontrol sekmeleri">
-    {#each tabs as tab, idx}
-      <button
-        type="button"
-        role="tab"
-        id={`tab-${tab.id}`}
-        aria-selected={activeTab === tab.id}
-        tabindex={activeTab === tab.id ? 0 : -1}
-        onclick={() => (activeTab = tab.id)}
-        onkeydown={(ev) => handleTabKeydown(ev, idx)}
-      >
-        {tab.label}
-      </button>
-    {/each}
-  </div>
-
-  {#if errorMsg}
-    <div class="alert-box danger" role="alert">
-      <strong>Hata:</strong> {errorMsg}
-    </div>
-  {/if}
-
-  <main class="content">
-    {#if !snapshot}
-      <div class="card loading">Simülatör durumu yükleniyor…</div>
-    {:else}
-      <div
-        role="tabpanel"
-        aria-labelledby="tab-overview"
-        hidden={activeTab !== "overview"}
-      >
-        <div class="panel-inner">
-          <OverviewTab
-            {snapshot}
-            onSelectChord={handleSelectChord}
-            onOpenBatteryTab={() => (activeTab = "battery-gpu")}
-          />
-        </div>
+    {#if snapshot}
+      <div role="tablist" aria-label="Bölümler">
+        {#each ids as id, i}
+          <button
+            {id}
+            role="tab"
+            aria-selected={id === tab}
+            tabindex={id === tab ? 0 : -1}
+            onclick={() => (tab = id)}
+            onkeydown={(e) => navigate(e, i)}
+          >
+            {tabs[id]}
+          </button>
+        {/each}
       </div>
-
-      <div
-        role="tabpanel"
-        aria-labelledby="tab-performance"
-        hidden={activeTab !== "performance"}
-      >
-        <div class="panel-inner">
-          <PerformanceTab
-            {snapshot}
-            onUpdateProfile={handleUpdateProfile}
-            onSetFanMode={handleSetFanMode}
-            onSetTgp={handleSetTgp}
-            onSetFanCurves={handleSetFanCurves}
-          />
-        </div>
-      </div>
-
-      <div
-        role="tabpanel"
-        aria-labelledby="tab-battery-gpu"
-        hidden={activeTab !== "battery-gpu"}
-      >
-        <div class="panel-inner">
-          <BatteryGpuTab
-            {snapshot}
-            onSetBatteryLimit={handleSetBatteryLimit}
-            onSetAutomation={handleSetAutomation}
-            onReleaseProcess={handleReleaseProcess}
-            onSetSimHdmi={handleSetSimHdmi}
-            onSetSimDiscord={handleSetSimDiscord}
-            onSetSimAc={handleSetSimAc}
-            onSetSimWorkload={handleSetSimWorkload}
-          />
-        </div>
-      </div>
-
-      <div
-        role="tabpanel"
-        aria-labelledby="tab-device"
-        hidden={activeTab !== "device"}
-      >
-        <div class="panel-inner">
-          <DeviceKeyboardTab
-            {snapshot}
-            onSetKeyboard={handleSetKeyboard}
-            onSetUsbOffCharging={handleSetUsbOffCharging}
-            onSetLcdOverdrive={handleSetLcdOverdrive}
-            onSetBootSound={handleSetBootSound}
-            onSetTheme={handleSetTheme}
-          />
+      <div class="identity flex">
+        <Icon name="display" size={19} />
+        <div>
+          <div
+            class="model"
+            title={snapshot.device.vendor + " " + snapshot.device.model}
+          >
+            {snapshot.device.vendor}
+            {snapshot.device.model}
+          </div>
+          <span
+            class={[
+              "status",
+              { warn: offline || snapshot.read_only || snapshot.is_mock },
+            ]}
+          >
+            {offline
+              ? "Bağlantı kesildi"
+              : snapshot.read_only
+                ? "Salt okunur"
+                : snapshot.is_mock
+                  ? "Simülasyon"
+                  : "Aktif"}
+          </span>
         </div>
       </div>
     {/if}
-  </main>
+  </header>
+  <aside>
+    {#if snapshot && t}
+      <div role="group" aria-label="Güç profili">
+        <h2>Güç profili</h2>
+        {#each modes as id}
+          <button
+            class="profile flex"
+            disabled={locked}
+            aria-pressed={snapshot.active_chord === id}
+            onclick={() => {
+              if (snapshot?.active_chord !== id)
+                void write(() => api.setChord(id));
+            }}
+          >
+            <Icon name={id === "max-llm" ? "llm" : id} size={22} />
+            <span>
+              {profiles[id]}<small>
+                {#if snapshot.capabilities.has_dgpu && snapshot.capabilities.has_dgpu_tgp_control}{snapshot
+                    .config.profiles[id].dgpu_tgp_limit_w} W{" · "}{/if}{snapshot
+                  .config.profiles[id].display_refresh_hz} Hz
+              </small>
+            </span>
+          </button>
+        {/each}
+      </div>
+      <footer>
+        <button
+          class="readout"
+          aria-label="Pil ayarlarını aç"
+          onclick={() => (tab = "battery")}
+        >
+          <span class="between">
+            <span class="flex"><Icon name="battery" />Pil</span><b>
+              %{Math.round(t.battery_pct)}
+            </b>
+          </span>
+          <span class="charge">
+            <span style:width={t.battery_pct + "%"}></span>
+          </span>
+          <span class="between">
+            <small>{t.on_ac_power ? "Güç kaynağı" : "Pilde"}</small>{remaining(
+              t,
+            )}
+          </span>
+        </button>
+        {#if snapshot.capabilities.has_dgpu}
+          <button
+            class="readout"
+            aria-label="GPU durumunu aç"
+            onclick={() => (tab = "battery")}
+          >
+            <span class="between">
+              <span class="flex"><Icon name="gpu" />GPU</span>{gpuName(
+                snapshot.device.dgpu_model,
+              ).replace("NVIDIA ", "")}
+            </span>
+            <span class="between">
+              <small>
+                {t.dgpu_power_state === "d3-cold" ? "Uykuda" : "Aktif"}
+              </small>{power(t)}
+            </span>
+          </button>
+        {/if}
+      </footer>
+    {/if}
+  </aside>
+  {#if snapshot}
+    {#key tab}
+      <div class="content" role="tabpanel" aria-labelledby={tab}>
+        {#if offline || error}<div role="alert" class="between notice">
+            {offline
+              ? "Bağlantı kesildi. Son değerler gösteriliyor."
+              : "Değişiklik uygulanamadı. Lütfen tekrar deneyin."}{#if !offline}<button
+                onclick={() => (error = false)}
+              >
+                Kapat
+              </button>{/if}
+          </div>{/if}
+        {#if tab === "overview"}
+          <OverviewTab {snapshot} {history} inspect={() => (tab = "battery")} />
+        {:else if tab === "performance"}
+          {#key snapshot.active_chord}<PerformanceTab
+              {snapshot}
+              {locked}
+              {write}
+            />{/key}
+        {:else if tab === "battery"}
+          <BatteryGpuTab {snapshot} {locked} {write} />
+        {:else}
+          <DeviceKeyboardTab
+            {snapshot}
+            {locked}
+            {write}
+            appearance={appearance ?? snapshot.config.theme}
+            {chooseAppearance}
+          />
+        {/if}
+      </div>
+    {/key}
+  {:else}<div class="content">
+      {offline
+        ? "Cihaza bağlanılamadı. Yeniden deneniyor…"
+        : "Cihaza bağlanılıyor…"}
+    </div>{/if}
 </div>
 
 <style>
   .shell {
-    max-width: 1200px;
-    margin: 0 auto;
-    padding: 18px 22px 28px;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
+    display: grid;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    grid-template-columns: clamp(210px, 20vw, 250px) minmax(0, 1fr);
+    grid-template-rows: 66px minmax(0, 1fr);
   }
-
-  .topbar {
-    display: flex;
+  header {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: clamp(210px, 20vw, 250px) 1fr auto;
     align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
+    background: var(--header, var(--nav));
+    border-bottom: 1px solid var(--line);
+    box-shadow: 0 2px 7px #0002;
+    z-index: 1;
   }
-
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
-
-  .brand-mark {
+  .symbol {
     width: 34px;
     height: 34px;
-    border-radius: 9px;
-    background: var(--bg-card);
-    border: 1px solid var(--border-subtle);
-    display: flex;
-    align-items: flex-end;
-    justify-content: center;
-    gap: 3px;
-    padding: 7px 6px;
-  }
-
-  .brand-mark span {
-    width: 4px;
-    border-radius: 2px;
     background: var(--accent);
+    mask: url("./mark.svg") center/contain no-repeat;
   }
-  .brand-mark span:nth-child(1) {
-    height: 11px;
-  }
-  .brand-mark span:nth-child(2) {
-    height: 18px;
-  }
-  .brand-mark span:nth-child(3) {
-    height: 8px;
-  }
-
-  h1 {
-    margin: 0;
-    font-size: 20px;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-    line-height: 1.2;
-  }
-
-  .device-line {
-    margin: 0;
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-
-  .topbar-meta {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .tablist {
-    display: flex;
-    gap: 4px;
-    overflow-x: auto;
-    border-bottom: 1px solid var(--border-subtle);
-    padding-bottom: 0;
-  }
-
-  .tablist [role="tab"] {
-    position: relative;
-    flex: none;
-    background: transparent;
-    border: none;
-    padding: 10px 16px 12px;
-    font-size: 13.5px;
-    font-weight: 600;
-    color: var(--text-muted);
-    white-space: nowrap;
-  }
-
-  .tablist [role="tab"]:hover {
-    color: var(--text-primary);
-  }
-
-  .tablist [role="tab"][aria-selected="true"] {
+  .accent {
     color: var(--accent);
   }
-
-  /* Border-based active tab indicator (visible in Forced Colors Mode). */
-  .tablist [role="tab"][aria-selected="true"]::after {
+  .brand {
+    font-size: 20px;
+    letter-spacing: -0.6px;
+    font-weight: 670;
+    padding-left: 20px;
+    color: var(--metal, var(--text));
+  }
+  [role="tablist"] {
+    display: flex;
+    height: 100%;
+    gap: clamp(16px, 3vw, 50px);
+    padding-left: 28px;
+  }
+  [role="tab"] {
+    color: var(--muted);
+    font-weight: 550;
+    position: relative;
+    border-radius: 0;
+    white-space: nowrap;
+    padding-inline: 3px;
+  }
+  [role="tab"]:hover:enabled {
+    color: var(--text);
+    background: transparent;
+  }
+  [role="tab"][aria-selected="true"] {
+    color: var(--text);
+  }
+  [role="tab"][aria-selected="true"]:after {
     content: "";
     position: absolute;
-    inset: auto 0 0;
-    border-block-end: 3px solid var(--accent);
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 2px;
+    background: var(--metal, var(--accent));
   }
-
-  .content {
+  [role="tab"]:focus-visible {
+    outline-offset: -3px;
+  }
+  .identity {
+    font-size: 12px;
+    margin: 0 22px;
+    color: var(--muted);
+  }
+  .model {
+    max-width: 175px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    overflow: hidden;
+    color: var(--text);
+  }
+  .status {
+    font-size: 11px;
+  }
+  .status:before {
+    content: "";
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    margin-right: 6px;
+    background: var(--good);
+  }
+  .warn:before {
+    background: var(--warn);
+  }
+  aside {
     display: flex;
     flex-direction: column;
+    justify-content: space-between;
+    min-height: 0;
+    gap: 10px;
+    background: var(--sidebar, var(--nav));
+    padding: 16px 13px;
+    border-right: 1px solid var(--line);
   }
-
-  .panel-inner {
-    padding-top: 2px;
+  aside h2 {
+    margin: 0 14px 9px;
+    color: var(--muted);
+    font-size: 13px;
   }
-
-  .loading {
-    color: var(--text-muted);
-    text-align: center;
-    padding: 36px;
+  .profile {
+    position: relative;
+    gap: 15px;
+    text-align: left;
+    width: 100%;
+    padding: 13px 14px;
+    font-weight: 570;
+    font-size: 15px;
+    border-radius: 4px;
+    margin-bottom: 3px;
+    color: var(--text);
+  }
+  .profile small {
+    margin: 1px 0 0;
+    font-weight: 440;
+    font-size: 12px;
+  }
+  .profile :global(svg),
+  .readout :global(svg) {
+    color: var(--metal, var(--accent));
+  }
+  .profile[aria-pressed="true"] {
+    background: var(--active-nav, var(--wash));
+    color: var(--accent);
+    box-shadow: inset 3px 0 var(--accent);
+  }
+  footer {
+    display: grid;
+    gap: 10px;
+  }
+  .readout {
+    display: grid;
+    width: 100%;
+    gap: 10px;
+    text-align: left;
+    padding: 13px 14px;
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+    font-size: 12px;
+  }
+  .readout .flex {
+    font-weight: 580;
+    font-size: 14px;
+  }
+  .readout small {
+    font-size: 12px;
+    margin: 0;
+  }
+  .charge {
+    height: 4px;
+    background: var(--line);
+    overflow: hidden;
+    border-radius: 2px;
+  }
+  .charge span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+  }
+  .content {
+    overflow: auto;
+    scrollbar-gutter: stable;
+    padding: 20px 30px;
+    background:
+      var(--finish, none),
+      linear-gradient(transparent, var(--bg) 255px),
+      var(--scene, none) right top/90% 440px no-repeat,
+      radial-gradient(ellipse 95% 340px at 0% -70px, var(--tint), transparent),
+      var(--bg);
+  }
+  .content > .notice {
+    margin-bottom: 12px;
+  }
+  @media (max-width: 1060px) {
+    [role="tablist"] {
+      padding-left: 16px;
+      gap: 16px;
+    }
+    [role="tab"] {
+      font-size: 13px;
+    }
+    .identity {
+      margin: 0 12px;
+      gap: 6px;
+    }
+    .model {
+      max-width: 148px;
+      font-size: 11px;
+    }
+    .content {
+      padding: 16px 20px;
+    }
+    .profile {
+      font-size: 14px;
+      gap: 10px;
+      padding-inline: 10px;
+    }
+    .readout {
+      padding: 11px;
+    }
+  }
+  @media (max-height: 675px) {
+    aside {
+      padding-block: 10px;
+    }
+    .profile {
+      padding-block: 9px;
+    }
+    .readout {
+      gap: 6px;
+    }
   }
 </style>

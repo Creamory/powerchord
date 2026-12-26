@@ -1,321 +1,414 @@
 <script lang="ts">
-  import { CHORD_META, type ChordId, type SystemSnapshot } from "../types";
-  import RingGauge from "./RingGauge.svelte";
-
-  interface Props {
+  import Rotor from "./Rotor.svelte";
+  import type { SystemSnapshot } from "../types";
+  import { gpuName, power, remaining, priorities } from "../display";
+  import Icon from "./Icon.svelte";
+  let {
+    snapshot,
+    history,
+    inspect,
+  }: {
     snapshot: SystemSnapshot;
-    onSelectChord: (chord: ChordId) => void;
-    onOpenBatteryTab: () => void;
-  }
-
-  let { snapshot, onSelectChord, onOpenBatteryTab }: Props = $props();
-
-  const chords: ChordId[] = ["low", "medium", "max", "max-llm"];
-  const t = $derived(snapshot.telemetry);
-  const activeProfile = $derived(snapshot.config.profiles[snapshot.active_chord]);
-
-  function tempTone(temp: number): "good" | "accent" | "warn" | "danger" {
-    if (temp >= 80) return "danger";
-    if (temp >= 70) return "warn";
-    if (temp >= 55) return "accent";
-    return "good";
-  }
-
-  const batteryTone = $derived<"good" | "warn" | "danger">(
-    t.battery_pct <= 20 ? "danger" : t.battery_pct <= 40 ? "warn" : "good",
+    history: { cpu: number; gpu: number | null }[];
+    inspect: () => void;
+  } = $props();
+  const t = $derived(snapshot.telemetry),
+    p = $derived(snapshot.config.profiles[snapshot.active_chord]),
+    caps = $derived(snapshot.capabilities);
+  const asleep = $derived(t.dgpu_power_state === "d3-cold");
+  const warning = $derived(t.warnings.find((w) => !/^salt[- ]okunur/i.test(w)));
+  const devices = $derived(
+    (["cpu", "gpu"] as const).map((key) => {
+      const gpu = key === "gpu",
+        sleep = gpu && asleep;
+      return {
+        key,
+        gpu,
+        sleep,
+        temp: gpu ? t.gpu_temp_c : t.cpu_temp_c,
+        usage: sleep ? 0 : Math.round(gpu ? t.gpu_usage_pct : t.cpu_usage_pct),
+      };
+    }),
   );
-  const etaText = $derived(
-    t.on_ac_power
-      ? "AC adaptörü bağlı"
-      : t.estimated_hours_remaining !== null
-        ? `~${t.estimated_hours_remaining.toFixed(1)} saat kalan`
-        : "Hesaplanıyor…",
-  );
+  function trace(key: "cpu" | "gpu") {
+    let path = "",
+      start = true;
+    history.forEach((s, i) => {
+      const value = s[key];
+      if (value === null) {
+        start = true;
+        return;
+      }
+      path +=
+        (start ? "M" : "L") +
+        (60 - history.length + i) * 5 +
+        " " +
+        Math.min(60, Math.max(0, 100 - value));
+      start = false;
+    });
+    return path;
+  }
 </script>
 
-<div class="stack">
-  <section aria-label="Hızlı güç modu seçimi">
-    <div class="grid-4">
-      {#each chords as id}
-        <button
-          type="button"
-          class={["chord-card", snapshot.active_chord === id && "selected"]}
-          aria-pressed={snapshot.active_chord === id}
-          onclick={() => onSelectChord(id)}
+<div class="overview stack">
+  <div class="page-heading">
+    <h1>Sistem özeti</h1>
+    <span class="flex muted">
+      <Icon name="performance" size={16} />Son 60 sn · Sıcaklık
+    </span>
+  </div>
+  {#if warning}<div class="notice between">
+      <span>
+        {warning.includes("bağlantısı") || warning.includes("takılı")
+          ? "Harici ekran, ekran kartını uyanık tutuyor."
+          : warning}
+      </span><button onclick={inspect}>İncele</button>
+    </div>{/if}
+  <div class={["pair", { single: !caps.has_dgpu }]}>
+    {#each devices as { key, gpu, sleep, temp, usage }}
+      {#if !gpu || caps.has_dgpu}
+        <section
+          class="box"
+          style:--tone={gpu ? "var(--other)" : "var(--accent)"}
         >
-          <div class="chord-top">
-            <span class="chord-name">{CHORD_META[id].title}</span>
-            <span class={["badge", snapshot.active_chord === id && "accent"]}>{CHORD_META[id].badge}</span>
+          <h2 class="section-title">
+            <Icon name={key} size={21} />{gpu
+              ? gpuName(snapshot.device.dgpu_model)
+              : snapshot.device.cpu_model}
+          </h2>
+          <div class="thermal">
+            <div class="dial">
+              <svg viewBox="0 0 128 128" aria-hidden="true">
+                <defs>
+                  <linearGradient id={"ring-" + key} x2="1" y2=".35">
+                    <stop stop-color="var(--accent)" /><stop
+                      offset="1"
+                      stop-color="var(--other)"
+                    />
+                  </linearGradient>
+                </defs>
+                <circle
+                  cx="64"
+                  cy="64"
+                  r="54"
+                  stroke="var(--muted)"
+                  opacity=".33"
+                  fill="none"
+                  stroke-width="2"
+                  stroke-dasharray="1 4.655"
+                />
+                <circle
+                  cx="64"
+                  cy="64"
+                  r="60"
+                  fill="none"
+                  stroke="var(--line)"
+                  stroke-width="4"
+                />
+                <circle
+                  cx="64"
+                  cy="64"
+                  r="60"
+                  fill="none"
+                  stroke={"url(#ring-" + key + ")"}
+                  stroke-width="5"
+                  stroke-dasharray={usage * 3.77 + " 378"}
+                  transform="rotate(-90 64 64)"
+                />
+              </svg>
+              <div><strong>%{usage}</strong><small>Kullanım</small></div>
+            </div>
+            <div class="trend">
+              <div class={["temperature", { hot: !sleep && temp >= 80 }]}>
+                {#if sleep}<span>Uykuda</span>{:else}{temp.toFixed(1)}<sup>
+                    °C
+                  </sup>{/if}
+              </div>
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 300 64"
+                preserveAspectRatio="none"
+              >
+                {#each [10, 35, 60] as y}<path
+                    d={"M0 " + y + "h300"}
+                    stroke="var(--line)"
+                    stroke-dasharray="3 3"
+                  />{/each}
+                <path
+                  d={trace(key)}
+                  fill="none"
+                  stroke="var(--tone)"
+                  stroke-width="1.8"
+                  vector-effect="non-scaling-stroke"
+                />
+                {#if !sleep}<circle
+                    cx="295"
+                    cy={Math.min(60, Math.max(2, 100 - temp))}
+                    r="3"
+                    fill="var(--tone)"
+                  />{/if}
+              </svg>
+            </div>
           </div>
-          <p class="chord-sub">{CHORD_META[id].subtitle}</p>
-          <div class="chord-specs mono">
-            <span>{snapshot.config.profiles[id].display_refresh_hz} Hz</span>
-            <span>{snapshot.config.profiles[id].dgpu_tgp_limit_w}W</span>
-            <span>{snapshot.config.profiles[id].cpu_boost ? "Boost+" : "Boost−"}</span>
+          <div class="details">
+            {#if gpu}
+              <div class="between">
+                <span class="muted">Güç tüketimi</span><b>
+                  {power(t)}{#if caps.has_dgpu_tgp_control}
+                    <span class="muted">/ {p.dgpu_tgp_limit_w} W</span>{/if}
+                </b>
+              </div>
+              <div class="track">
+                <div
+                  style:width={(sleep
+                    ? 0
+                    : Math.min(
+                        100,
+                        (t.dgpu_power_w / Math.max(1, p.dgpu_tgp_limit_w)) *
+                          100,
+                      )) + "%"}
+                ></div>
+              </div>
+            {:else}
+              <div class="between">
+                <span class="muted">Güç önceliği</span><b>
+                  {priorities[p.cpu_epp]}
+                </b>
+              </div>
+              <div class="between">
+                <span class="muted">Turbo Boost</span><b>
+                  {p.cpu_boost ? "Açık" : "Kapalı"}
+                </b>
+              </div>
+            {/if}
           </div>
-        </button>
-      {/each}
+          {#if !gpu || caps.has_independent_fans}
+            <div class="between fan">
+              <div class="flex">
+                <Rotor
+                  size={44}
+                  rpm={gpu ? t.gpu_fan_rpm : t.cpu_fan_rpm}
+                  pct={gpu ? t.gpu_fan_pct : t.cpu_fan_pct}
+                />{caps.has_independent_fans
+                  ? gpu
+                    ? "GPU fanı"
+                    : "CPU fanı"
+                  : "Fan"}
+              </div>
+              <div>
+                <strong>{gpu ? t.gpu_fan_rpm : t.cpu_fan_rpm}</strong>
+                <span class="muted">
+                  RPM · %{gpu ? t.gpu_fan_pct : t.cpu_fan_pct}
+                </span>
+              </div>
+            </div>
+          {/if}
+        </section>
+      {/if}
+    {/each}
+  </div>
+  <div class="strip box">
+    <div>
+      <div class="flex muted"><Icon name="battery" />Pil ve güç</div>
+      <strong>%{Math.round(t.battery_pct)}</strong> · {remaining(t)}
+      <small>
+        {t.on_ac_power
+          ? t.battery_power_w.toFixed(1) + " W · "
+          : ""}{caps.has_battery_charge_limit
+          ? "%80 sınırı " +
+            (snapshot.config.battery_charge_limit_80 ? "açık" : "kapalı")
+          : ""}
+      </small>
     </div>
-  </section>
-
-  {#if t.warnings.length > 0}
-    <div class="warnings-stack">
-      {#each t.warnings as warning}
-        <div class="alert-box" role="status">
-          <div class="alert-text">
-            <strong>Uyarı:</strong> {warning}
-          </div>
-          <button type="button" class="btn btn-sm" onclick={onOpenBatteryTab}>
-            İncele
-          </button>
-        </div>
-      {/each}
+    <div>
+      <div class="flex muted"><Icon name="display" />Dahili ekran</div>
+      <strong>{t.active_refresh_hz} Hz</strong><small>
+        Derin tasarruf {p.deep_power_save ? "açık" : "kapalı"}
+      </small>
     </div>
-  {/if}
-
-  <section class="grid-2" aria-label="Canlı donanım telemetrisi">
-    <div class="card telemetry-card">
-      <div class="telemetry-row">
-        <div>
-          <h3 class="card-title">CPU · {snapshot.device.cpu_model}</h3>
-          <div class="metric-value">{t.cpu_temp_c.toFixed(1)}°C</div>
-          <p class="muted meta-line">
-            Yük: <strong class="mono">%{Math.round(t.cpu_usage_pct)}</strong> ·
-            EPP: <span class="mono">{activeProfile.cpu_epp}</span> ·
-            Boost: {activeProfile.cpu_boost ? "Açık" : "Kapalı"}
-          </p>
-        </div>
-        <RingGauge value={t.cpu_temp_c} max={95} label="CPU" unit="°" tone={tempTone(t.cpu_temp_c)} />
-      </div>
-      <div class="progress-track">
-        <div
-          class={`progress-fill ${tempTone(t.cpu_temp_c)}`}
-          style={`width:${Math.min(100, t.cpu_usage_pct)}%`}
-        ></div>
-      </div>
-    </div>
-
-    <div class="card telemetry-card">
-      <div class="telemetry-row">
-        <div>
-          <h3 class="card-title">dGPU · {snapshot.device.dgpu_model}</h3>
-          <div class="dgpu-heading">
-            <span class="metric-value">
-              {t.dgpu_power_state === "d3-cold"
-                ? "Uykuda"
-                : `${t.gpu_temp_c.toFixed(1)}°C`}
-            </span>
-            <span
-              class={["badge", t.dgpu_power_state === "d3-cold" ? "good" : "warn"]}
-            >
-              {t.dgpu_power_state === "d3-cold"
-                ? "0W D3cold Uykuda"
-                : `D0 Aktif · ${t.dgpu_power_w.toFixed(1)}W`}
-            </span>
-          </div>
-          <p class="muted meta-line">
-            Yük: <strong class="mono">%{Math.round(t.gpu_usage_pct)}</strong> ·
-            TGP Sınırı: <span class="mono">{activeProfile.dgpu_tgp_limit_w}W</span>
-          </p>
-        </div>
-        <RingGauge value={t.gpu_temp_c} max={95} label="dGPU" unit="°" tone={tempTone(t.gpu_temp_c)} />
-      </div>
-      <div class="progress-track">
-        <div
-          class={`progress-fill ${tempTone(t.gpu_temp_c)}`}
-          style={`width:${Math.min(100, t.gpu_usage_pct)}%`}
-        ></div>
-      </div>
-    </div>
-
-    <div class="card telemetry-card">
-      <h3 class="card-title">Fan Devirleri</h3>
-      <div class="fan-grid">
-        <div class="fan-box">
-          <div class="fan-label">
-            <span>CPU Fan</span>
-            <span class="mono muted">%{t.cpu_fan_pct}</span>
-          </div>
-          <div class="metric-value">{t.cpu_fan_rpm} <span class="unit">RPM</span></div>
-          <div class="progress-track">
-            <div class="progress-fill" style={`width:${t.cpu_fan_pct}%`}></div>
-          </div>
-        </div>
-        <div class="fan-box">
-          <div class="fan-label">
-            <span>GPU Fan</span>
-            <span class="mono muted">%{t.gpu_fan_pct}</span>
-          </div>
-          <div class="metric-value">{t.gpu_fan_rpm} <span class="unit">RPM</span></div>
-          <div class="progress-track">
-            <div class="progress-fill" style={`width:${t.gpu_fan_pct}%`}></div>
-          </div>
-        </div>
-      </div>
-      <p class="muted meta-line">
-        Aktif Fan Modu:
-        <strong>
-          {activeProfile.fan_mode === "auto"
-            ? "Otomatik"
-            : activeProfile.fan_mode === "max"
-              ? "Maksimum"
-              : "Özel Eğri"}
-        </strong>
-        · Ekran: <span class="mono">{t.active_refresh_hz} Hz</span>
-      </p>
-    </div>
-
-    <div class="card telemetry-card">
-      <div class="telemetry-row">
-        <div>
-          <h3 class="card-title">Pil & Güç Tüketimi</h3>
-          <div class="dgpu-heading">
-            <span class="metric-value">%{Math.round(t.battery_pct)}</span>
-            <span class={["badge", t.on_ac_power ? "good" : "warn"]}>
-              {t.on_ac_power ? "Şarjda (AC)" : "Pilde"}
-            </span>
-          </div>
-          <p class="muted meta-line">
-            Anlık Çekim:
-            <strong class="mono">
-              {t.on_ac_power ? "0.0 W (AC)" : `${t.battery_power_w.toFixed(1)} W`}
-            </strong>
-            · {etaText}
-          </p>
-        </div>
-        <RingGauge value={t.battery_pct} max={100} label="Pil" unit="%" tone={batteryTone} />
-      </div>
-      <div class="progress-track">
-        <div class={`progress-fill ${batteryTone}`} style={`width:${t.battery_pct}%`}></div>
-      </div>
-    </div>
-  </section>
+    {#if caps.has_dgpu}
+      <button onclick={inspect}>
+        <span class="between">
+          <span class="flex muted"><Icon name="gpu" />GPU süreçleri</span><Icon
+            name="right"
+            size={16}
+          />
+        </span><strong>{t.dgpu_processes.length} uygulama</strong><small>
+          {asleep ? "Uykuda" : "Aktif"} · {power(t)}
+        </small>
+      </button>
+    {/if}
+  </div>
 </div>
 
 <style>
-  .stack {
+  .overview {
+    height: 100%;
+    grid-template-rows: auto;
+    grid-template-columns: minmax(0, 1fr);
     display: flex;
     flex-direction: column;
-    gap: 16px;
   }
-
-  .chord-card {
-    text-align: left;
-    background: var(--bg-card);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-lg);
-    padding: 15px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    transition: border-color 140ms ease, background-color 140ms ease;
-    box-shadow: var(--shadow-card);
-  }
-
-  .chord-card:hover {
-    border-color: var(--accent);
-  }
-
-  .chord-card.selected {
-    border-color: var(--accent);
-    background: linear-gradient(180deg, var(--accent-soft), var(--bg-card) 68%);
-  }
-
-  .chord-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .chord-name {
-    font-size: 15px;
-    font-weight: 700;
-  }
-
-  .chord-sub {
-    margin: 0;
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-
-  .chord-specs {
-    display: flex;
-    gap: 8px;
-    font-size: 11px;
-    color: var(--text-muted);
-    margin-top: auto;
-  }
-
-  .chord-specs span {
-    background: var(--bg-elevated);
-    padding: 2px 6px;
-    border-radius: 4px;
-    border: 1px solid var(--border-subtle);
-  }
-
-  .warnings-stack {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .alert-text {
+  .pair {
+    min-height: 368px;
     flex: 1;
   }
-
-  .telemetry-card {
+  .single {
+    grid-template-columns: 1fr;
+  }
+  section {
     display: flex;
     flex-direction: column;
-    gap: 12px;
-  }
-
-  .telemetry-row {
-    display: flex;
-    align-items: center;
     justify-content: space-between;
-    gap: 14px;
+    gap: 16px;
+    padding: 6px 0 12px;
   }
-
-  .dgpu-heading {
+  section :global(svg) {
+    color: var(--tone);
+  }
+  .thermal {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
-    gap: 10px;
+    gap: 22px;
   }
-
-  .meta-line {
-    margin: 4px 0 0;
-    font-size: 12.5px;
+  .dial {
+    width: clamp(118px, 14vw, 178px);
+    position: relative;
   }
-
-  .fan-grid {
+  .dial svg {
+    width: 100%;
+  }
+  .dial > div {
+    position: absolute;
+    inset: 0;
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 14px;
+    align-content: center;
+    text-align: center;
   }
-
-  .fan-box {
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-md);
-    padding: 12px;
+  .dial strong {
+    font-size: clamp(24px, 3vw, 38px);
+    letter-spacing: -1px;
+  }
+  .trend {
+    flex: 1;
+    min-width: 0;
+  }
+  .trend svg {
+    width: 100%;
+    height: 60px;
+  }
+  .temperature {
+    font-size: clamp(30px, 3.2vw, 46px);
+    font-weight: 550;
+    letter-spacing: -2px;
+    line-height: 1.25;
+  }
+  .hot {
+    color: var(--warn);
+  }
+  .temperature span {
+    font-size: 0.67em;
+    color: var(--tone);
+    letter-spacing: -1px;
+  }
+  sup {
+    font-weight: 450;
+    letter-spacing: 0;
+    font-size: 0.46em;
+    vertical-align: top;
+    line-height: 2;
+    color: var(--muted);
+  }
+  .details {
+    display: grid;
+    gap: 9px;
+    min-height: 50px;
+  }
+  .track {
+    height: 5px;
+    border-radius: 4px;
+    background: var(--line);
+    margin-top: 9px;
+    overflow: hidden;
+  }
+  .track div {
+    height: 100%;
+    background: var(--tone);
+    transition: width 0.25s;
+  }
+  .fan {
+    border-top: 1px solid var(--line);
+    padding-top: 18px;
+  }
+  strong {
+    font-size: 21px;
+    letter-spacing: -0.5px;
+  }
+  .strip {
     display: flex;
-    flex-direction: column;
-    gap: 6px;
+    padding: 20px 0 8px;
+    border-top: 1px solid var(--line);
   }
-
-  .fan-label {
-    display: flex;
-    justify-content: space-between;
-    font-size: 12px;
-    font-weight: 600;
-  }
-
-  .unit {
+  .strip > div,
+  .strip > button {
+    flex: 1;
+    text-align: left;
+    padding: 4px 20px;
     font-size: 13px;
-    font-weight: 500;
-    color: var(--text-muted);
+  }
+  .strip > * + * {
+    border-left: 1px solid var(--line);
+    border-radius: 0;
+  }
+  .strip strong {
+    display: inline-block;
+    margin-top: 10px;
+  }
+  @media (max-height: 740px), (max-width: 1040px) {
+    .dial {
+      width: 118px;
+    }
+    .trend svg {
+      height: 42px;
+    }
+    .thermal {
+      gap: 14px;
+    }
+    section {
+      gap: 8px;
+    }
+    .fan {
+      padding-top: 10px;
+    }
+    .strip {
+      padding-block: 10px;
+    }
+  }
+  @media (max-height: 690px) {
+    .pair {
+      min-height: 315px;
+    }
+    section {
+      gap: 10px;
+      padding-block: 14px;
+    }
+    .strip {
+      padding-block: 12px;
+    }
+    .fan {
+      padding-top: 12px;
+    }
+  }
+  @media (max-width: 1040px) {
+    section {
+      padding: 0;
+    }
+    .strip > div,
+    .strip > button {
+      padding: 4px 12px;
+    }
+    .fan strong {
+      font-size: 17px;
+    }
   }
 </style>

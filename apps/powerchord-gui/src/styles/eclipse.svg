@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="480" viewBox="0 0 960 480" preserveAspectRatio="none">
+<defs>
+ <radialGradient id="halo">
+  <stop offset=".44" stop-color="#ffb04b"/>
+  <stop offset=".51" stop-color="#ed6723" stop-opacity=".36"/>
+  <stop offset=".68" stop-color="#ad4827" stop-opacity=".21"/>
+  <stop offset="1" stop-color="#542650" stop-opacity="0"/>
+ </radialGradient>
+ <linearGradient id="limb" x2=".8" y2=".45">
+  <stop stop-color="#ff903a" stop-opacity=".08"/>
+  <stop offset=".4" stop-color="#ffd396" stop-opacity=".68"/>
+  <stop offset=".65" stop-color="#f8782d" stop-opacity=".5"/>
+  <stop offset="1" stop-color="#f8782d" stop-opacity="0"/>
+ </linearGradient>
+ <linearGradient id="shade" x2=".4" y2=".7">
+  <stop stop-color="#311f23"/><stop offset=".34" stop-color="#17131c"/><stop offset=".8" stop-color="#0c0b11"/>
+ </linearGradient>
+ <linearGradient id="edge" x2="1" y2="0">
+  <stop stop-color="#ad88ef" stop-opacity="0"/><stop offset=".7" stop-color="#dd8152" stop-opacity=".45"/><stop offset="1" stop-color="#ffb674" stop-opacity="0"/>
+ </linearGradient>
+</defs>
+<circle cx="810" cy="217" r="390" fill="url(#halo)"/>
+<circle cx="810" cy="217" r="194" fill="url(#shade)" stroke="url(#limb)" stroke-width="1.4"/>
+<path d="M130 337 608 112 714 130 960 35V480H130Z" fill="#121019" opacity=".73"/>
+<path d="M440 230 608 112 714 130 960 35 740 159Z" fill="#251c29" opacity=".7"/>
+<path d="M130 337 608 112 714 130 960 35" fill="none" stroke="url(#edge)"/>
+<path d="M260 310 790 159 960 83V480H260Z" fill="#0e0d13"/>
+<path d="M306 213 703 43M320 211 694 49M574 189 956 37" stroke="url(#edge)" opacity=".45"/>
+<g fill="#ffd2ab" opacity=".48"><circle cx="556" cy="46" r="1"/><circle cx="602" cy="62" r=".8"/><circle cx="388" cy="79" r=".8"/><circle cx="672" cy="15" r=".7"/><circle cx="512" cy="24" r=".7"/></g>
+</svg>
