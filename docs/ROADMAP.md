@@ -38,11 +38,15 @@ Unprivileged user-space workspace with zero changes to `/sys`, `/etc`, or `/usr`
 - [x] Initial hardware state sync and CLI subcommands (`battery-limit`, `rgb`, `overdrive`)
 - [x] Fake-sysfs unit tests for `AcerNitroExtension` and live read-only check confirming `powerchordd` is excluded from dGPU processes
 
-## Phase 4 — Wayland Automation & Workload Detection
-- [ ] Compositor-aware refresh rate / brightness switching (KDE, GNOME, Hyprland)
-- [ ] AC/Battery transition hooks
-- [ ] Automatic Gaming and Local LLM (`Ollama` / `llama.cpp`) workload detection
-- [ ] Deep hardware power savings (Wi-Fi, PCIe ASPM, audio PM)
+## Phase 4 — Wayland Automation & Workload Detection (Completed)
+- [x] Phase 3 transition fixes (`apply_active_profile` syncs `fan_mode` and `lcd_override`, applies initial profile on live startup, adds `Quiet` / `BalancedPerformance` with firmware battery-mode fallback)
+- [x] Multi-desktop Wayland/X11 `DisplayManager` (`kscreen-doctor -j`, `hyprctl -j monitors`, `swaymsg`, `xrandr`) targeting internal panels only (`eDP-*`/`LVDS-*`/`DSI-*`) with closest fractional Hz matching
+- [x] User-session sync in `powerchord-gui` (real daemon only) + CLI `powerchord display status` & `powerchord session-agent`
+- [x] Optional per-chord backlight brightness control (`amdgpu_bl*` -> `intel_backlight` -> `nvidia_wmi_ec_backlight`, default `None`) + GUI toggle/slider with drag guard
+- [x] Real hardware automation engine: AC/Battery chord memory, VRAM-guarded LLM detection (ignores idle `ollama serve`), Gaming detection, 2-tick enter / 8-tick exit hysteresis, manual override respect
+- [x] `wlan0` Wi-Fi deep power saving (`iw dev <iface> set power_save <on|off>`) alongside PCIe ASPM & audio PM
+- [x] Preserved user-verified `drivers/powerchord-acer-wmi/dkms.conf` and `packaging/modprobe.d/powerchord-acer.conf` updates
+- [x] Unit tests (`fan_speed` `"0,0"` reset, `kscreen-doctor -j`, Hyprland parser, backlight conversion, AC/Battery + VRAM-guarded LLM automation) and live read-only `powerchord display status` check
 
 ## Phase 5 — Multi-Vendor Detection & Packaging
 - [ ] Dynamic `DeviceCapabilities` probing for ASUS, Lenovo, MSI, and generic laptops

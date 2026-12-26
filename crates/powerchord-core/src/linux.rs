@@ -2,12 +2,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::acer::{AcerNitroExtension, VendorExtension};
 use crate::backend::{CoreError, HardwareBackend};
 use crate::chord::{ChordId, ChordProfile, CpuEpp, DgpuPolicy, FanMode, PlatformProfile};
 use crate::config::{AutomationConfig, KeyboardConfig, PowerChordConfig, ThemeId, UsbOffCharging};
 use crate::device::{DeviceCapabilities, DeviceInfo};
+use crate::display::is_internal_panel_name;
 use crate::fan::{FanCurve, FanCurveState};
 use crate::mock::{MAX_USER_TGP_W, MIN_USER_TGP_W};
 use crate::nvml::{NvmlClient, NvmlTelemetry};
@@ -27,6 +29,48 @@ const NON_RELEASABLE_PROCESS_NAMES: &[&str] = &[
     "powerchordd",
     "powerchord-gui",
 ];
+
+const LLM_PROCESS_NAMES: &[&str] = &[
+    "ollama",
+    "ollama_llama_server",
+    "llama-server",
+    "llama-cli",
+    "vllm",
+    "koboldcpp",
+    "lmstudio",
+    "mistralrs",
+    "tabby",
+];
+
+const LLM_INFERENCE_CHILD_NAMES: &[&str] = &["ollama_llama_server", "llama-server", "llama-cli"];
+
+const GAME_HELPER_NAMES: &[&str] = &["gamemoded", "gamescope"];
+
+const NON_GAME_DGPU_NAMES: &[&str] = &[
+    "xorg",
+    "xwayland",
+    "kwin_wayland",
+    "gnome-shell",
+    "hyprland",
+    "sway",
+    "discord",
+    "firefox",
+    "chromium",
+    "brave",
+    "chrome",
+    "steamwebhelper",
+    "powerchordd",
+    "powerchord-gui",
+    "nvidia-powerd",
+    "systemd",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectedWorkload {
+    None,
+    Gaming,
+    LocalLlm,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct CpuStatTotals {
@@ -66,6 +110,13 @@ pub struct LinuxStandardBackend {
     gpu_curve_state: FanCurveState,
     vendor: Option<Box<dyn VendorExtension>>,
     telemetry: TelemetrySnapshot,
+    prev_on_ac: Option<bool>,
+    chord_before_battery: Option<ChordId>,
+    chord_before_workload: Option<ChordId>,
+    detected_workload_kind: DetectedWorkload,
+    detected_workload_ticks: u32,
+    idle_workload_ticks: u32,
+    manual_override: bool,
     last_note: Option<String>,
     tick_count: u64,
 }
@@ -149,12 +200,23 @@ impl LinuxStandardBackend {
             gpu_curve_state: FanCurveState::new(),
             vendor,
             telemetry: initial_telemetry,
+            prev_on_ac: None,
+            chord_before_battery: None,
+            chord_before_workload: None,
+            detected_workload_kind: DetectedWorkload::None,
+            detected_workload_ticks: 0,
+            idle_workload_ticks: 0,
+            manual_override: false,
             last_note: None,
             tick_count: 0,
         };
 
         backend.prev_cpu_stat = read_cpu_stat(&backend.proc_root);
         backend.refresh_telemetry();
+        backend.prev_on_ac = Some(backend.telemetry.on_ac_power);
+        if !backend.read_only {
+            backend.apply_active_profile();
+        }
         backend
     }
 
@@ -386,14 +448,27 @@ impl LinuxStandardBackend {
         if !target_path.exists() {
             return;
         }
-        let desired = profile.to_string();
-        if let Some(choices_raw) = read_trimmed(&choices_path) {
-            let choices: Vec<&str> = choices_raw.split_whitespace().collect();
-            if !choices.is_empty() && !choices.contains(&desired.as_str()) {
+        let choices: Vec<String> = read_trimmed(&choices_path)
+            .map(|raw| raw.split_whitespace().map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+
+        // Fallback chain handles firmware restrictions (e.g. battery mode rejecting `performance`).
+        let candidates: &[&str] = match profile {
+            PlatformProfile::Performance => &["performance", "balanced-performance", "balanced", "quiet", "low-power"],
+            PlatformProfile::BalancedPerformance => &["balanced-performance", "balanced", "performance", "quiet", "low-power"],
+            PlatformProfile::Balanced => &["balanced", "quiet", "balanced-performance", "low-power"],
+            PlatformProfile::Quiet => &["quiet", "low-power", "balanced"],
+            PlatformProfile::LowPower => &["low-power", "quiet", "balanced"],
+        };
+
+        for candidate in candidates {
+            if !choices.is_empty() && !choices.iter().any(|c| c == candidate) {
+                continue;
+            }
+            if fs::write(&target_path, format!("{candidate}\n")).is_ok() {
                 return;
             }
         }
-        self.write_sysfs_best_effort(&target_path, &desired);
     }
 
     fn apply_deep_power_save(&self, enabled: bool) {
@@ -428,6 +503,30 @@ impl LinuxStandardBackend {
             .sysfs_root
             .join("module/snd_hda_intel/parameters/power_save");
         self.write_sysfs_best_effort(&snd_path, if enabled { "1" } else { "0" });
+
+        // Wi-Fi power saving via `iw` only when operating on live `/sys`.
+        if self.sysfs_root == Path::new("/sys") {
+            let mode = if enabled { "on" } else { "off" };
+            for iface in discover_wireless_interfaces(&self.sysfs_root) {
+                let _ = Command::new("iw")
+                    .args(["dev", &iface, "set", "power_save", mode])
+                    .output();
+            }
+        }
+    }
+
+    fn apply_backlight_pct(&self, pct: u8) {
+        if self.read_only {
+            return;
+        }
+        let Some(bl_dir) = find_backlight_dir(&self.sysfs_root) else {
+            return;
+        };
+        let Some(max_raw) = read_u64(&bl_dir.join("max_brightness")).filter(|&v| v > 0) else {
+            return;
+        };
+        let raw = pct_to_raw_backlight(pct, max_raw);
+        self.write_sysfs_best_effort(&bl_dir.join("brightness"), &raw.to_string());
     }
 
     fn apply_dgpu_policy(&mut self, profile: &ChordProfile) {
@@ -494,6 +593,7 @@ impl LinuxStandardBackend {
 
     fn apply_active_profile(&mut self) {
         let profile = self.config.active_profile().clone();
+        self.config.lcd_overdrive = profile.lcd_overdrive;
         if self.read_only {
             self.last_note = Some(
                 "Salt-okunur mod aktif: profil bellekte güncellendi, /sys yazımı yapılmadı"
@@ -506,6 +606,146 @@ impl LinuxStandardBackend {
         self.apply_platform_profile(profile.platform_profile);
         self.apply_deep_power_save(profile.deep_power_save);
         self.apply_dgpu_policy(&profile);
+        if let Some(ref mut ext) = self.vendor {
+            let _ = ext.set_fan_mode(profile.fan_mode, self.read_only);
+            let _ = ext.set_lcd_overdrive(profile.lcd_overdrive, self.read_only);
+        }
+        if let Some(pct) = profile.brightness_pct {
+            self.apply_backlight_pct(pct);
+        }
+    }
+
+    fn switch_chord_internal(&mut self, chord: ChordId, is_manual: bool) {
+        self.config.active_chord = chord;
+        self.cpu_curve_state.reset();
+        self.gpu_curve_state.reset();
+        if is_manual && self.detected_workload_kind != DetectedWorkload::None {
+            self.manual_override = true;
+        }
+        self.persist_config();
+        self.apply_active_profile();
+        self.refresh_telemetry();
+    }
+
+    fn detect_active_workload(&self) -> DetectedWorkload {
+        let proc_names = scan_proc_comm_names(&self.proc_root);
+
+        // 1. LLM check (VRAM-guarded so idle `ollama serve` does NOT trigger `MaxLlm`).
+        let llm_present = proc_names
+            .iter()
+            .any(|n| LLM_PROCESS_NAMES.iter().any(|p| n == *p || n.starts_with(p)));
+        if llm_present {
+            let inference_child = proc_names
+                .iter()
+                .any(|n| LLM_INFERENCE_CHILD_NAMES.iter().any(|p| n == *p || n.starts_with(p)));
+            let llm_vram_active = self.telemetry.dgpu_processes.iter().any(|p| {
+                let lower = p.name.to_ascii_lowercase();
+                LLM_PROCESS_NAMES
+                    .iter()
+                    .any(|m| lower == *m || lower.starts_with(m))
+                    && p.vram_mb >= 256
+            });
+            if llm_vram_active || inference_child || self.telemetry.cpu_usage_pct >= 45.0 {
+                return DetectedWorkload::LocalLlm;
+            }
+        }
+
+        // 2. Gaming check (when LLM is not active).
+        let game_helper = proc_names
+            .iter()
+            .any(|n| GAME_HELPER_NAMES.iter().any(|g| n == *g || n.starts_with(g)));
+        let heavy_3d_app = self.telemetry.dgpu_processes.iter().any(|p| {
+            let lower = p.name.to_ascii_lowercase();
+            let ignored = NON_GAME_DGPU_NAMES
+                .iter()
+                .any(|b| lower == *b || lower.starts_with(b));
+            !ignored && p.vram_mb >= 512
+        });
+        if game_helper || heavy_3d_app {
+            return DetectedWorkload::Gaming;
+        }
+
+        DetectedWorkload::None
+    }
+
+    fn run_automation(&mut self) {
+        let auto = self.config.automation.clone();
+        let on_ac = self.telemetry.on_ac_power;
+
+        // AC <-> Battery transition with remembered chord.
+        if let Some(prev_ac) = self.prev_on_ac {
+            if prev_ac && !on_ac && auto.auto_low_on_battery {
+                if self.config.active_chord != ChordId::Low {
+                    self.chord_before_battery = Some(self.config.active_chord);
+                }
+                self.switch_chord_internal(ChordId::Low, false);
+            } else if !prev_ac && on_ac && auto.auto_low_on_battery {
+                if self.config.active_chord == ChordId::Low {
+                    let restore = self.chord_before_battery.take().unwrap_or(ChordId::Medium);
+                    self.switch_chord_internal(restore, false);
+                } else {
+                    self.chord_before_battery = None;
+                }
+            }
+        }
+        self.prev_on_ac = Some(on_ac);
+
+        // Workload detection with 2-tick enter / 8-tick exit hysteresis & manual override respect.
+        let detected = self.detect_active_workload();
+        match detected {
+            DetectedWorkload::None => {
+                self.detected_workload_ticks = 0;
+                if self.detected_workload_kind != DetectedWorkload::None {
+                    self.idle_workload_ticks += 1;
+                    if self.idle_workload_ticks >= 8 {
+                        let base = self.chord_before_workload.take();
+                        self.detected_workload_kind = DetectedWorkload::None;
+                        self.idle_workload_ticks = 0;
+                        let was_manual = self.manual_override;
+                        self.manual_override = false;
+                        if !was_manual {
+                            let target = if !on_ac && auto.auto_low_on_battery {
+                                ChordId::Low
+                            } else {
+                                base.unwrap_or(ChordId::Medium)
+                            };
+                            if self.config.active_chord != target {
+                                self.switch_chord_internal(target, false);
+                            }
+                        }
+                    }
+                }
+            }
+            kind => {
+                self.idle_workload_ticks = 0;
+                let enabled = match kind {
+                    DetectedWorkload::LocalLlm => auto.auto_max_llm_on_llm,
+                    DetectedWorkload::Gaming => auto.auto_max_on_gaming,
+                    DetectedWorkload::None => false,
+                };
+                if !enabled {
+                    return;
+                }
+                if self.detected_workload_kind != kind {
+                    self.detected_workload_ticks += 1;
+                    if self.detected_workload_ticks >= 2 {
+                        let target_chord = match kind {
+                            DetectedWorkload::LocalLlm => ChordId::MaxLlm,
+                            DetectedWorkload::Gaming => ChordId::Max,
+                            DetectedWorkload::None => self.config.active_chord,
+                        };
+                        if self.detected_workload_kind == DetectedWorkload::None {
+                            self.chord_before_workload = Some(self.config.active_chord);
+                        }
+                        self.detected_workload_kind = kind;
+                        self.detected_workload_ticks = 0;
+                        if !self.manual_override && self.config.active_chord != target_chord {
+                            self.switch_chord_internal(target_chord, false);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn refresh_telemetry(&mut self) {
@@ -713,12 +953,18 @@ fn discover_hardware(sysfs_root: &Path, proc_root: &Path) -> DiscoveredHardware 
     });
 
     let mut dgpu_wired_outputs = Vec::new();
-    if let Some(ref card_name) = dgpu_card_name {
-        let prefix = format!("{card_name}-");
-        if let Ok(entries) = fs::read_dir(sysfs_root.join("class/drm")) {
-            for entry in entries.flatten() {
-                let fname = entry.file_name().to_string_lossy().into_owned();
-                if let Some(conn) = fname.strip_prefix(&prefix) {
+    let mut has_internal_panel = false;
+    if let Ok(entries) = fs::read_dir(sysfs_root.join("class/drm")) {
+        let dgpu_prefix = dgpu_card_name.as_ref().map(|c| format!("{c}-"));
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if let Some((_, conn)) = fname.split_once('-') {
+                if is_internal_panel_name(conn) {
+                    has_internal_panel = true;
+                }
+            }
+            if let Some(ref prefix) = dgpu_prefix {
+                if let Some(conn) = fname.strip_prefix(prefix) {
                     dgpu_wired_outputs.push(conn.to_string());
                 }
             }
@@ -753,12 +999,74 @@ fn discover_hardware(sysfs_root: &Path, proc_root: &Path) -> DiscoveredHardware 
             has_usb_off_charging: false,
             has_lcd_overdrive: false,
             has_boot_sound: false,
-            has_display_hz_control: false,
+            has_display_hz_control: has_internal_panel,
         },
         dgpu_bdf,
         dgpu_audio_bdf,
         dgpu_card_name,
     }
+}
+
+fn discover_wireless_interfaces(sysfs_root: &Path) -> Vec<String> {
+    let net_dir = sysfs_root.join("class/net");
+    let Ok(entries) = fs::read_dir(net_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            e.path().join("wireless").is_dir().then_some(name)
+        })
+        .collect()
+}
+
+fn find_backlight_dir(sysfs_root: &Path) -> Option<PathBuf> {
+    let bl_root = sysfs_root.join("class/backlight");
+    let entries: Vec<PathBuf> = fs::read_dir(bl_root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    // Priority: amdgpu_bl* -> intel_backlight -> nvidia_wmi_ec_backlight -> any
+    for matcher in [
+        |n: &str| n.starts_with("amdgpu_bl"),
+        |n: &str| n == "intel_backlight",
+        |n: &str| n == "nvidia_wmi_ec_backlight",
+        |_: &str| true,
+    ] {
+        if let Some(found) = entries.iter().find(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(matcher)
+        }) {
+            return Some(found.clone());
+        }
+    }
+    None
+}
+
+/// Converts a clamped percentage (`5..=100`) to a raw backlight sysfs value.
+pub fn pct_to_raw_backlight(pct: u8, max_brightness: u64) -> u64 {
+    let clamped = pct.clamp(5, 100) as f64;
+    ((clamped / 100.0) * max_brightness as f64).round() as u64
+}
+
+fn scan_proc_comm_names(proc_root: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let pid_str = entry.file_name().to_string_lossy().into_owned();
+        if pid_str.parse::<u32>().is_err() {
+            continue;
+        }
+        if let Some(comm) = read_trimmed(&entry.path().join("comm")) {
+            names.push(comm.to_ascii_lowercase());
+        }
+    }
+    names
 }
 
 fn is_releasable_process(name: &str) -> bool {
@@ -1007,6 +1315,7 @@ impl HardwareBackend for LinuxStandardBackend {
     fn tick(&mut self) {
         self.tick_count += 1;
         self.refresh_telemetry();
+        self.run_automation();
         let active_profile = self.config.active_profile().clone();
         if active_profile.fan_mode == FanMode::Custom && self.vendor.is_some() {
             let cpu_pct = self
@@ -1022,12 +1331,7 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_chord(&mut self, chord: ChordId) -> Result<(), CoreError> {
-        self.config.active_chord = chord;
-        self.cpu_curve_state.reset();
-        self.gpu_curve_state.reset();
-        self.persist_config();
-        self.apply_active_profile();
-        self.refresh_telemetry();
+        self.switch_chord_internal(chord, true);
         Ok(())
     }
 
@@ -1404,6 +1708,99 @@ mod tests {
         let procs = backend.scan_proc_nvidia_processes();
         assert!(!procs.iter().any(|p| p.pid == self_pid));
         assert!(procs.iter().any(|p| p.pid == 42424 && p.releasable));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn switching_from_max_llm_to_low_resets_fan_to_auto_and_disables_overdrive() {
+        let (base, sysfs, procfs) = make_temp_roots("fan-reset");
+        let sense = sysfs.join("devices/platform/acer-wmi/nitro_sense");
+        write_file(&sense.join("fan_speed"), "0,0");
+        write_file(&sense.join("lcd_override"), "1");
+        write_file(&sense.join("battery_limiter"), "1");
+        write_file(&sysfs.join("class/hwmon/hwmon1/name"), "k10temp\n");
+        write_file(&sysfs.join("class/hwmon/hwmon1/temp1_input"), "62000\n");
+
+        let mut backend = LinuxStandardBackend::with_roots(sysfs, procfs, None, false, false);
+        backend.set_chord(ChordId::MaxLlm).unwrap();
+        backend.tick();
+        assert_ne!(read_trimmed(&sense.join("fan_speed")).as_deref(), Some("0,0"));
+
+        backend.set_chord(ChordId::Low).unwrap();
+        assert_eq!(read_trimmed(&sense.join("fan_speed")).as_deref(), Some("0,0"));
+        assert_eq!(read_trimmed(&sense.join("lcd_override")).as_deref(), Some("0"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn backlight_conversion_and_write_works_for_amdgpu_bl1() {
+        assert_eq!(pct_to_raw_backlight(5, 65535), 3277);
+        assert_eq!(pct_to_raw_backlight(50, 65535), 32768);
+        assert_eq!(pct_to_raw_backlight(100, 65535), 65535);
+        assert_eq!(pct_to_raw_backlight(0, 65535), 3277); // clamped to 5%
+
+        let (base, sysfs, procfs) = make_temp_roots("backlight");
+        let bl = sysfs.join("class/backlight/amdgpu_bl1");
+        write_file(&bl.join("max_brightness"), "65535\n");
+        write_file(&bl.join("brightness"), "19661\n");
+
+        let backend = LinuxStandardBackend::with_roots(sysfs, procfs, None, false, false);
+        backend.apply_backlight_pct(50);
+        assert_eq!(read_trimmed(&bl.join("brightness")).as_deref(), Some("32768"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn automation_ac_battery_memory_and_vram_guarded_llm_hysteresis() {
+        let (base, sysfs, procfs) = make_temp_roots("auto");
+        let ac = sysfs.join("class/power_supply/ACAD");
+        write_file(&ac.join("type"), "Mains\n");
+        write_file(&ac.join("online"), "1\n");
+
+        let mut backend = LinuxStandardBackend::with_roots(sysfs.clone(), procfs.clone(), None, true, false);
+        backend.set_chord(ChordId::Medium).unwrap();
+
+        // Unplug AC -> switch to Low and remember Medium.
+        write_file(&ac.join("online"), "0\n");
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Low);
+
+        // Re-plug AC -> restore Medium.
+        write_file(&ac.join("online"), "1\n");
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Medium);
+
+        // Idle `ollama serve` with NO inference child and low CPU must NOT trigger MaxLlm.
+        let ollama_dir = procfs.join("5001");
+        write_file(&ollama_dir.join("comm"), "ollama\n");
+        for _ in 0..4 {
+            backend.tick();
+        }
+        assert_eq!(backend.snapshot().active_chord, ChordId::Medium);
+
+        // Spawn `ollama_llama_server` inference child -> triggers MaxLlm after 2 ticks.
+        let inf_dir = procfs.join("5002");
+        write_file(&inf_dir.join("comm"), "ollama_llama_server\n");
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Medium);
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::MaxLlm);
+
+        // Manual override during active workload is respected.
+        backend.set_chord(ChordId::Medium).unwrap();
+        backend.tick();
+        assert_eq!(backend.snapshot().active_chord, ChordId::Medium);
+
+        // Remove inference child; after 8 idle ticks override clears cleanly.
+        let _ = fs::remove_dir_all(&inf_dir);
+        for _ in 0..8 {
+            backend.tick();
+        }
+        assert_eq!(backend.detected_workload_kind, DetectedWorkload::None);
+        assert!(!backend.manual_override);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1,6 +1,11 @@
 export type ChordId = "low" | "medium" | "max" | "max-llm";
 export type CpuEpp = "power" | "balance_power" | "balance_performance" | "performance";
-export type PlatformProfile = "low-power" | "balanced" | "performance";
+export type PlatformProfile =
+  | "low-power"
+  | "quiet"
+  | "balanced"
+  | "balanced-performance"
+  | "performance";
 export type DgpuPolicy = "sleep" | "on-demand" | "active";
 export type FanMode = "auto" | "max" | "custom";
 export type DgpuPowerState = "d3-cold" | "d0-active";
@@ -52,6 +57,7 @@ export interface ChordProfile {
   dgpu_policy: DgpuPolicy;
   dgpu_tgp_limit_w: number;
   display_refresh_hz: number;
+  brightness_pct: number | null;
   deep_power_save: boolean;
   lcd_overdrive: boolean;
   fan_mode: FanMode;

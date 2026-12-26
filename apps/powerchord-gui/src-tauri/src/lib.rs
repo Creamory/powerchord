@@ -1,11 +1,12 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use powerchord_core::{
-    AutomationConfig, ChordId, ChordProfile, FanCurve, FanMode, HardwareBackend, KeyboardConfig,
-    MockNitro16Backend, MockWorkload, PowerChordConfig, SystemSnapshot, ThemeId, UsbOffCharging,
+    AutomationConfig, ChordId, ChordProfile, DisplayManager, FanCurve, FanMode, HardwareBackend,
+    KeyboardConfig, MockNitro16Backend, MockWorkload, PowerChordConfig, SystemSnapshot, ThemeId,
+    UsbOffCharging,
 };
 use powerchord_ipc::{resolve_client_socket_path, send_request, IpcRequest, IpcResponse};
 use serde::Serialize;
@@ -26,6 +27,7 @@ pub struct AppState {
     window_open: Arc<AtomicBool>,
     daemon_connected: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
+    last_applied_hz: Arc<AtomicU16>,
 }
 
 impl AppState {
@@ -35,6 +37,7 @@ impl AppState {
         let window_open = Arc::new(AtomicBool::new(true));
         let daemon_connected = Arc::new(AtomicBool::new(false));
         let quitting = Arc::new(AtomicBool::new(false));
+        let last_applied_hz = Arc::new(AtomicU16::new(0));
 
         let ticker = Arc::clone(&embedded);
         let ticker_win = Arc::clone(&window_open);
@@ -55,6 +58,20 @@ impl AppState {
             window_open,
             daemon_connected,
             quitting,
+            last_applied_hz,
+        }
+    }
+
+    fn sync_display_hz_if_needed(&self, snapshot: &SystemSnapshot) {
+        if snapshot.is_mock {
+            return;
+        }
+        let target_hz = snapshot.telemetry.active_refresh_hz;
+        let prev = self.last_applied_hz.swap(target_hz, Ordering::Relaxed);
+        if prev != target_hz && target_hz > 0 {
+            thread::spawn(move || {
+                let _ = DisplayManager::apply_refresh_rate(target_hz, false);
+            });
         }
     }
 
@@ -100,6 +117,7 @@ impl AppState {
         match send_request(&socket, &request) {
             Ok(IpcResponse::Ok { snapshot }) => {
                 self.daemon_connected.store(true, Ordering::Relaxed);
+                self.sync_display_hz_if_needed(&snapshot);
                 Ok(GuiStateResponse {
                     snapshot: *snapshot,
                     connection: "daemon",

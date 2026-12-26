@@ -97,6 +97,18 @@ If `power-profiles-daemon` already owns the bus name, `powerchordd` logs a warni
   - `four_zone_mode`: `"1,0,{brightness},0,{r},{g},{b}"` for Breathing; `"3,5,{brightness},1,0,0,0"` for Wave.
 - Kernel 7.4+ DKMS driver package lives in `drivers/powerchord-acer-wmi/` (patched `strncpy` -> `memcpy` and bitwise `&` -> logical `&&`, auto-enabling `LLVM=1` on Clang-built kernels like CachyOS). Manual installer helper: `scripts/install-acer-driver.sh`.
 
+### 8. Wayland/X11 Display Hz, Backlight & Automation Engine (Phase 4)
+- `crates/powerchord-core/src/display.rs`: User-session `DisplayManager` with auto-detection for KDE Plasma (`kscreen-doctor -j`), Hyprland (`hyprctl -j monitors`), Sway (`swaymsg -t get_outputs`), and X11 (`xrandr`). Targets ONLY internal panels (`eDP*`/`LVDS*`/`DSI*`), keeps current resolution, and picks the closest refresh rate (handles fractional rates like `60.03 Hz` vs `165.00 Hz`).
+- Exposed to user sessions via `powerchord-gui` (syncs automatically when `!snapshot.is_mock`) and headless CLI commands `powerchord display status` / `powerchord session-agent`.
+- Optional per-chord backlight brightness (`ChordProfile::brightness_pct: Option<u8>`, default `None`) targeting `/sys/class/backlight/*` (`amdgpu_bl*` -> `intel_backlight` -> `nvidia_wmi_ec_backlight`).
+- Real hardware automation engine in `LinuxStandardBackend::tick()`:
+  - AC/Battery transitions remember the previous chord and restore it on re-plug.
+  - VRAM-guarded LLM detection (`ollama`, `llama-server`, `vllm`, etc.) ignores idle `ollama serve` unless VRAM >= 256 MB, an inference child process is running, or CPU >= 45%.
+  - Gaming detection triggers on `gamemoded`/`gamescope` or non-desktop 3D apps using >= 512 MB VRAM.
+  - 2-tick enter / 8-tick exit hysteresis with manual override respect.
+- `apply_active_profile()` synchronizes `fan_mode`, `lcd_overdrive`, and `platform_profile` fallback (`low-power`, `quiet`, `balanced`, `balanced-performance`, `performance`) including firmware battery restrictions (`-EOPNOTSUPP`).
+- `apply_deep_power_save()` also applies `iw dev <iface> set power_save <on|off>` on discovered wireless interfaces when running live as root.
+
 ### 6. Multi-Distro & Compositor Roadmap
 - Display refresh rate and brightness adapters (Phase 4) will use modular compositor backends: KDE (`kscreen-doctor`), GNOME (Mutter D-Bus), Hyprland (`hyprctl`).
 - Packaging (Phase 5) targets Arch/CachyOS (`PKGBUILD`), Fedora (RPM), and Debian/Ubuntu (DEB) with unprivileged user GUI and systemd-managed `powerchordd`.

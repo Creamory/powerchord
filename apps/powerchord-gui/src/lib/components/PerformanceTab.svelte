@@ -38,6 +38,15 @@
     }
   });
 
+  let pendingBrightness = $state(70);
+  let isAdjustingBrightness = $state(false);
+  $effect(() => {
+    const incoming = profile.brightness_pct;
+    if (!isAdjustingBrightness && incoming !== null) {
+      pendingBrightness = incoming;
+    }
+  });
+
   function patchProfile(partial: Partial<ChordProfile>) {
     onUpdateProfile({ ...profile, ...partial });
   }
@@ -118,7 +127,7 @@
           <div>
             <strong>Derin Donanım Güç Tasarrufu</strong>
             <div class="muted small">
-              Wi-Fi, PCIe ASPM ve ses güç yönetimini agresif tasarruf moduna alır.
+              Wi-Fi (`iw`), PCIe ASPM ve ses güç yönetimini agresif tasarruf moduna alır.
             </div>
           </div>
           <input
@@ -130,6 +139,58 @@
               })}
           />
         </label>
+
+        <div class="brightness-block">
+          <label class="switch-row">
+            <div>
+              <strong>Mod geçişinde parlaklığı ayarla</strong>
+              <div class="muted small">
+                Kapalıyken ekran parlaklığına dokunulmaz (`amdgpu_bl1`).
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={profile.brightness_pct !== null}
+              onchange={(ev) =>
+                patchProfile({
+                  brightness_pct: (ev.currentTarget as HTMLInputElement).checked
+                    ? pendingBrightness
+                    : null,
+                })}
+            />
+          </label>
+          {#if profile.brightness_pct !== null}
+            <div class="brightness-slider">
+              <span class="mono small muted">%{pendingBrightness}</span>
+              <input
+                type="range"
+                min="5"
+                max="100"
+                step="5"
+                aria-label="Mod ekran parlaklık yüzdesi"
+                value={pendingBrightness}
+                onpointerdown={() => {
+                  isAdjustingBrightness = true;
+                }}
+                oninput={(ev) => {
+                  isAdjustingBrightness = true;
+                  pendingBrightness = Number((ev.currentTarget as HTMLInputElement).value);
+                }}
+                onpointerup={() => {
+                  isAdjustingBrightness = false;
+                  patchProfile({ brightness_pct: pendingBrightness });
+                }}
+                onpointercancel={() => {
+                  isAdjustingBrightness = false;
+                }}
+                onchange={() => {
+                  isAdjustingBrightness = false;
+                  patchProfile({ brightness_pct: pendingBrightness });
+                }}
+              />
+            </div>
+          {/if}
+        </div>
       </div>
     </section>
 
@@ -362,5 +423,22 @@
 
   .cap-note {
     margin: -6px 0 12px;
+  }
+
+  .brightness-block {
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 4px;
+  }
+
+  .brightness-slider {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 0 2px;
+  }
+
+  .brightness-slider input[type="range"] {
+    flex: 1;
+    cursor: pointer;
   }
 </style>

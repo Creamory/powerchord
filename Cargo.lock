@@ -2394,6 +2394,7 @@ dependencies = [
  "libc",
  "libloading",
  "serde",
+ "serde_json",
  "thiserror 2.0.24",
  "toml 0.8.23",
 ]

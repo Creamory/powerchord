@@ -84,7 +84,9 @@ impl fmt::Display for CpuEpp {
 #[serde(rename_all = "kebab-case")]
 pub enum PlatformProfile {
     LowPower,
+    Quiet,
     Balanced,
+    BalancedPerformance,
     Performance,
 }
 
@@ -92,7 +94,9 @@ impl fmt::Display for PlatformProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
             PlatformProfile::LowPower => "low-power",
+            PlatformProfile::Quiet => "quiet",
             PlatformProfile::Balanced => "balanced",
+            PlatformProfile::BalancedPerformance => "balanced-performance",
             PlatformProfile::Performance => "performance",
         };
         f.write_str(s)
@@ -162,6 +166,8 @@ pub struct ChordProfile {
     pub dgpu_policy: DgpuPolicy,
     pub dgpu_tgp_limit_w: u16,
     pub display_refresh_hz: u16,
+    #[serde(default)]
+    pub brightness_pct: Option<u8>,
     pub deep_power_save: bool,
     pub lcd_overdrive: bool,
     pub fan_mode: FanMode,
@@ -181,6 +187,7 @@ impl ChordProfile {
                 dgpu_policy: DgpuPolicy::Sleep,
                 dgpu_tgp_limit_w: 45,
                 display_refresh_hz: 60,
+                brightness_pct: None,
                 deep_power_save: true,
                 lcd_overdrive: false,
                 fan_mode: FanMode::Auto,
@@ -195,6 +202,7 @@ impl ChordProfile {
                 dgpu_policy: DgpuPolicy::OnDemand,
                 dgpu_tgp_limit_w: 70,
                 display_refresh_hz: 165,
+                brightness_pct: None,
                 deep_power_save: false,
                 lcd_overdrive: false,
                 fan_mode: FanMode::Auto,
@@ -209,6 +217,7 @@ impl ChordProfile {
                 dgpu_policy: DgpuPolicy::Active,
                 dgpu_tgp_limit_w: 140,
                 display_refresh_hz: 165,
+                brightness_pct: None,
                 deep_power_save: false,
                 lcd_overdrive: true,
                 fan_mode: FanMode::Auto,
@@ -223,6 +232,7 @@ impl ChordProfile {
                 dgpu_policy: DgpuPolicy::Active,
                 dgpu_tgp_limit_w: 90,
                 display_refresh_hz: 165,
+                brightness_pct: None,
                 deep_power_save: false,
                 lcd_overdrive: false,
                 fan_mode: FanMode::Custom,

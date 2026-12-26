@@ -1,10 +1,12 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use powerchord_core::{
-    normalize_hex6, ChordId, DgpuPowerState, FanMode, KeyboardConfig, MockWorkload, RgbEffect,
-    SystemSnapshot,
+    normalize_hex6, ChordId, DgpuPowerState, DisplayManager, FanMode, KeyboardConfig, MockWorkload,
+    RgbEffect, SystemSnapshot,
 };
 use powerchord_ipc::{default_socket_path, send_request, IpcRequest, IpcResponse};
 
@@ -48,6 +50,14 @@ enum Command {
     },
     /// Enable or disable LCD Overdrive.
     Overdrive { state: OnOff },
+    /// Inspect detected Wayland/X11 internal panel and dry-run Hz commands.
+    Display {
+        #[command(subcommand)]
+        action: DisplayAction,
+    },
+    /// Lightweight user-session agent syncing internal display Hz with `powerchordd`.
+    #[command(name = "session-agent")]
+    SessionAgent,
     /// Toggle mock Nitro 16 simulation scenarios.
     Sim {
         #[command(subcommand)]
@@ -140,6 +150,12 @@ impl From<WorkloadArg> for MockWorkload {
             WorkloadArg::Llm => MockWorkload::LocalLlm,
         }
     }
+}
+
+#[derive(Debug, Subcommand)]
+enum DisplayAction {
+    /// Print detected desktop backend, internal panel, active Hz, and dry-run plans.
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -250,6 +266,76 @@ fn main() -> ExitCode {
     let socket = cli.socket.unwrap_or_else(default_socket_path);
 
     let (request, json_mode) = match cli.command {
+        Command::Display {
+            action: DisplayAction::Status,
+        } => {
+            match DisplayManager::detect_panel() {
+                Some(panel) => {
+                    println!("PowerChord — Ekran Durumu");
+                    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+                    println!("  Masaüstü Adaptörü : {}", panel.backend);
+                    println!("  Dahili Panel      : {}", panel.name);
+                    println!(
+                        "  Çözünürlük        : {}x{}",
+                        panel.width, panel.height
+                    );
+                    println!(
+                        "  Aktif Mod         : {} ({:.2} Hz)",
+                        panel.current_mode_id, panel.current_hz
+                    );
+                    for hz in [60_u16, 165_u16] {
+                        match DisplayManager::plan_refresh_rate(&panel, hz) {
+                            Some(plan) => println!(
+                                "  Hedef {:>3} Hz      : {} -> {} ({:.2} Hz){}",
+                                hz,
+                                plan.selected_mode_id,
+                                plan.command_line(),
+                                plan.selected_hz,
+                                if plan.already_active {
+                                    " [aktif]"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            None => println!("  Hedef {:>3} Hz      : uygun mod bulunamadı", hz),
+                        }
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                None => {
+                    eprintln!("Desteklenen bir masaüstü ortamı veya dahili panel (eDP/LVDS/DSI) algılanamadı.");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        Command::SessionAgent => {
+            let mut last_hz: Option<u16> = None;
+            println!("PowerChord session-agent başlatıldı ({})", socket.display());
+            loop {
+                if let Ok(IpcResponse::Ok { snapshot }) =
+                    send_request(&socket, &IpcRequest::GetSnapshot)
+                {
+                    if !snapshot.is_mock {
+                        let target_hz = snapshot.telemetry.active_refresh_hz;
+                        if last_hz != Some(target_hz) {
+                            match DisplayManager::apply_refresh_rate(target_hz, false) {
+                                Ok(Some(plan)) => {
+                                    println!(
+                                        "Ekran {} Hz uygulandı ({})",
+                                        target_hz,
+                                        plan.command_line()
+                                    );
+                                    last_hz = Some(target_hz);
+                                }
+                                Ok(None) => {}
+                                Err(err) => eprintln!("Ekran Hz ayarlama hatası: {err}"),
+                            }
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(1500));
+            }
+        }
         Command::Status { json } => (IpcRequest::GetSnapshot, json),
         Command::Mode { mode } => (
             IpcRequest::SetChord {
