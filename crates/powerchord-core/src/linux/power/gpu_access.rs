@@ -60,6 +60,10 @@ impl PowerLimitPort for GuardedPort<'_> {
     fn source(&self) -> &'static str {
         self.port.source()
     }
+    fn board(&self) -> Result<Option<String>, PowerLimitError> {
+        self.check()?;
+        self.port.board()
+    }
     fn limits(&self) -> Result<NativeLimits, PowerLimitError> {
         self.check()?;
         self.port.limits()
@@ -67,6 +71,23 @@ impl PowerLimitPort for GuardedPort<'_> {
     fn set_uw(&self, microwatts: u64) -> Result<(), PowerLimitError> {
         self.check()?;
         self.port.set_uw(microwatts)
+    }
+}
+
+impl PowerRuntime {
+    /// To be called when the bus was looked at again.
+    pub(super) fn forget_unidentified_boards(&mut self) {
+        let gpus = &self.gpus;
+        let gone = |gpu: &GpuDevice| !gpus.iter().any(|g| g.identity() == gpu.identity());
+        self.former_gpus.retain_mut(|former| {
+            if gone(&former.gpu) {
+                former.controller.unplugged();
+            }
+            former.controller.owns_limit()
+        });
+        if self.selected.as_ref().is_some_and(gone) {
+            self.gpu_power.unplugged();
+        }
     }
 }
 
