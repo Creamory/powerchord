@@ -22,7 +22,10 @@ use crate::platform::{
     self, finish_write, run_command, validate_brightness, CommandRunner, DeepPowerSave,
 };
 use crate::process::{terminate_verified, ProcessIdentity, TerminateError};
+use gpu_access::PortError;
 use std::time::Duration;
+
+mod gpu_access;
 
 /// State owned by the power paths, kept apart from sensors, fans and displays.
 pub(super) struct PowerRuntime {
@@ -83,11 +86,6 @@ impl PowerRuntime {
         self.states.retain(|old| !states.iter().any(|new| new.id == old.id));
         self.states.extend(states);
     }
-}
-
-enum PortError {
-    Asleep,
-    Unavailable(&'static str),
 }
 
 fn on_off(value: bool) -> &'static str {
@@ -321,38 +319,6 @@ impl LinuxStandardBackend {
         }
     }
 
-    /// Runs `f` against the selected GPU's limit interface, only if it is awake on its own.
-    fn with_power_port<R>(
-        &mut self,
-        f: impl FnOnce(&mut GpuPowerController, &dyn PowerLimitPort) -> R,
-    ) -> Result<R, PortError> {
-        if self.read_dgpu_runtime_status().as_deref() != Some("active") {
-            return Err(PortError::Asleep);
-        }
-        let Some(gpu) = self.power.selected.clone() else {
-            return Err(PortError::Asleep);
-        };
-        match gpu.vendor_id.as_str() {
-            VENDOR_NVIDIA => {
-                self.ensure_nvml();
-                let api = self.nvml.as_deref().ok_or(PortError::Unavailable(
-                    "NVIDIA yönetim kitaplığı (NVML) kullanılamıyor",
-                ))?;
-                let port = NvmlPort { api, bdf: &gpu.bdf };
-                Ok(f(&mut self.power.gpu_power, &port))
-            }
-            VENDOR_AMD => {
-                let port = HwmonPort::find(&self.sysfs_root, &gpu.bdf).ok_or(
-                    PortError::Unavailable("amdgpu bu GPU için güç sınırı arayüzü sunmuyor"),
-                )?;
-                Ok(f(&mut self.power.gpu_power, &port))
-            }
-            _ => Err(PortError::Unavailable(
-                "bu GPU sürücüsü için sınırları bilinen bir güç arayüzü yok",
-            )),
-        }
-    }
-
     /// Brings the stored request and the device together as far as its current limits allow and
     /// updates the legacy capability and range fields from proven facts only.
     pub(super) fn reconcile_gpu_power(&mut self) {
@@ -416,13 +382,12 @@ impl LinuxStandardBackend {
         if !self.power.is_nvidia() {
             return fail("GPU saat kilidi yalnızca NVIDIA GPU'larda sıfırlanabilir".into());
         }
-        if self.read_dgpu_runtime_status().as_deref() != Some("active") {
-            return fail("GPU uykuda; uyandırmamak için saat kilidine dokunulmadı".into());
-        }
-        let bdf = self.dgpu_bdf.clone().unwrap_or_default();
-        let result = match self.ensure_nvml() {
-            Some(api) => api.reset_locked_clocks(&bdf).map_err(|err| err.describe()),
-            None => Err("NVIDIA yönetim kitaplığı (NVML) kullanılamıyor".to_string()),
+        let result = match self.awake_nvml() {
+            Ok((gpu, api)) => api.reset_locked_clocks(&gpu.bdf).map_err(|err| err.describe()),
+            Err(PortError::Asleep) => {
+                return fail("GPU uykuda; uyandırmamak için saat kilidine dokunulmadı".into())
+            }
+            Err(PortError::Unavailable(why)) => Err(why.to_string()),
         };
         self.release_nvml_if_idle_policy();
         result.map_err(|why| {

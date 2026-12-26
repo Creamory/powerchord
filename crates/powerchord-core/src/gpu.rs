@@ -43,6 +43,8 @@ pub struct GpuDevice {
     pub bdf: String,
     pub vendor_id: String,
     pub device_id: String,
+    /// `vendor:device` of the board maker, when the device has one.
+    pub subsystem_id: Option<String>,
     /// DRM node at the time of discovery. Informational: numbering can change.
     pub card: Option<String>,
     pub role: GpuRole,
@@ -58,12 +60,7 @@ pub struct GpuDevice {
 impl GpuDevice {
     /// Identity that survives `cardN` renumbering and changes when the hardware does.
     pub fn identity(&self) -> String {
-        format!(
-            "pci:{}/{}:{}",
-            self.bdf,
-            self.vendor_id.trim_start_matches("0x"),
-            self.device_id.trim_start_matches("0x")
-        )
+        identity(&self.bdf, &self.vendor_id, &self.device_id, self.subsystem_id.as_deref())
     }
 
     pub(crate) fn model_label(&self) -> &'static str {
@@ -76,6 +73,30 @@ impl GpuDevice {
             _ => "GPU",
         }
     }
+}
+
+fn identity(bdf: &str, vendor: &str, device: &str, subsystem: Option<&str>) -> String {
+    let hex = |id: &str| id.trim_start_matches("0x").to_string();
+    let subsystem = subsystem.map(|id| format!("/{id}")).unwrap_or_default();
+    format!("pci:{bdf}/{}:{}{subsystem}", hex(vendor), hex(device))
+}
+
+fn read_id(dir: &Path, name: &str) -> Option<String> {
+    read_trimmed(&dir.join(name)).map(|id| id.to_ascii_lowercase())
+}
+
+fn read_subsystem(dir: &Path) -> Option<String> {
+    let (vendor, device) = (read_id(dir, "subsystem_vendor")?, read_id(dir, "subsystem_device")?);
+    let hex = |id: &str| id.trim_start_matches("0x").to_string();
+    Some(format!("{}:{}", hex(&vendor), hex(&device)))
+}
+
+/// Identity of whatever is at this address right now, comparable to `GpuDevice::identity`. The
+/// kernel keeps these IDs in memory, so a sleeping device stays asleep.
+pub(crate) fn pci_identity(sysfs_root: &Path, bdf: &str) -> Option<String> {
+    let dir = pci_dir(sysfs_root, bdf);
+    let (vendor, device) = (read_id(&dir, "vendor")?, read_id(&dir, "device")?);
+    Some(identity(bdf, &vendor, &device, read_subsystem(&dir).as_deref()))
 }
 
 /// `dddd:bb:dd.f`
@@ -108,11 +129,17 @@ fn dir_names(path: &Path) -> Vec<String> {
 }
 
 /// Cheap fingerprint used to notice hotplug, docking, mux and battery changes. Directory names
-/// only: no attribute is read, so nothing can be woken.
+/// plus the IDs of display devices, so a GPU swapped at the same address is a change too.
 pub(crate) fn topology_fingerprint(sysfs_root: &Path) -> Vec<String> {
     ["bus/pci/devices", "class/drm", "class/power_supply"]
         .iter()
         .flat_map(|dir| dir_names(&sysfs_root.join(dir)))
+        .map(|name| match read_trimmed(&pci_dir(sysfs_root, &name).join("class")) {
+            Some(class) if is_bdf(&name) && class.starts_with("0x03") => {
+                pci_identity(sysfs_root, &name).unwrap_or(name)
+            }
+            _ => name,
+        })
         .collect()
 }
 
@@ -217,6 +244,7 @@ fn inspect(
     let mut gpu = GpuDevice {
         vendor_id,
         device_id: attr("device").unwrap_or_default().to_ascii_lowercase(),
+        subsystem_id: read_subsystem(&dir),
         boot_vga: attr("boot_vga").as_deref() == Some("1"),
         removable: attr("removable").as_deref() == Some("removable"),
         runtime_status: attr("power/runtime_status"),

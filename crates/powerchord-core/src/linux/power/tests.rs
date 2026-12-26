@@ -672,3 +672,56 @@ fn amd_bounds_round_inwards_and_the_original_is_restored_exactly() {
     assert_eq!(read_trimmed(&hwmon.join("power1_cap")).as_deref(), Some("99999999"));
     assert!(!fault::writes("power1_cap").contains(&"45000000".to_string()));
 }
+
+#[test]
+fn another_gpu_at_the_same_address_inherits_nothing() {
+    let (t, pci) = nvidia_tree("e2e-swap", "active");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    let mut b = backend(&t, &driver, None, false);
+    b.set_dgpu_tgp_limit(50).unwrap();
+    let before = driver.writes().len();
+
+    // Swapped between two ticks: same address, other device, own limit already at 50 W.
+    write_file(&pci.join("device"), "0x2222");
+    let _ = driver.clone().with_gpu(&t, GPU, 30, 100, 50);
+    b.set_dgpu_tgp_limit(0).unwrap();
+    b.tick();
+    drop(b);
+    assert_eq!(driver.current_w(GPU), 50, "foreign limit must not be 'restored' to 80 W");
+    assert!(driver.writes()[before..].iter().all(|(_, mw)| *mw == 50_000));
+}
+
+#[test]
+fn a_gpu_falling_asleep_midway_is_not_touched_again() {
+    let (t, pci) = nvidia_tree("e2e-midway", "active");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    driver.0.lock().unwrap().suspend_after_reads = Some(1);
+    let mut b = backend(&t, &driver, None, false);
+    b.set_dgpu_tgp_limit(50).unwrap();
+    // `FakeNvml::touch` panics on any access after the suspend.
+    assert_eq!(control(&b, control_id::GPU_POWER_LIMIT).status, ControlStatus::Deferred);
+    assert_eq!(driver.0.lock().unwrap().open, 0);
+    write_file(&pci.join("power/runtime_status"), "active");
+    b.tick();
+    assert_eq!(driver.current_w(GPU), 50);
+}
+
+#[test]
+fn a_swap_is_noticed_while_the_new_gpu_sleeps_even_if_only_the_board_differs() {
+    let (t, pci) = nvidia_tree("e2e-board", "active");
+    write_file(&pci.join("subsystem_vendor"), "0x1025");
+    write_file(&pci.join("subsystem_device"), "0x1111");
+    let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+    let mut b = backend(&t, &driver, None, false);
+    b.set_dgpu_tgp_limit(50).unwrap();
+    assert!(b.snapshot().capabilities.has_dgpu_tgp_control);
+
+    write_file(&pci.join("power/runtime_status"), "suspended");
+    write_file(&pci.join("subsystem_device"), "0x2222");
+    b.tick();
+    let snap = b.snapshot();
+    assert!(!snap.capabilities.has_dgpu_tgp_control);
+    assert_eq!(snap.device.dgpu_max_tgp_w, 0, "the old bounds are forgotten");
+    assert!(!b.power.gpu_power.owns_limit());
+    assert!(control(&b, control_id::GPU_POWER_LIMIT).device.ends_with("1025:2222"));
+}
