@@ -670,6 +670,8 @@ impl LinuxStandardBackend {
         self.cooling.reset_curves();
         if is_manual {
             self.config.choose_chord(chord);
+            // Saved along with the chord, before the profile is applied.
+            self.config.lcd_overdrive = self.config.active_profile().lcd_overdrive;
             self.rules.clear();
             self.manual_override = self.workload_counts(self.detected_workload_kind);
             self.persist_config();
@@ -1843,6 +1845,24 @@ mod tests {
         assert_eq!(after(&mut backend, 2), ChordId::Low);
         backend.set_chord_hold(None).unwrap();
         assert_eq!(backend.snapshot().active_chord, ChordId::Max, "it started meanwhile");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_manual_switch_saves_the_overdrive_of_the_chosen_profile() {
+        let (base, _, config) = laptop("manual-derived", "1", ChordId::Medium);
+        let saved = || {
+            let saved = PowerChordConfig::load_from_path(&config).unwrap();
+            (saved.active_chord, saved.lcd_overdrive)
+        };
+        let mut backend = start(&base);
+        backend.set_chord(ChordId::Max).unwrap();
+        assert_eq!(saved(), (ChordId::Max, true));
+        backend.set_chord(ChordId::Medium).unwrap();
+        assert_eq!(saved(), (ChordId::Medium, false));
+        backend.set_chord_hold(Some(ChordId::Max)).unwrap();
+        backend.set_chord(ChordId::Low).unwrap();
+        assert_eq!(saved(), (ChordId::Low, false));
         let _ = fs::remove_dir_all(&base);
     }
 

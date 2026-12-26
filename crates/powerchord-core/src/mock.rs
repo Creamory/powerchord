@@ -601,8 +601,8 @@ impl HardwareBackend for MockNitro16Backend {
         self.ensure_running()?;
         self.rules.clear();
         self.config.choose_chord(chord);
-        self.persist_config();
         self.chord_switched();
+        self.persist_config();
         Ok(())
     }
 
@@ -885,6 +885,25 @@ mod tests {
         assert_eq!(backend.snapshot().active_chord, ChordId::Medium);
         backend.set_chord_hold(None).unwrap();
         assert_eq!((backend.snapshot().active_chord, saved()), (ChordId::Low, ChordId::Max));
+    }
+
+    #[test]
+    fn a_manual_switch_saves_the_overdrive_of_the_chosen_profile() {
+        let t = crate::testutil::TempTree::new("mock-derived");
+        let path = t.base.join("config.toml");
+        let mut backend = MockNitro16Backend::new(Some(path.clone()));
+        for profile in backend.config.profiles.values_mut() {
+            profile.lcd_overdrive = profile.id == ChordId::Max;
+        }
+        let saved = || {
+            let saved = PowerChordConfig::load_from_path(&path).unwrap();
+            (saved.active_chord, saved.lcd_overdrive)
+        };
+        backend.set_chord(ChordId::Max).unwrap();
+        assert_eq!(saved(), (ChordId::Max, true));
+        backend.set_chord_hold(Some(ChordId::Medium)).unwrap();
+        backend.set_chord(ChordId::Low).unwrap();
+        assert_eq!(saved(), (ChordId::Low, false));
     }
 
     #[test]
