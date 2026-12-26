@@ -16,7 +16,9 @@ use crate::display::is_internal_panel_name;
 use crate::fan::FanCurve;
 use crate::mock::{MAX_USER_TGP_W, MIN_USER_TGP_W};
 use crate::nvml::{NvmlClient, NvmlTelemetry};
-use crate::sensors::{self, GpuPower, SampleScope, SensorClass, SensorTelemetry, SensorTracker};
+use crate::sensors::{
+    self, GpuPower, SampleScope, SampleStatus, SensorClass, SensorTelemetry, SensorTracker,
+};
 use crate::telemetry::{
     DgpuPowerState, DgpuProcess, MockWorkload, SimScenarioState, SystemSnapshot, TelemetrySnapshot,
 };
@@ -91,6 +93,51 @@ struct BatteryReading {
     on_ac_power: bool,
 }
 
+/// Oldest samples (measured before the first read) that may decide a fan speed. A tick takes a few
+/// milliseconds, so exceeding this means a suspend or a stall in between.
+const MAX_COMMAND_AGE: Duration = Duration::from_secs(2);
+
+fn probe_vendor(sysfs_root: &Path) -> Option<Box<dyn VendorExtension>> {
+    AcerNitroExtension::probe(sysfs_root)
+        .map(|ext| Box::new(ext) as Box<dyn VendorExtension>)
+        .or_else(|| {
+            GenericLaptopExtension::probe(sysfs_root)
+                .map(|ext| Box::new(ext) as Box<dyn VendorExtension>)
+        })
+}
+
+/// Paces the search for a fan driver that was not loaded at startup: after 1, 2, 4, ... ticks, at
+/// most 30 apart, starting over when the hardware changed. A probe is a handful of `stat` calls.
+#[derive(Debug)]
+struct ProbeSchedule {
+    wait: u32,
+    interval: u32,
+}
+
+impl ProbeSchedule {
+    const MAX_INTERVAL: u32 = 30;
+
+    fn new() -> Self {
+        Self {
+            wait: 0,
+            interval: 1,
+        }
+    }
+
+    fn due(&mut self, hardware_changed: bool) -> bool {
+        if hardware_changed {
+            *self = Self::new();
+        }
+        if self.wait > 0 {
+            self.wait -= 1;
+            return false;
+        }
+        self.wait = self.interval - 1;
+        self.interval = (self.interval * 2).min(Self::MAX_INTERVAL);
+        true
+    }
+}
+
 /// Standard Linux hardware backend reading/writing sysfs, procfs, and dynamic NVML.
 ///
 /// Works safely in `read_only` mode when unprivileged (`uid != 0`) or explicitly requested.
@@ -117,6 +164,7 @@ pub struct LinuxStandardBackend {
     /// `Clock::boottime` of the last telemetry refresh.
     sampled_at: Duration,
     cooling: CoolingController,
+    vendor_probe: ProbeSchedule,
     vendor: Option<Box<dyn VendorExtension>>,
     telemetry: TelemetrySnapshot,
     prev_on_ac: Option<bool>,
@@ -172,18 +220,19 @@ impl LinuxStandardBackend {
         enable_nvml: bool,
         clock: Box<dyn Clock>,
     ) -> Self {
+        // Before anything slower: a crashed run may have left manual fan speeds behind.
+        let mut vendor = probe_vendor(&sysfs_root);
+        let mut cooling = CoolingController::new();
+        if let Some(ext) = vendor.as_deref_mut() {
+            cooling.start(ext, read_only);
+        }
+
         let config = match &config_path {
             Some(path) => PowerChordConfig::load_from_path(path).unwrap_or_default(),
             None => PowerChordConfig::default(),
         };
 
         let mut discovery = discover_hardware(&sysfs_root, &proc_root);
-        let vendor = AcerNitroExtension::probe(&sysfs_root)
-            .map(|ext| Box::new(ext) as Box<dyn VendorExtension>)
-            .or_else(|| {
-                GenericLaptopExtension::probe(&sysfs_root)
-                    .map(|ext| Box::new(ext) as Box<dyn VendorExtension>)
-            });
         let mut config = config;
         if let Some(ref ext) = vendor {
             ext.augment_capabilities(&mut discovery.capabilities);
@@ -232,7 +281,8 @@ impl LinuxStandardBackend {
             sensor_tracker: SensorTracker::new(),
             gpu_power: GpuPower::Unknown,
             sampled_at: Duration::ZERO,
-            cooling: CoolingController::new(),
+            cooling,
+            vendor_probe: ProbeSchedule::new(),
             vendor,
             telemetry: initial_telemetry,
             prev_on_ac: None,
@@ -250,7 +300,8 @@ impl LinuxStandardBackend {
         backend.refresh_telemetry();
         backend.prev_on_ac = Some(backend.telemetry.on_ac_power);
         if !backend.read_only {
-            backend.apply_active_profile();
+            // A fan failure is surfaced in the snapshot and retried by the next tick.
+            let _ = backend.apply_active_profile();
         }
         backend
     }
@@ -626,7 +677,9 @@ impl LinuxStandardBackend {
         }
     }
 
-    fn apply_active_profile(&mut self) {
+    /// Applies everything it can. An error means that the fan interface is broken; it is also
+    /// surfaced in the snapshot and retried by the next tick.
+    fn apply_active_profile(&mut self) -> Result<(), CoreError> {
         let profile = self.config.active_profile().clone();
         self.config.lcd_overdrive = profile.lcd_overdrive;
         if self.read_only {
@@ -634,21 +687,44 @@ impl LinuxStandardBackend {
                 "Salt-okunur mod aktif: profil bellekte güncellendi, /sys yazımı yapılmadı"
                     .to_string(),
             );
-            return;
+            return Ok(());
         }
         self.apply_cpu_epp(profile.cpu_epp);
         self.apply_cpu_boost(profile.cpu_boost);
         self.apply_platform_profile(profile.platform_profile);
         self.apply_deep_power_save(profile.deep_power_save);
         self.apply_dgpu_policy(&profile);
-        // A failure is surfaced in the snapshot and retried by the next tick.
-        let _ = self.apply_fan_mode(profile.fan_mode);
+        let fans = self.apply_fan_mode(profile.fan_mode);
         if let Some(ref mut ext) = self.vendor {
             let _ = ext.set_lcd_overdrive(profile.lcd_overdrive, self.read_only);
         }
         if let Some(pct) = profile.brightness_pct {
             self.apply_backlight_pct(pct);
         }
+        fans
+    }
+
+    /// Looks for a fan driver that was loaded after startup and takes it over.
+    fn find_late_vendor(&mut self, hardware_changed: bool) {
+        if self.vendor.as_deref().is_some_and(|v| v.has_fan_control())
+            || !self.vendor_probe.due(hardware_changed)
+        {
+            return;
+        }
+        let Some(mut ext) = probe_vendor(&self.sysfs_root) else {
+            return;
+        };
+        if self.vendor.is_some() && !ext.has_fan_control() {
+            return;
+        }
+        self.cooling.start(ext.as_mut(), self.read_only);
+        ext.augment_capabilities(&mut self.capabilities);
+        ext.sync_initial_config(&mut self.config);
+        self.vendor = Some(ext);
+    }
+
+    fn sample_age(&self) -> Duration {
+        self.clock.boottime().saturating_sub(self.sampled_at)
     }
 
     fn apply_fan_mode(&mut self, mode: FanMode) -> Result<(), CoreError> {
@@ -658,23 +734,39 @@ impl LinuxStandardBackend {
         }
     }
 
-    /// Runs the fan policy on the samples taken by the current tick.
+    /// Runs the fan policy on fresh samples. If the system slept or stalled since they were taken,
+    /// they are taken again, and if that does not help the firmware gets the fans.
     fn step_cooling(&mut self) {
+        if self.vendor.is_none() {
+            return;
+        }
+        if self.sample_age() > MAX_COMMAND_AGE {
+            self.cooling.power_event();
+            self.refresh_telemetry();
+        }
+        let too_old = self.sample_age() > MAX_COMMAND_AGE;
         let (Some(ext), Some(samples)) = (self.vendor.as_deref_mut(), &self.telemetry.sensors)
         else {
             return;
         };
+        let mut cpu_temp = samples.cpu_temp.clone();
+        if too_old && cpu_temp.status == SampleStatus::Valid {
+            cpu_temp.status = SampleStatus::Stale;
+        }
         let inputs = CoolingInputs {
-            cpu_temp: &samples.cpu_temp,
+            cpu_temp: &cpu_temp,
             gpu_temp: &samples.gpu_temp,
             gpu_power: self.gpu_power,
         };
         let profile = self.config.active_profile();
         self.cooling.step(profile, inputs, ext, self.read_only);
+        // The driver can be unloaded and loaded again at any time.
+        let present = ext.fan_interface_present();
+        self.capabilities.has_custom_fan_curve = present;
+        self.capabilities.has_independent_fans = present;
     }
 
     fn sample_sensors(&mut self, nvml_temp_c: Option<f32>) -> SensorTelemetry {
-        self.sampled_at = self.clock.boottime();
         let bdf = self.dgpu_bdf.as_deref();
         let mut channels = self.sensor_tracker.sample(
             &self.sysfs_root,
@@ -694,15 +786,20 @@ impl LinuxStandardBackend {
         }
     }
 
-    fn switch_chord_internal(&mut self, chord: ChordId, is_manual: bool) {
+    fn switch_chord_internal(
+        &mut self,
+        chord: ChordId,
+        is_manual: bool,
+    ) -> Result<(), CoreError> {
         self.config.active_chord = chord;
         self.cooling.reset_curves();
         if is_manual && self.detected_workload_kind != DetectedWorkload::None {
             self.manual_override = true;
         }
         self.persist_config();
-        self.apply_active_profile();
+        let applied = self.apply_active_profile();
         self.refresh_telemetry();
+        applied
     }
 
     fn detect_active_workload(&self) -> DetectedWorkload {
@@ -756,11 +853,11 @@ impl LinuxStandardBackend {
                 if self.config.active_chord != ChordId::Low {
                     self.chord_before_battery = Some(self.config.active_chord);
                 }
-                self.switch_chord_internal(ChordId::Low, false);
+                let _ = self.switch_chord_internal(ChordId::Low, false);
             } else if !prev_ac && on_ac && auto.auto_low_on_battery {
                 if self.config.active_chord == ChordId::Low {
                     let restore = self.chord_before_battery.take().unwrap_or(ChordId::Medium);
-                    self.switch_chord_internal(restore, false);
+                    let _ = self.switch_chord_internal(restore, false);
                 } else {
                     self.chord_before_battery = None;
                 }
@@ -788,7 +885,7 @@ impl LinuxStandardBackend {
                                 base.unwrap_or(ChordId::Medium)
                             };
                             if self.config.active_chord != target {
-                                self.switch_chord_internal(target, false);
+                                let _ = self.switch_chord_internal(target, false);
                             }
                         }
                     }
@@ -818,7 +915,7 @@ impl LinuxStandardBackend {
                         self.detected_workload_kind = kind;
                         self.detected_workload_ticks = 0;
                         if !self.manual_override && self.config.active_chord != target_chord {
-                            self.switch_chord_internal(target_chord, false);
+                            let _ = self.switch_chord_internal(target_chord, false);
                         }
                     }
                 }
@@ -827,6 +924,8 @@ impl LinuxStandardBackend {
     }
 
     fn refresh_telemetry(&mut self) {
+        // Taken before the first read, so that a slow read counts towards the age.
+        self.sampled_at = self.clock.boottime();
         let current_cpu = read_cpu_stat(&self.proc_root);
         let cpu_usage_pct = match (self.prev_cpu_stat, current_cpu) {
             (Some(prev), Some(curr)) => {
@@ -1321,7 +1420,7 @@ impl HardwareBackend for LinuxStandardBackend {
     fn snapshot(&self) -> SystemSnapshot {
         let mut telemetry = self.telemetry.clone();
         if let Some(samples) = &mut telemetry.sensors {
-            samples.age_by(self.clock.boottime().saturating_sub(self.sampled_at));
+            samples.age_by(self.sample_age());
             samples.fan_control = self.cooling.status(
                 self.config.active_profile().fan_mode,
                 self.vendor.as_deref(),
@@ -1353,6 +1452,8 @@ impl HardwareBackend for LinuxStandardBackend {
         self.tick_count += 1;
         let resumed = self.resume.poll(self.clock.as_ref());
         self.refresh_telemetry();
+        let hardware_changed = self.sensor_tracker.take_device_change();
+        self.find_late_vendor(resumed || hardware_changed);
         // The driver swaps in its saved fan speeds on AC changes, and firmware may reset them
         // during suspend.
         if resumed || self.prev_on_ac.is_some_and(|ac| ac != self.telemetry.on_ac_power) {
@@ -1370,8 +1471,7 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_chord(&mut self, chord: ChordId) -> Result<(), CoreError> {
-        self.switch_chord_internal(chord, true);
-        Ok(())
+        self.switch_chord_internal(chord, true)
     }
 
     fn set_fan_mode(&mut self, mode: FanMode) -> Result<(), CoreError> {
@@ -1417,11 +1517,13 @@ impl HardwareBackend for LinuxStandardBackend {
         let id = profile.id;
         self.config.profiles.insert(id, profile);
         self.persist_config();
-        if id == self.config.active_chord {
-            self.apply_active_profile();
-        }
+        let applied = if id == self.config.active_chord {
+            self.apply_active_profile()
+        } else {
+            Ok(())
+        };
         self.refresh_telemetry();
-        Ok(())
+        applied
     }
 
     fn set_fan_curves(

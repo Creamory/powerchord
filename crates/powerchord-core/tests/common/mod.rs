@@ -130,6 +130,20 @@ impl Drop for Tree {
     }
 }
 
+/// Runs `hook` with the number of the current `boottime` read, then adds the returned seconds.
+pub struct HookClock<F>(pub AtomicU64, pub AtomicU64, pub F);
+
+impl<F: Fn(u64) -> u64 + Send> Clock for HookClock<F> {
+    fn monotonic(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn boottime(&self) -> Duration {
+        let read = self.0.fetch_add(1, Ordering::Relaxed);
+        let step = (self.2)(read);
+        Duration::from_secs(self.1.fetch_add(step, Ordering::Relaxed) + step)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct TestClock {
     monotonic: Arc<AtomicU64>,

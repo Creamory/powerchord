@@ -30,6 +30,12 @@ pub const RECOVERY_TICKS: u32 = 5;
 /// the firmware may reset it late and without the driver noticing.
 pub const REASSERT_TICKS: u32 = 3;
 
+/// Manual speeds are also rewritten at this interval (seconds). The bundled driver reports the
+/// speed it was last told, not what the hardware does, so a firmware-side change may not show up in
+/// the readback. The driver logs two lines per write, which rules out doing this every tick; a
+/// minute is well below the time in which a laptop heats up beyond what the firmware tolerates.
+pub const REASSERT_INTERVAL_TICKS: u32 = 60;
+
 /// Who is controlling the fans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -47,6 +53,8 @@ pub enum FanControlState {
     Fallback,
     /// The last write failed, so the fan state is unknown. Retried every tick.
     Failed,
+    /// Nothing has been written and confirmed yet, so the fan state is unknown.
+    Unconfirmed,
 }
 
 /// Fan control part of the telemetry snapshot.
@@ -115,12 +123,25 @@ pub struct CoolingController {
     applied: Option<FanCommand>,
     write_error: Option<String>,
     reassert_ticks: u32,
+    /// Ticks since a manual speed was last rewritten.
+    manual_ticks: u32,
     stopped: bool,
 }
 
 impl CoolingController {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Takes over a newly found fan interface. A crashed run may have left manual speeds behind, so
+    /// this returns to firmware control first, whatever the profile says. A failure is recorded
+    /// and retried by [`step`](Self::step).
+    pub fn start(&mut self, vendor: &mut dyn VendorExtension, read_only: bool) {
+        if self.stopped || read_only || !vendor.has_fan_control() {
+            return;
+        }
+        let result = restore_with_retry(vendor);
+        self.record(FanCommand::FIRMWARE, result);
     }
 
     /// Call after resume or an AC change, when the firmware or driver may have changed the fans.
@@ -151,10 +172,13 @@ impl CoolingController {
         let command = match mode {
             FanMode::Auto => FanCommand::FIRMWARE,
             FanMode::Max => FanCommand::MAX,
-            // Keeps an ongoing fallback: switching profiles must not skip the recovery period.
-            FanMode::Custom => return Ok(()),
+            // Rewrite what is in effect, which tells the caller whether the interface works.
+            FanMode::Custom => self.applied.unwrap_or(FanCommand::FIRMWARE),
         };
-        self.fallback = None;
+        // Switching between custom profiles must not skip the recovery period.
+        if mode != FanMode::Custom {
+            self.fallback = None;
+        }
         self.command(command, vendor);
         match &self.write_error {
             Some(err) => Err(CoreError::InvalidParameter(format!(
@@ -177,6 +201,13 @@ impl CoolingController {
         }
         if self.reassert_ticks > 0 {
             self.reassert_ticks -= 1;
+            vendor.invalidate_fan_state();
+        }
+        self.manual_ticks += 1;
+        if profile.fan_mode == FanMode::Auto {
+            self.manual_ticks = 0;
+        } else if self.manual_ticks >= REASSERT_INTERVAL_TICKS {
+            self.manual_ticks = 0;
             vendor.invalidate_fan_state();
         }
         let ready = match profile.fan_mode {
@@ -268,6 +299,8 @@ impl CoolingController {
         let applied = self.applied.unwrap_or(FanCommand::FIRMWARE);
         let state = if self.write_error.is_some() {
             FanControlState::Failed
+        } else if self.applied.is_none() {
+            FanControlState::Unconfirmed
         } else if self.fallback.is_some() {
             FanControlState::Fallback
         } else if applied == FanCommand::FIRMWARE {
@@ -357,16 +390,13 @@ impl CoolingController {
     }
 
     fn command(&mut self, command: FanCommand, vendor: &mut dyn VendorExtension) {
-        match vendor.apply_fan_command(command, false) {
-            Ok(()) => {
-                self.applied = Some(command);
-                self.write_error = None;
-            }
-            Err(err) => {
-                self.applied = None;
-                self.write_error = Some(err.to_string());
-            }
-        }
+        let result = vendor.apply_fan_command(command, false);
+        self.record(command, result);
+    }
+
+    fn record(&mut self, command: FanCommand, result: Result<(), CoreError>) {
+        self.applied = result.is_ok().then_some(command);
+        self.write_error = result.err().map(|err| err.to_string());
     }
 }
 
@@ -412,4 +442,36 @@ pub fn restore_firmware_fans(sysfs_root: &Path) -> Result<FanRestoreOutcome, Cor
     Ok(FanRestoreOutcome::Restored {
         provider: vendor.name(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PowerChordConfig;
+    use crate::device::DeviceCapabilities;
+
+    struct FakeFans;
+
+    impl VendorExtension for FakeFans {
+        fn name(&self) -> &'static str {
+            "FakeFans"
+        }
+        fn augment_capabilities(&self, _: &mut DeviceCapabilities) {}
+        fn sync_initial_config(&self, _: &mut PowerChordConfig) {}
+        fn set_battery_charge_limit_80(&mut self, _: bool, _: bool) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn has_fan_control(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn firmware_control_is_not_claimed_before_it_was_confirmed() {
+        let mut cooling = CoolingController::new();
+        let state = |c: &CoolingController| c.status(FanMode::Auto, Some(&FakeFans), false).state;
+        assert_eq!(state(&cooling), FanControlState::Unconfirmed);
+        cooling.start(&mut FakeFans, false);
+        assert_eq!(state(&cooling), FanControlState::Firmware);
+    }
 }
