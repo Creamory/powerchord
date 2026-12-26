@@ -820,3 +820,17 @@ fn pci_removal_is_refused_while_a_drm_node_is_open_or_usage_is_unknown() {
         assert!(state.reason.unwrap().contains("PID 50"), "{label}");
     }
 }
+
+#[test]
+fn idle_battery_without_adapter_data_does_not_switch_profiles() {
+    let t = TempTree::new("e2e-idle");
+    let bat = t.sys.join("class/power_supply/BAT0");
+    write_file(&bat.join("type"), "Battery");
+    write_file(&bat.join("status"), "Discharging");
+    let mut b = backend(&t, &FakeDriver::default(), None, true);
+    b.set_chord(ChordId::Low).unwrap();
+    write_file(&bat.join("status"), "Not charging");
+    b.tick();
+    assert_eq!(b.snapshot().active_chord, ChordId::Low);
+    assert!(!b.snapshot().telemetry.on_ac_power);
+}

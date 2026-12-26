@@ -178,10 +178,8 @@ fn external_power(root: &Path, batteries: &[&BatteryUnit]) -> Option<bool> {
     if mains_offline || any("Discharging") {
         return Some(false);
     }
-    if any("Full") || any("Not charging") {
-        return Some(true);
-    }
-    // Idle USB ports say nothing about a barrel adapter without a driver.
+    // An idle battery ("Full", "Not charging") may sit at a charge limit on AC or simply rest
+    // between two readings, and idle USB ports say nothing about a barrel adapter.
     None
 }
 
@@ -360,10 +358,20 @@ impl ChargeLimit {
     /// If that also fails, the error says exactly which battery ended up in which state.
     pub fn set(&self, enabled: bool) -> Result<(), String> {
         let value = if enabled { self.on_value() } else { &self.off };
-        let mut changed: Vec<(&ChargeTarget, String)> = Vec::new();
+        // Know every original before touching anything, or a later failure cannot be undone.
+        let mut originals = Vec::new();
         for target in &self.targets {
-            let before = self.read(&target.path);
-            if before.as_deref() == Some(value) {
+            let before = self.read(&target.path).ok_or_else(|| {
+                format!(
+                    "{} için şu anki şarj sınırı okunamıyor; hiçbir bataryaya yazılmadı",
+                    target.device
+                )
+            })?;
+            originals.push((target, before));
+        }
+        let mut changed: Vec<(&ChargeTarget, String)> = Vec::new();
+        for (target, before) in originals {
+            if before == value {
                 continue;
             }
             let failure = match write_verified(&target.path, value, |p| self.read(p)) {
@@ -383,12 +391,12 @@ impl ChargeLimit {
             };
             if let Some(why) = failure {
                 // This battery may have taken an unexpected value as well.
-                if self.read(&target.path) != before {
-                    changed.extend(before.map(|b| (target, b)));
+                if self.read(&target.path).as_ref() != Some(&before) {
+                    changed.push((target, before));
                 }
                 return Err(self.roll_back(&target.device, &why, changed));
             }
-            changed.extend(before.map(|b| (target, b)));
+            changed.push((target, before));
         }
         Ok(())
     }
@@ -489,7 +497,11 @@ mod tests {
             (vec![mains("0")], "Charging", Some(true)),
             (vec![mains("0"), phone], "Discharging", Some(false)),
             (vec![broken], "Unknown", None),
-            (vec![], "Full", Some(true)),
+            // Idle without adapter data can mean either.
+            (vec![], "Full", None),
+            (vec![], "Not charging", None),
+            (vec![usb("0")], "Not charging", None),
+            (vec![], "Discharging", Some(false)),
         ] {
             let t = TempTree::new("bat-ac");
             for (name, attrs) in &supplies {
@@ -555,5 +567,18 @@ mod tests {
         write_file(&b, "80");
         assert_eq!(limit.info().enabled, None, "batteries disagree");
         assert_eq!(limit.info().percent, None);
+    }
+
+    #[test]
+    fn nothing_is_written_unless_every_original_is_known() {
+        let t = TempTree::new("limit-preflight");
+        let attr = "charge_control_end_threshold";
+        let a = supply(&t, "BAT0", &[("type", "Battery"), (attr, "")]).join(attr);
+        let b = supply(&t, "BAT1", &[("type", "Battery"), (attr, "100")]).join(attr);
+        fault::inject(&b, Fault::Errno(libc::EINVAL));
+        let err = ChargeLimit::probe(&t.sys).unwrap().set(true).unwrap_err();
+        assert!(err.contains("BAT0"), "{err}");
+        assert_eq!(fault::write_count(), 0);
+        assert_eq!(read_trimmed(&a).as_deref(), Some(""));
     }
 }
