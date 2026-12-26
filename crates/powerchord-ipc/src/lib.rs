@@ -3,11 +3,11 @@ pub mod session;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use powerchord_core::process::effective_uid;
 use powerchord_core::{
     is_rgb_hex, AutomationConfig, ChordId, ChordProfile, DisplayReport, FanCurve, FanMode,
     KeyboardConfig, MockWorkload, SystemSnapshot, ThemeId, UsbOffCharging,
@@ -136,14 +136,8 @@ const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
 pub const SYSTEM_SOCKET_PATH: &str = "/run/powerchord/powerchord.sock";
 
-fn current_uid() -> u32 {
-    std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(1000)
-}
-
 fn user_runtime_socket_path() -> PathBuf {
-    user_socket_path_in(std::env::var_os("XDG_RUNTIME_DIR"), current_uid())
+    user_socket_path_in(std::env::var_os("XDG_RUNTIME_DIR"), effective_uid())
 }
 
 fn user_socket_path_in(runtime_dir: Option<OsString>, uid: u32) -> PathBuf {
@@ -161,7 +155,7 @@ pub fn default_daemon_socket_path() -> PathBuf {
             return PathBuf::from(override_path);
         }
     }
-    if current_uid() == 0 {
+    if effective_uid() == 0 {
         return PathBuf::from(SYSTEM_SOCKET_PATH);
     }
     user_runtime_socket_path()
@@ -219,7 +213,7 @@ fn trust_server(server_uid: u32, own_uid: u32) -> Result<(), IpcError> {
 /// Sends a single NDJSON request over a Unix Domain Socket and waits for one response line.
 pub fn send_request(socket_path: &Path, request: &IpcRequest) -> Result<IpcResponse, IpcError> {
     let mut stream = UnixStream::connect(socket_path)?;
-    trust_server(peer_uid(&stream)?, current_uid())?;
+    trust_server(peer_uid(&stream)?, effective_uid())?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
 
@@ -332,7 +326,7 @@ mod tests {
         assert!(trust_server(1000, 0).is_err());
 
         let (left, _right) = UnixStream::pair().unwrap();
-        assert_eq!(peer_uid(&left).unwrap(), current_uid());
+        assert_eq!(peer_uid(&left).unwrap(), effective_uid());
     }
 
     #[test]

@@ -6,14 +6,13 @@ mod socket;
 #[cfg(test)]
 mod test_bus;
 
-use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
+use powerchord_core::process::effective_uid;
 use powerchord_core::{
     CoreError, FanRestoreOutcome, HardwareBackend, LinuxStandardBackend, MockNitro16Backend,
     PowerChordConfig,
@@ -67,10 +66,6 @@ struct Args {
     /// nothing on machines without a supported fan interface.
     #[arg(long, default_value_t = false, conflicts_with_all = ["mock", "read_only", "backend"])]
     restore_firmware_fans: bool,
-}
-
-fn current_uid() -> u32 {
-    fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000)
 }
 
 fn apply_request(backend: &mut dyn HardwareBackend, request: IpcRequest) -> IpcResponse {
@@ -210,7 +205,7 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         .config
         .unwrap_or_else(PowerChordConfig::default_config_path);
 
-    let uid = current_uid();
+    let uid = effective_uid();
     // Before the backend, which applies the saved profile to the hardware on creation.
     // Every desktop user may connect to the root daemon; `auth` decides what they may do.
     let socket_mode = if uid == 0 { 0o666 } else { 0o600 };

@@ -31,6 +31,12 @@ impl ProcessIdentity {
     }
 }
 
+/// The user this process acts as. Asks the kernel, because `/proc` may be missing or hidden.
+pub fn effective_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
 #[derive(Debug)]
 pub(crate) enum TerminateError {
     /// The listed process has exited, or its PID now belongs to another one.
@@ -159,8 +165,7 @@ mod tests {
             assert!(child.try_wait().unwrap().is_none(), "must still be running");
         }
 
-        // SAFETY: getuid cannot fail.
-        let uid = unsafe { libc::getuid() };
+        let uid = effective_uid();
         let result = terminate_verified(proc_root, child.id(), &expected, Some(uid + 1));
         assert!(matches!(result, Err(TerminateError::NotOwner)));
         assert!(child.try_wait().unwrap().is_none(), "must still be running");
@@ -191,7 +196,7 @@ mod tests {
 
     #[test]
     fn recognises_the_current_process() {
-        let uid = unsafe { libc::getuid() };
+        let uid = effective_uid();
         assert!(runs_entirely_as(Path::new("/proc"), std::process::id(), uid));
         assert!(!runs_entirely_as(Path::new("/proc"), std::process::id(), uid + 1));
     }
