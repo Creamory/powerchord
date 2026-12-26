@@ -117,7 +117,7 @@ impl PowerLimitPort for NvmlPort<'_> {
     }
     fn set_uw(&self, microwatts: u64) -> Result<(), PowerLimitError> {
         // Everything offered here came from the driver in milliwatts or is a whole watt.
-        let mw = u32::try_from(microwatts / 1000).ok().filter(|_| microwatts % 1000 == 0);
+        let mw = u32::try_from(microwatts / 1000).ok().filter(|_| microwatts.is_multiple_of(1000));
         let mw = mw.ok_or_else(|| PowerLimitError::Other("geçersiz güç değeri".into()))?;
         self.api.set_power_limit_mw(self.bdf, mw)
     }

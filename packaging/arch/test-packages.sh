@@ -43,7 +43,7 @@ done
 
 if [[ ${2:-} == --with-dkms ]]; then
   echo "== The Acer driver builds through DKMS"
-  pacman -S --noconfirm --needed dkms linux-headers
+  pacman -S --noconfirm --needed dkms linux linux-headers
   pacman -U --noconfirm "${acer[0]}"
   status=$(dkms status powerchord-acer-wmi)
   echo "$status"
