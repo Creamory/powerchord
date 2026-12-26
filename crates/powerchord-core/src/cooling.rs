@@ -238,6 +238,7 @@ impl CoolingController {
         if read_only || !vendor.has_fan_control() {
             return Ok(());
         }
+        self.fallback = None;
         let result = restore_with_retry(vendor);
         self.applied = result.is_ok().then_some(FanCommand::FIRMWARE);
         self.write_error = result.as_ref().err().map(ToString::to_string);

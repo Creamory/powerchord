@@ -372,6 +372,7 @@ fn shutdown_restores_firmware_control_and_ends_all_fan_writes() {
     let mut backend = custom(&tree);
     backend.shutdown().unwrap();
     assert_eq!(tree.fan(), "0,0");
+    assert_eq!(status(&backend).state, FanControlState::Firmware);
     backend.shutdown().unwrap();
     // A client request or tick that was already queued must not take the fans back.
     backend.set_fan_mode(FanMode::Max).unwrap();
