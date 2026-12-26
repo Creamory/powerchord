@@ -12,7 +12,8 @@
 //!    following its curve. A running GPU without a readable temperature is a failure (rule 1).
 //! 5. Full speed set by someone else, such as the Acer turbo key, stays until it is cleared there or
 //!    the user chooses a profile, fan mode or curve here. Automation, holds, AC changes and resume
-//!    leave it alone. That key also overclocks, so lowering the fans would be unsafe.
+//!    leave it alone. That key also overclocks, so lowering the fans would be unsafe. Drivers lower
+//!    them as a side effect of a platform profile or AC change; full speed is put back then.
 //!
 //! Rule 5 has limits, because all that can be seen is a readback of 100 % for both fans:
 //!
@@ -152,6 +153,10 @@ pub struct CoolingController {
     left_max: bool,
     /// Full speed was set by someone else and is left alone.
     external_max: bool,
+    /// That speed was lost as a side effect and has to be put back.
+    lost_max: bool,
+    /// Ticks for which its loss is put down to the last power event.
+    power_event_ticks: u32,
     stopped: bool,
 }
 
@@ -176,6 +181,7 @@ impl CoolingController {
     pub fn power_event(&mut self) {
         // Firmware may refuse speeds on battery only.
         self.refuses_speeds = false;
+        self.power_event_ticks = REASSERT_TICKS;
         self.distrust_record();
     }
 
@@ -225,23 +231,66 @@ impl CoolingController {
     pub fn claim(&mut self) {
         self.left_max = false;
         self.external_max = false;
+        self.lost_max = false;
     }
 
-    /// Whether someone else set full speed. Failing to read the setting does not end that.
-    fn yields_to_external_max(&mut self, vendor: &dyn VendorExtension) -> bool {
-        let unreadable = match vendor.read_fan_command() {
-            Some(seen) => {
-                self.external_max = self.left_max && seen == FanCommand::MAX;
-                None
-            }
-            None => Some("fan ayarı okunamıyor".to_string()),
+    /// Runs `change`, which may make the driver lower the fans, and keeps full speed set by someone
+    /// else in force. After a change the user asked for, [`claim`](Self::claim) comes first.
+    pub fn keep_external_max<R>(
+        &mut self,
+        vendor: Option<&mut (dyn VendorExtension + 'static)>,
+        read_only: bool,
+        change: impl FnOnce() -> R,
+    ) -> R {
+        let vendor = vendor.filter(|v| !self.stopped && !read_only && v.has_fan_control());
+        let Some(vendor) = vendor else {
+            return change();
         };
+        self.watch_external_max(vendor.read_fan_command());
+        let result = change();
+        let seen = vendor.read_fan_command();
+        self.lost_max |= self.external_max && seen != Some(FanCommand::MAX);
+        if self.lost_max && seen.is_some() {
+            self.put_back_max(vendor);
+        }
+        result
+    }
+
+    /// Keeps track of full speed set by someone else. Failing to read the setting does not end it.
+    fn watch_external_max(&mut self, seen: Option<FanCommand>) {
+        match seen {
+            Some(FanCommand::MAX) => {
+                self.external_max = self.left_max;
+                self.lost_max = false;
+            }
+            Some(_) if self.external_max && (self.lost_max || self.power_event_ticks > 0) => {
+                self.lost_max = true;
+            }
+            Some(_) => self.external_max = false,
+            None => {}
+        }
+    }
+
+    fn put_back_max(&mut self, vendor: &mut dyn VendorExtension) {
+        vendor.invalidate_fan_state();
+        let result = vendor.apply_fan_command(FanCommand::MAX, false);
+        self.lost_max = result.is_err();
+        self.write_error = result.err().map(|err| err.to_string());
+    }
+
+    /// Whether someone else set full speed, which is then all there is to look after.
+    fn yields_to_external_max(&mut self, vendor: &mut dyn VendorExtension) -> bool {
+        let seen = vendor.read_fan_command();
+        self.watch_external_max(seen);
         if self.external_max {
             self.applied = None;
-            self.write_error = unreadable;
+            self.write_error = seen.is_none().then(|| "fan ayarı okunamıyor".to_string());
             self.fallback = None;
             self.reset_curves();
             self.forget_sources();
+            if self.lost_max && seen.is_some() {
+                self.put_back_max(vendor);
+            }
         }
         self.external_max
     }
@@ -257,7 +306,9 @@ impl CoolingController {
         if self.stopped || read_only || !vendor.has_fan_control() {
             return;
         }
-        if self.yields_to_external_max(vendor) {
+        let yields = self.yields_to_external_max(vendor);
+        self.power_event_ticks = self.power_event_ticks.saturating_sub(1);
+        if yields {
             return;
         }
         if self.reassert_ticks > 0 {
@@ -346,7 +397,7 @@ impl CoolingController {
             return Ok(());
         }
         self.fallback = None;
-        self.external_max = false;
+        self.claim();
         let result = restore_with_retry(vendor);
         self.applied = result.is_ok().then_some(FanCommand::FIRMWARE);
         self.write_error = result.as_ref().err().map(ToString::to_string);

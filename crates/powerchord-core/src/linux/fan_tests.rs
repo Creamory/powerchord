@@ -2,6 +2,7 @@
 //! NVML driver and a fake fan interface. The rest is in `tests/cooling.rs`.
 
 use super::*;
+use crate::control::fault::{self, Fault};
 use crate::fan::{FanCommand, FanCurveState};
 use crate::gpu::VENDOR_NVIDIA;
 use crate::gpu_power::{PowerLimitError, PowerLimits};
@@ -450,6 +451,151 @@ fn full_speed_set_elsewhere_is_not_overwritten_while_it_cannot_be_read() {
     b.tick();
     b.set_chord_hold(Some(ChordId::Low)).unwrap();
     assert!(fans.state().writes.is_empty());
+}
+
+/// A platform profile whose driver returns the fans to the firmware with every change, and AC.
+fn add_platform_profile(t: &TempTree, fans: &FakeFans) -> PathBuf {
+    write_file(&t.sys.join("firmware/acpi/platform_profile_choices"), "low-power balanced performance");
+    let path = t.sys.join("firmware/acpi/platform_profile");
+    write_file(&path, "custom");
+    let fans = fans.clone();
+    let resets = move || fans.state().current = Some(FanCommand::FIRMWARE);
+    fault::inject(&path, Fault::Also(std::rc::Rc::new(resets)));
+    write_file(&t.sys.join("class/power_supply/AC/type"), "Mains");
+    write_file(&t.sys.join("class/power_supply/AC/online"), "1");
+    path
+}
+
+#[test]
+fn full_speed_set_elsewhere_survives_an_automatic_platform_profile_change() {
+    type Change = fn(&TempTree, &mut LinuxStandardBackend);
+    let changes: [(&str, Change); 4] = [
+        ("hold", |_, b| b.set_chord_hold(Some(ChordId::Low)).unwrap()),
+        ("unrelated edit", |_, b| {
+            let mut profile = b.config.active_profile().clone();
+            profile.platform_profile = crate::chord::PlatformProfile::LowPower;
+            b.update_chord_profile(profile).unwrap();
+        }),
+        ("automation", |t, b| {
+            write_file(&t.sys.join("class/power_supply/AC/online"), "0");
+            b.tick();
+        }),
+        ("revalidation", |t, b| {
+            // Something else changed it, so the same request is written again.
+            write_file(&t.sys.join("firmware/acpi/platform_profile"), "custom");
+            b.revalidate_controls(true);
+        }),
+    ];
+    // Noticed by a tick before the change, or not yet.
+    for ((what, change), noticed) in changes.iter().flat_map(|c| [(c, true), (c, false)]) {
+        let case = format!("{what}, noticed: {noticed}");
+        let t = cpu_tree("turbo-platform");
+        let (mut b, fans) = with_fans(&t);
+        let path = add_platform_profile(&t, &fans);
+        b.set_chord(ChordId::Medium).unwrap();
+        b.set_fan_mode(FanMode::Custom).unwrap();
+        b.tick();
+        let ours = fans.state().current;
+        assert_ne!(ours, Some(FanCommand::FIRMWARE));
+        fans.state().current = Some(FanCommand::MAX);
+        if noticed {
+            b.tick();
+        }
+        let before = fault::writes("platform_profile").len();
+        change(&t, &mut b);
+        assert!(fault::writes("platform_profile").len() > before, "{case}");
+        assert_eq!(fans.state().current, Some(FanCommand::MAX), "{case}");
+        let state = |b: &LinuxStandardBackend| {
+            b.snapshot().telemetry.sensors.unwrap().fan_control.state
+        };
+        for _ in 0..5 {
+            b.tick();
+            assert_eq!(fans.state().current, Some(FanCommand::MAX), "{case}");
+            assert_eq!(state(&b), crate::cooling::FanControlState::Max, "{case}");
+        }
+
+        // It still ends where it was set, or with a choice made here.
+        fans.state().current = Some(FanCommand::FIRMWARE);
+        b.set_chord_hold(None).unwrap();
+        b.tick();
+        assert_ne!(fans.state().current, Some(FanCommand::MAX), "{case}");
+        fans.state().current = Some(FanCommand::MAX);
+        b.tick();
+        write_file(&path, "custom");
+        fans.state().writes.clear();
+        b.set_chord(ChordId::Medium).unwrap();
+        assert_ne!(fans.state().current, Some(FanCommand::MAX), "{case}");
+        assert!(!fans.state().writes.contains(&FanCommand::MAX), "{case}");
+    }
+}
+
+#[test]
+fn full_speed_that_could_not_be_put_back_is_retried() {
+    let t = cpu_tree("turbo-put-back");
+    let (mut b, fans) = with_fans(&t);
+    add_platform_profile(&t, &fans);
+    b.tick();
+    fans.state().current = Some(FanCommand::MAX);
+    fans.state().refuses_manual_speeds = true;
+    b.set_chord_hold(Some(ChordId::Low)).unwrap();
+    for _ in 0..5 {
+        b.tick();
+        assert_eq!(fans.state().current, Some(FanCommand::FIRMWARE));
+        let snapshot = b.snapshot();
+        let status = snapshot.telemetry.sensors.unwrap().fan_control;
+        assert_eq!(status.state, crate::cooling::FanControlState::Failed);
+        assert!(!snapshot.telemetry.warnings.is_empty());
+    }
+    fans.state().refuses_manual_speeds = false;
+    b.tick();
+    assert_eq!(fans.state().current, Some(FanCommand::MAX));
+    fans.state().current = Some(FanCommand::FIRMWARE);
+    b.tick();
+    assert_eq!(fans.state().current, Some(FanCommand::FIRMWARE), "cleared by its owner");
+
+    // A choice made here ends the attempts.
+    fans.state().current = Some(FanCommand::MAX);
+    b.tick();
+    fans.state().refuses_manual_speeds = true;
+    b.set_chord_hold(None).unwrap();
+    b.set_fan_mode(FanMode::Auto).unwrap();
+    fans.state().refuses_manual_speeds = false;
+    b.tick();
+    assert_eq!(fans.state().current, Some(FanCommand::FIRMWARE));
+}
+
+#[test]
+fn speeds_swapped_in_by_the_driver_after_an_ac_change_do_not_end_full_speed() {
+    let t = cpu_tree("turbo-ac-swap");
+    let (mut b, fans) = with_fans(&t);
+    add_platform_profile(&t, &fans);
+    b.config.automation.auto_low_on_battery = false;
+    b.set_fan_mode(FanMode::Custom).unwrap();
+    b.tick();
+    let saved = fans.state().current;
+    // The driver may be faster or slower than our own look at the power source.
+    for delay in 0..crate::cooling::REASSERT_TICKS {
+        write_file(&t.sys.join("class/power_supply/AC/online"), "1");
+        for _ in 0..5 {
+            b.tick();
+        }
+        fans.state().current = Some(FanCommand::MAX);
+        b.tick();
+        write_file(&t.sys.join("class/power_supply/AC/online"), "0");
+        for _ in 0..delay {
+            b.tick();
+        }
+        fans.state().current = saved;
+        b.tick();
+        assert_eq!(fans.state().current, Some(FanCommand::MAX), "after {delay} ticks");
+        for _ in 0..5 {
+            b.tick();
+        }
+        assert_eq!(fans.state().current, Some(FanCommand::MAX), "after {delay} ticks");
+        fans.state().current = Some(FanCommand::FIRMWARE);
+        b.tick();
+        assert_eq!(fans.state().current, saved, "the key works again after {delay} ticks");
+    }
 }
 
 #[test]

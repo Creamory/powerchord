@@ -315,9 +315,12 @@ impl LinuxStandardBackend {
     pub(super) fn apply_power_controls(&mut self, profile: &ChordProfile) {
         let (root, read_only) = (&self.sysfs_root, self.read_only);
 
-        // The platform profile goes first: firmware may reset CPU preferences when it changes.
-        let mut states =
-            vec![platform::apply_platform_profile(root, profile.platform_profile, read_only)];
+        // The platform profile goes first: firmware may reset CPU preferences when it changes. The
+        // Acer driver also returns the fans to the firmware for the quiet ones.
+        let platform = self.cooling.keep_external_max(self.vendor.as_deref_mut(), read_only, || {
+            platform::apply_platform_profile(root, profile.platform_profile, read_only)
+        });
+        let mut states = vec![platform];
         states.extend(cpu::apply_epp(root, profile.cpu_epp, read_only));
         states.push(cpu::apply_boost(root, profile.cpu_boost, read_only));
         states.extend(self.power.deep_power_save.apply(

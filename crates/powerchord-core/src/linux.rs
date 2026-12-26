@@ -505,6 +505,9 @@ impl LinuxStandardBackend {
     /// Applies everything it can and samples again. An error means that the fan interface is
     /// broken; it is also surfaced in the snapshot and retried by the next tick.
     fn apply_active_profile(&mut self, origin: RequestOrigin) -> Result<(), CoreError> {
+        if origin == RequestOrigin::User {
+            self.cooling.claim();
+        }
         self.apply_profile_settings();
         self.apply_fan_mode(origin)
     }
