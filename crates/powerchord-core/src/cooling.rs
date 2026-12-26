@@ -10,6 +10,8 @@
 //!    state, and only once the firmware is confirmed to have been in control.
 //! 4. A suspended GPU has no temperature. Its fan is left to the firmware while the CPU fan keeps
 //!    following its curve. A running GPU without a readable temperature is a failure (rule 1).
+//! 5. Full speed set by someone else, such as the Acer turbo key, stays until it is cleared there or
+//!    a mode is requested here. That key also overclocks, so lowering the fans would be unsafe.
 //!
 //! The desired state is submitted every tick. The provider skips the write when its own record
 //! and the readback both show it, so changes made behind our back are corrected within a second.
@@ -125,6 +127,8 @@ pub struct CoolingController {
     reassert_ticks: u32,
     /// Ticks since a manual speed was last rewritten.
     manual_ticks: u32,
+    /// Full speed was set by someone else and is left alone.
+    external_max: bool,
     stopped: bool,
 }
 
@@ -167,6 +171,7 @@ impl CoolingController {
         if self.stopped || read_only || !vendor.has_fan_control() {
             return Ok(());
         }
+        self.external_max = false;
         // Applying a profile can change firmware fan behaviour, so do not trust the record.
         vendor.invalidate_fan_state();
         let command = match mode {
@@ -197,6 +202,15 @@ impl CoolingController {
         read_only: bool,
     ) {
         if self.stopped || read_only || !vendor.has_fan_control() {
+            return;
+        }
+        // `applied` is what we confirmed last, so a readback of full speed came from elsewhere.
+        self.external_max = self.applied.is_some_and(|ours| ours != FanCommand::MAX)
+            && vendor.read_fan_command() == Some(FanCommand::MAX);
+        if self.external_max {
+            self.fallback = None;
+            self.reset_curves();
+            self.forget_sources();
             return;
         }
         if self.reassert_ticks > 0 {
@@ -294,6 +308,16 @@ impl CoolingController {
             return FanControlStatus {
                 state: FanControlState::ReadOnly,
                 ..FanControlStatus::default()
+            };
+        }
+        if self.external_max {
+            return FanControlStatus {
+                state: FanControlState::Max,
+                reason: Some(
+                    "Fanlar turbo tuşu veya başka bir araç tarafından tam hıza alındı".to_string(),
+                ),
+                cpu_duty_pct: FanCommand::MAX.cpu,
+                gpu_duty_pct: FanCommand::MAX.gpu,
             };
         }
         let applied = self.applied.unwrap_or(FanCommand::FIRMWARE);

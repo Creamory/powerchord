@@ -689,3 +689,33 @@ fn switching_profiles_reports_a_broken_fan_interface() {
         assert_ne!(tree.fan(), "20,20");
     }
 }
+
+#[test]
+fn full_speed_from_the_turbo_key_is_kept_until_it_is_cleared() {
+    for mode in [FanMode::Auto, FanMode::Custom] {
+        let tree = Tree::acer();
+        let mut backend = custom(&tree);
+        backend.set_fan_mode(mode).unwrap();
+        backend.tick();
+        let ours = tree.fan();
+        assert_ne!(ours, "100,100");
+
+        tree.write(FAN_SPEED, "100,100\n");
+        for _ in 0..70 {
+            backend.tick();
+        }
+        assert_eq!(tree.fan(), "100,100", "the overclock stays on, so the fans must too");
+        assert_eq!(status(&backend).state, FanControlState::Max);
+        assert!(status(&backend).reason.is_some());
+
+        tree.write(FAN_SPEED, "0,0\n");
+        backend.tick();
+        assert_eq!(tree.fan(), ours);
+
+        // An explicit request here wins over the key.
+        tree.write(FAN_SPEED, "100,100\n");
+        backend.tick();
+        backend.set_fan_mode(FanMode::Auto).unwrap();
+        assert_eq!(tree.fan(), "0,0");
+    }
+}
