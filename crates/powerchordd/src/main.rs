@@ -57,7 +57,7 @@ struct Args {
 
     /// Return the fans to firmware control and exit. For recovery after a crashed daemon. Does
     /// nothing on machines without a supported fan interface.
-    #[arg(long, default_value_t = false, conflicts_with_all = ["mock", "read_only"])]
+    #[arg(long, default_value_t = false, conflicts_with_all = ["mock", "read_only", "backend"])]
     restore_firmware_fans: bool,
 }
 
@@ -396,13 +396,16 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
+    const RESTORE: &str = "--restore-firmware-fans";
+
     #[test]
     fn fan_restore_flag_is_exclusive_with_modes_that_must_not_write() {
-        assert!(Args::try_parse_from(["powerchordd", "--restore-firmware-fans"]).is_ok());
-        for other in ["--mock", "--read-only"] {
-            assert!(
-                Args::try_parse_from(["powerchordd", "--restore-firmware-fans", other]).is_err()
-            );
+        assert!(Args::try_parse_from(["powerchordd", RESTORE]).is_ok());
+        for other in ["--mock", "--read-only", "--backend=mock"] {
+            for args in [[RESTORE, other], [other, RESTORE]] {
+                let args = ["powerchordd"].into_iter().chain(args);
+                assert!(Args::try_parse_from(args).is_err(), "{other}");
+            }
         }
     }
 
