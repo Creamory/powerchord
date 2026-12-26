@@ -11,7 +11,7 @@ use crate::clock::{Clock, ResumeDetector, SystemClock};
 use crate::config::{AutomationConfig, KeyboardConfig, PowerChordConfig, ThemeId, UsbOffCharging};
 use crate::control::control_id;
 use crate::device::{DeviceCapabilities, DeviceInfo};
-use crate::cooling::{CoolingController, CoolingInputs};
+use crate::cooling::{CoolingController, CoolingInputs, RequestOrigin};
 use crate::display::{is_internal_panel_name, DisplayReport, DisplayReportSlot};
 use crate::fan::FanCurve;
 use crate::gpu::{enumerate_gpus, GpuDevice, GpuRole};
@@ -472,9 +472,9 @@ impl LinuxStandardBackend {
 
     /// Applies everything it can and samples again. An error means that the fan interface is
     /// broken; it is also surfaced in the snapshot and retried by the next tick.
-    fn apply_active_profile(&mut self) -> Result<(), CoreError> {
+    fn apply_active_profile(&mut self, origin: RequestOrigin) -> Result<(), CoreError> {
         self.apply_profile_settings();
-        self.apply_fan_mode()
+        self.apply_fan_mode(origin)
     }
 
     /// Everything in the active profile except the fans.
@@ -533,9 +533,9 @@ impl LinuxStandardBackend {
     }
 
     /// Puts the fan mode of the active profile in force, based on samples taken now.
-    fn apply_fan_mode(&mut self) -> Result<(), CoreError> {
+    fn apply_fan_mode(&mut self, origin: RequestOrigin) -> Result<(), CoreError> {
         self.refresh_telemetry();
-        self.run_cooling(true)
+        self.run_cooling(Some(origin))
     }
 
     /// The firmware has the fans at this point. Curves start with the first tick, full speed at
@@ -544,7 +544,7 @@ impl LinuxStandardBackend {
         if self.config.active_profile().fan_mode == FanMode::Custom {
             self.cooling.power_event();
         } else {
-            let _ = self.run_cooling(true);
+            let _ = self.run_cooling(Some(RequestOrigin::Automatic));
         }
         self.refresh_fan_capabilities();
     }
@@ -552,7 +552,7 @@ impl LinuxStandardBackend {
     /// Runs the fan policy on fresh samples, for a tick or for a newly requested profile. If the
     /// system slept or stalled since they were taken, they are taken again, and if that does not
     /// help the firmware gets the fans.
-    fn run_cooling(&mut self, requested: bool) -> Result<(), CoreError> {
+    fn run_cooling(&mut self, request: Option<RequestOrigin>) -> Result<(), CoreError> {
         if self.vendor.is_none() {
             return Ok(());
         }
@@ -575,8 +575,8 @@ impl LinuxStandardBackend {
             gpu_power: self.gpu_power,
         };
         let profile = self.config.active_profile();
-        let result = if requested {
-            self.cooling.request(profile, inputs, ext, self.read_only)
+        let result = if let Some(origin) = request {
+            self.cooling.request(profile, inputs, origin, ext, self.read_only)
         } else {
             self.cooling.step(profile, inputs, ext, self.read_only);
             Ok(())
@@ -630,7 +630,11 @@ impl LinuxStandardBackend {
             self.manual_override = true;
         }
         self.persist_config();
-        self.apply_active_profile()
+        self.apply_active_profile(if is_manual {
+            RequestOrigin::User
+        } else {
+            RequestOrigin::Automatic
+        })
     }
 
     /// Stops a process from the last snapshot. With an `owner`, only if it belongs to that user.
@@ -1117,7 +1121,7 @@ impl HardwareBackend for LinuxStandardBackend {
         self.run_automation();
         self.revalidate_controls(resumed);
         // Last, so that the fan setting survives platform profile and driver side effects.
-        let _ = self.run_cooling(false);
+        let _ = self.run_cooling(None);
     }
 
     fn shutdown(&mut self) -> Result<(), CoreError> {
@@ -1148,7 +1152,7 @@ impl HardwareBackend for LinuxStandardBackend {
     fn set_fan_mode(&mut self, mode: FanMode) -> Result<(), CoreError> {
         self.config.active_profile_mut().fan_mode = mode;
         self.persist_config();
-        self.apply_fan_mode()
+        self.apply_fan_mode(RequestOrigin::User)
     }
 
     fn set_dgpu_tgp_limit(&mut self, watts: u16) -> Result<(), CoreError> {
@@ -1160,10 +1164,16 @@ impl HardwareBackend for LinuxStandardBackend {
         profile.cpu_fan_curve.normalize();
         profile.gpu_fan_curve.normalize();
         let id = profile.id;
+        let fans = |p: &ChordProfile| (p.fan_mode, p.cpu_fan_curve.clone(), p.gpu_fan_curve.clone());
+        let origin = if fans(&profile) == fans(self.config.profile(id)) {
+            RequestOrigin::Automatic
+        } else {
+            RequestOrigin::User
+        };
         self.config.profiles.insert(id, profile);
         self.persist_config();
         if id == self.config.active_chord {
-            return self.apply_active_profile();
+            return self.apply_active_profile(origin);
         }
         self.refresh_telemetry();
         Ok(())
@@ -1179,6 +1189,9 @@ impl HardwareBackend for LinuxStandardBackend {
         profile.cpu_fan_curve = cpu_curve.normalized();
         profile.gpu_fan_curve = gpu_curve.normalized();
         profile.fan_mode = FanMode::Custom;
+        if chord == self.config.active_chord {
+            self.cooling.claim();
+        }
         self.persist_config();
         Ok(())
     }
@@ -1539,7 +1552,7 @@ mod tests {
 
         let mut backend = LinuxStandardBackend::with_roots(sysfs, procfs, None, false, false);
         backend.config.active_profile_mut().brightness_pct = Some(50);
-        backend.apply_active_profile().unwrap();
+        backend.apply_active_profile(RequestOrigin::User).unwrap();
         assert_eq!(read_trimmed(&bl.join("brightness")).as_deref(), Some("32768"));
 
         let _ = fs::remove_dir_all(&base);

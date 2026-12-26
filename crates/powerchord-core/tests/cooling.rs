@@ -799,3 +799,114 @@ fn choosing_a_custom_profile_applies_its_curve_to_the_current_temperature() {
     backend.set_chord(ChordId::MaxLlm).unwrap();
     assert_eq!(tree.fan(), "92,0");
 }
+
+/// Turns the turbo key on, as the driver reports it.
+fn press_turbo(tree: &Tree) {
+    tree.write(FAN_SPEED, "100,100\n");
+}
+
+#[test]
+fn only_an_explicit_choice_ends_full_speed_from_the_turbo_key() {
+    // Noticed by a tick before the automatic change, or not yet.
+    for noticed in [true, false] {
+        let tree = Tree::acer();
+        let clock = TestClock::default();
+        let mut backend = tree.backend_with(false, &clock);
+        backend.set_chord(ChordId::MaxLlm).unwrap();
+        backend.tick();
+        let mut kept = |what: &str, change: &mut dyn FnMut(&mut LinuxStandardBackend)| {
+            press_turbo(&tree);
+            if noticed {
+                backend.tick();
+            }
+            change(&mut backend);
+            assert_eq!(tree.fan(), "100,100", "{what}, noticed: {noticed}");
+            for _ in 0..5 {
+                backend.tick();
+            }
+            assert_eq!(tree.fan(), "100,100", "{what}, noticed: {noticed}");
+            assert_eq!(status(&backend).state, FanControlState::Max);
+        };
+        kept("hold", &mut |b| b.set_chord_hold(Some(ChordId::Low)).unwrap());
+        kept("release", &mut |b| b.set_chord_hold(None).unwrap());
+        kept("resume", &mut |b| {
+            clock.suspend(3600);
+            b.tick();
+        });
+        for online in ["0\n", "1\n"] {
+            kept("AC automation", &mut |b| {
+                tree.write("class/power_supply/ACAD/online", online);
+                b.tick();
+            });
+        }
+        kept("unrelated edit", &mut |b| {
+            let mut profile = b.snapshot().config.active_profile().clone();
+            profile.lcd_overdrive = !profile.lcd_overdrive;
+            b.update_chord_profile(profile).unwrap();
+        });
+        assert_eq!(backend.snapshot().active_chord, ChordId::MaxLlm);
+
+        type Choice = fn(&mut LinuxStandardBackend);
+        let choices: [Choice; 4] = [
+            |b| b.set_chord(ChordId::MaxLlm).unwrap(),
+            |b| b.set_fan_mode(FanMode::Custom).unwrap(),
+            |b| {
+                let mut profile = b.snapshot().config.active_profile().clone();
+                profile.cpu_fan_curve.points[0].speed_pct += 1;
+                b.update_chord_profile(profile).unwrap();
+            },
+            |b| {
+                let profile = b.snapshot().config.active_profile().clone();
+                b.set_fan_curves(profile.id, profile.cpu_fan_curve, profile.gpu_fan_curve).unwrap();
+            },
+        ];
+        for choose in choices {
+            press_turbo(&tree);
+            if noticed {
+                backend.tick();
+            }
+            choose(&mut backend);
+            backend.tick();
+            assert_eq!(tree.fan(), "41,0", "noticed: {noticed}");
+        }
+    }
+}
+
+#[test]
+fn full_speed_from_the_turbo_key_survives_failed_reads_and_writes() {
+    let tree = Tree::acer();
+    let mut backend = custom(&tree);
+    press_turbo(&tree);
+    backend.tick();
+    tree.break_fan();
+    backend.tick();
+    assert_eq!(status(&backend).state, FanControlState::Failed);
+    assert_eq!(status(&backend).cpu_duty_pct, None);
+    tree.repair_fan("100,100\n");
+    backend.tick();
+    assert_eq!(tree.fan(), "100,100");
+    assert_eq!(status(&backend).state, FanControlState::Max);
+    assert!(backend.snapshot().telemetry.warnings.is_empty());
+
+    // Our own write failed just before the key was pressed.
+    tree.write(FAN_SPEED, "0,0\n");
+    backend.tick();
+    tree.break_fan();
+    backend.tick();
+    tree.repair_fan("100,100\n");
+    backend.tick();
+    assert_eq!(tree.fan(), "100,100");
+}
+
+#[test]
+fn our_own_full_speed_is_never_mistaken_for_the_turbo_key() {
+    let tree = Tree::acer();
+    let mut backend = tree.backend();
+    backend.set_fan_mode(FanMode::Max).unwrap();
+    // Leaving full speed fails once, so the readback still shows it afterwards.
+    tree.break_fan();
+    backend.set_chord_hold(Some(ChordId::Low)).unwrap_err();
+    tree.repair_fan("100,100\n");
+    backend.tick();
+    assert_eq!(tree.fan(), "0,0");
+}

@@ -11,7 +11,15 @@
 //! 4. A suspended GPU has no temperature. Its fan is left to the firmware while the CPU fan keeps
 //!    following its curve. A running GPU without a readable temperature is a failure (rule 1).
 //! 5. Full speed set by someone else, such as the Acer turbo key, stays until it is cleared there or
-//!    a mode is requested here. That key also overclocks, so lowering the fans would be unsafe.
+//!    the user chooses a profile, fan mode or curve here. Automation, holds, AC changes and resume
+//!    leave it alone. That key also overclocks, so lowering the fans would be unsafe.
+//!
+//! Rule 5 has limits, because all that can be seen is a readback of 100 % for both fans:
+//!
+//! - While PowerChord itself commands full speed, by mode or by curve, a press of the key changes
+//!   nothing visible. The fans then follow PowerChord, as if the key had not been pressed.
+//! - Full speed found when taking over an interface counts as left behind by a crashed run.
+//! - Stopping the daemon returns the fans to the firmware in any case.
 //!
 //! The desired state is submitted every tick. The provider skips the write when its own record
 //! and the readback both show it, so changes made behind our back are corrected within a second.
@@ -73,6 +81,15 @@ pub struct FanControlStatus {
     pub gpu_duty_pct: Option<u8>,
 }
 
+/// Who wants a profile to be put in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOrigin {
+    /// Somebody chose this profile, fan mode or curve.
+    User,
+    /// Automation, a profile hold or a change that does not concern the fans.
+    Automatic,
+}
+
 /// Temperatures for one evaluation.
 #[derive(Debug, Clone, Copy)]
 pub struct CoolingInputs<'a> {
@@ -127,6 +144,9 @@ pub struct CoolingController {
     reassert_ticks: u32,
     /// Ticks since a manual speed was last rewritten.
     manual_ticks: u32,
+    /// Something other than full speed was confirmed since we last asked for full speed. If it
+    /// shows up in the readback now, someone else has set it.
+    left_max: bool,
     /// Full speed was set by someone else and is left alone.
     external_max: bool,
     stopped: bool,
@@ -166,6 +186,7 @@ impl CoolingController {
         &mut self,
         profile: &ChordProfile,
         inputs: CoolingInputs<'_>,
+        origin: RequestOrigin,
         vendor: &mut dyn VendorExtension,
         read_only: bool,
     ) -> Result<(), CoreError> {
@@ -173,7 +194,12 @@ impl CoolingController {
         if self.stopped || read_only || !vendor.has_fan_control() {
             return Ok(());
         }
-        self.external_max = false;
+        if origin == RequestOrigin::User {
+            self.claim();
+        }
+        if self.yields_to_external_max(vendor) {
+            return Ok(());
+        }
         // Applying a profile can change firmware fan behaviour, so do not trust the record.
         vendor.invalidate_fan_state();
         // Switching between custom profiles must not skip the recovery period.
@@ -182,6 +208,31 @@ impl CoolingController {
         }
         self.evaluate(profile, inputs, vendor, false)
             .map_err(|err| CoreError::InvalidParameter(format!("Fan ayarı yazılamadı: {err}")))
+    }
+
+    /// Ends full speed set by someone else with the next step, because the user wants to.
+    pub fn claim(&mut self) {
+        self.left_max = false;
+        self.external_max = false;
+    }
+
+    /// Whether someone else set full speed. Failing to read the setting does not end that.
+    fn yields_to_external_max(&mut self, vendor: &dyn VendorExtension) -> bool {
+        let unreadable = match vendor.read_fan_command() {
+            Some(seen) => {
+                self.external_max = self.left_max && seen == FanCommand::MAX;
+                None
+            }
+            None => Some("fan ayarı okunamıyor".to_string()),
+        };
+        if self.external_max {
+            self.applied = None;
+            self.write_error = unreadable;
+            self.fallback = None;
+            self.reset_curves();
+            self.forget_sources();
+        }
+        self.external_max
     }
 
     /// Runs the policy once. Call exactly once per tick.
@@ -195,13 +246,7 @@ impl CoolingController {
         if self.stopped || read_only || !vendor.has_fan_control() {
             return;
         }
-        // `applied` is what we confirmed last, so a readback of full speed came from elsewhere.
-        self.external_max = self.applied.is_some_and(|ours| ours != FanCommand::MAX)
-            && vendor.read_fan_command() == Some(FanCommand::MAX);
-        if self.external_max {
-            self.fallback = None;
-            self.reset_curves();
-            self.forget_sources();
+        if self.yields_to_external_max(vendor) {
             return;
         }
         if self.reassert_ticks > 0 {
@@ -290,6 +335,7 @@ impl CoolingController {
             return Ok(());
         }
         self.fallback = None;
+        self.external_max = false;
         let result = restore_with_retry(vendor);
         self.applied = result.is_ok().then_some(FanCommand::FIRMWARE);
         self.write_error = result.as_ref().err().map(ToString::to_string);
@@ -321,7 +367,7 @@ impl CoolingController {
                 ..FanControlStatus::default()
             };
         }
-        if self.external_max {
+        if self.external_max && self.is_working() {
             return FanControlStatus {
                 state: FanControlState::Max,
                 reason: Some(
@@ -433,6 +479,9 @@ impl CoolingController {
         command: FanCommand,
         vendor: &mut dyn VendorExtension,
     ) -> Result<(), String> {
+        if command == FanCommand::MAX {
+            self.left_max = false;
+        }
         let result = vendor.apply_fan_command(command, false);
         self.record(command, result)
     }
@@ -444,6 +493,7 @@ impl CoolingController {
     ) -> Result<(), String> {
         let result = result.map_err(|err| err.to_string());
         self.applied = result.is_ok().then_some(command);
+        self.left_max |= result.is_ok() && command != FanCommand::MAX;
         self.write_error = result.clone().err();
         result
     }
