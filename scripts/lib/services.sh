@@ -7,7 +7,8 @@
 # the marker files of the first release. If systemd cannot tell us a state, nothing is changed.
 #
 # $state/previous exists only while an install is in progress. It is a complete snapshot made
-# before the first change, so a rollback also works after a crash.
+# before the first change, so a rollback also works after a crash. Without its "daemon" file it
+# belongs to an installation with --no-init, which covers files only.
 
 # They serve the same D-Bus names or write the same power and fan controls.
 # shellcheck disable=SC2034 # used by install.sh
@@ -91,7 +92,7 @@ daemon_stays_running() {
 }
 
 has_managed_state() {
-  [[ -e $state/services || -d $state/previous ]] || compgen -G "$state/*.masked" >/dev/null
+  [[ -e $state/services || -e $state/previous/daemon ]] || compgen -G "$state/*.masked" >/dev/null
 }
 
 is_recorded() {
@@ -196,24 +197,76 @@ restore_services_except() {
   return "$failed"
 }
 
+# Copies the installed files to $state/previous.tmp.
+save_files() {
+  rm -rf -- "${state:?}/previous.tmp"
+  mkdir -p "$state/previous.tmp/files" || return 1
+  save_previous() {
+    [[ -e $root$3 ]] || return 0
+    mkdir -p "$state/previous.tmp/files${3%/*}" &&
+      cp -a -- "$root$3" "$state/previous.tmp/files$3"
+  }
+  powerchord_files save_previous
+}
+
+# Returns every file to its state in $state/previous. Keeps going after errors.
+restore_files() {
+  local failed=0
+  restore_previous() {
+    local saved=$state/previous/files$3
+    if [[ -e $saved ]]; then
+      cp -a -- "$saved" "$root$3.powerchord-new" && mv -f -- "$root$3.powerchord-new" "$root$3"
+    else
+      rm -f -- "$root${3:?}" "$root${3:?}.powerchord-new"
+    fi || failed=1
+  }
+  powerchord_files restore_previous
+  return "$failed"
+}
+
+# Transaction for --no-init: covers the files and never asks systemd.
+begin_file_transaction() {
+  if [[ -e $state/previous/daemon ]]; then
+    warn "An interrupted installation manages systemd services. Nothing was changed."
+    warn "Run $0 without --no-init on the running system."
+    return 1
+  fi
+  install -d -m755 "$state"
+  if [[ -d $state/previous ]]; then
+    warn "An earlier installation was interrupted. Continuing from its original state."
+    return
+  fi
+  save_files
+  sync
+  mv -- "$state/previous.tmp" "$state/previous"
+}
+
+rollback_file_transaction() {
+  # The snapshot does not contain the unit, so the unit is not restored or removed either.
+  if ! POWERCHORD_UNIT_DIR='' restore_files; then
+    warn "Rollback is incomplete. The original files are kept in $state/previous."
+    warn "Run install.sh --no-init or uninstall.sh --no-init again."
+    return 1
+  fi
+  commit_transaction
+}
+
 # Snapshot of installed files and recorded services, made visible in one step.
 begin_transaction() {
   local load enabled active
   query_unit powerchordd.service || return 1
   install -d -m755 "$state"
   import_legacy_markers
+  if [[ -d $state/previous && ! -e $state/previous/daemon ]]; then
+    warn "An earlier installation with --no-init was interrupted. Restoring its original files."
+    rollback_file_transaction || return 1
+    install -d -m755 "$state"
+  fi
   if [[ -d $state/previous ]]; then
     warn "An earlier installation was interrupted. Continuing from its original state."
     return
   fi
-  rm -rf -- "${state:?}/previous.tmp"
-  mkdir -p "$state/previous.tmp/files"
-  save_previous() {
-    [[ -e $root$3 ]] || return 0
-    mkdir -p "$state/previous.tmp/files${3%/*}"
-    cp -a -- "$root$3" "$state/previous.tmp/files$3"
-  }
-  powerchord_files save_previous
+  save_files
   if [[ -f $state/services ]]; then
     cp -a -- "$state/services" "$state/previous.tmp/services"
   fi
@@ -226,6 +279,7 @@ commit_transaction() {
   # Renaming first keeps a half-deleted snapshot from being mistaken for a complete one.
   mv -- "$state/previous" "$state/previous.tmp"
   rm -rf -- "${state:?}/previous.tmp"
+  rmdir --ignore-fail-on-non-empty "$state" 2>/dev/null || true
 }
 
 rollback_transaction() {
@@ -239,15 +293,7 @@ rollback_transaction() {
       systemctl disable powerchordd.service || failed=1
     fi
   fi
-  restore_previous() {
-    local saved=$state/previous/files$3
-    if [[ -e $saved ]]; then
-      cp -a -- "$saved" "$root$3.powerchord-new" && mv -f -- "$root$3.powerchord-new" "$root$3"
-    else
-      rm -f -- "$root${3:?}" "$root${3:?}.powerchord-new"
-    fi || failed=1
-  }
-  powerchord_files restore_previous
+  restore_files || failed=1
   reload_managers >/dev/null || failed=1
   restore_services_except "$state/previous/services" || failed=1
   if [[ $old_active == active ]]; then
@@ -266,5 +312,4 @@ rollback_transaction() {
     rm -f -- "${state:?}/services"
   fi
   commit_transaction
-  rmdir --ignore-fail-on-non-empty "$state" 2>/dev/null || true
 }

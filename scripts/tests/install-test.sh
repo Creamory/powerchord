@@ -75,7 +75,19 @@ cat >"$tmp/path/busctl" <<'FAKE'
 #!/usr/bin/env bash
 echo "busctl $*" >>"$FAKE/log"
 FAKE
-chmod +x "$tmp/path/systemctl" "$tmp/path/busctl"
+# Fails or, with INSTALL_SIGNAL, is interrupted while copying a file that matches FAIL_FILE.
+real_install=$(command -v install)
+export real_install
+cat >"$tmp/path/install" <<'FAKE'
+#!/usr/bin/env bash
+# shellcheck disable=SC2053
+if [[ -n ${FAIL_FILE:-} && "$*" == $FAIL_FILE ]]; then
+  [[ -z ${INSTALL_SIGNAL:-} ]] || kill -"$INSTALL_SIGNAL" "$PPID"
+  exit 1
+fi
+exec "$real_install" "$@"
+FAKE
+chmod +x "$tmp/path/"*
 export PATH="$tmp/path:$PATH" POWERCHORD_SETTLE_SECONDS=0 POWERCHORD_BIN_SOURCE="$tmp/bin"
 
 PPD=power-profiles-daemon.service
@@ -356,5 +368,56 @@ run_install --no-init || fail "install"
 run_uninstall --no-init || fail "uninstall"
 expect_clean
 [[ ! -e $FAKE/log ]] || fail "systemctl was called"
+
+begin no-init-is-a-transaction
+new_file="*powerchord-autostart.desktop*" # one of the last files
+FAIL_FILE=$new_file run_install --no-init && fail "ignored a copy that failed"
+[[ -z $(find "$POWERCHORD_TEST_ROOT" -type f) ]] || fail "files are left behind"
+expect_clean
+run_install --no-init || fail "install"
+version 2
+for signal in "" TERM INT HUP; do
+  INSTALL_SIGNAL=$signal FAIL_FILE=$new_file run_install --no-init && fail "ignored: ${signal:-failure}"
+  [[ $(cat "$POWERCHORD_TEST_ROOT/usr/bin/"*) == $'1\n1\n1' ]] || fail "mixed versions after ${signal:-failure}"
+  [[ ! -e $POWERCHORD_TEST_ROOT/var/lib/powerchord ]] || fail "state is left behind"
+  [[ -z $(find "$POWERCHORD_TEST_ROOT" -name "*.powerchord-new") ]] || fail "temporary file left"
+done
+# After a power loss the next failure still returns to the files from before.
+power_loss() {
+  { INSTALL_SIGNAL=KILL FAIL_FILE=$new_file run_install --no-init; } 2>/dev/null && fail "survived"
+  [[ $(installed_version) == 2 ]] || fail "was not interrupted halfway"
+}
+power_loss
+FAIL_FILE=$new_file run_install --no-init && fail "ignored a copy that failed"
+[[ $(cat "$POWERCHORD_TEST_ROOT/usr/bin/"*) == $'1\n1\n1' ]] || fail "original files lost"
+power_loss
+run_install --no-init || fail "retry"
+[[ $(cat "$POWERCHORD_TEST_ROOT/usr/bin/"*) == $'2\n2\n2' ]] || fail "retry did not complete"
+[[ ! -e $POWERCHORD_TEST_ROOT/var/lib/powerchord ]] || fail "state is left behind"
+version 1
+run_install --no-init || fail "downgrade"
+version 2
+power_loss
+run_uninstall --no-init || fail "uninstall after a power loss"
+expect_clean
+[[ ! -e $FAKE/log ]] || fail "systemctl was called"
+
+begin no-init-and-systemd-transactions-do-not-mix
+run_install --no-init || fail "install"
+mkdir -p "$POWERCHORD_TEST_ROOT/usr/lib/systemd/system"
+echo packaged >"$POWERCHORD_TEST_ROOT/usr/lib/systemd/system/powerchordd.service"
+version 2
+power_loss
+# Continuing with systemd first completes the rollback of the files.
+FAIL_ON="restart powerchordd.service" run_install && fail "succeeded"
+[[ $(installed_version) == 1 ]] || fail "original files lost"
+[[ $(cat "$POWERCHORD_TEST_ROOT/usr/lib/systemd/system/powerchordd.service") == packaged ]] || fail "unit lost"
+expect "$PPD" "installed enabled active"
+{ KILL_ON="stop $PPD" run_install; } 2>/dev/null && fail "survived"
+run_install --no-init && fail "took over a transaction that manages services"
+[[ $(installed_version) == 2 ]] || fail "changed files"
+run_uninstall || fail "uninstall"
+expect "$PPD" "installed enabled active"
+expect_clean
 
 echo "Installer scenarios passed."
