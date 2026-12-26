@@ -377,8 +377,8 @@ fn shutdown_restores_firmware_control_and_ends_all_fan_writes() {
     assert_eq!(status(&backend).state, FanControlState::Firmware);
     backend.shutdown().unwrap();
     // A client request or tick that was already queued must not take the fans back.
-    backend.set_fan_mode(FanMode::Max).unwrap();
-    backend.set_chord(ChordId::MaxLlm).unwrap();
+    backend.set_fan_mode(FanMode::Max).unwrap_err();
+    backend.set_chord(ChordId::MaxLlm).unwrap_err();
     backend.tick();
     assert_eq!(tree.fan(), "0,0");
 }
@@ -909,4 +909,40 @@ fn our_own_full_speed_is_never_mistaken_for_the_turbo_key() {
     tree.repair_fan("100,100\n");
     backend.tick();
     assert_eq!(tree.fan(), "0,0");
+}
+
+#[test]
+fn a_backend_that_was_shut_down_refuses_every_change() {
+    let tree = Tree::acer();
+    tree.write("devices/system/cpu/cpufreq/boost", "1\n");
+    for toggle in ["usb_charging", "lcd_override", "boot_animation_sound", "battery_limiter"] {
+        tree.write(&format!("devices/platform/acer-wmi/nitro_sense/{toggle}"), "0\n");
+    }
+    let path = tree.path("../config.toml");
+    PowerChordConfig::default().save_to_path(&path).unwrap();
+    let mut backend = LinuxStandardBackend::with_roots_and_clock(
+        tree.sys(),
+        tree.path("../proc"),
+        Some(path.clone()),
+        false,
+        false,
+        Box::new(TestClock::default()),
+    );
+    backend.shutdown().unwrap();
+    common::refuses_every_change(&mut backend, &path);
+    backend.shutdown().unwrap();
+}
+
+#[test]
+fn a_mock_backend_that_was_shut_down_refuses_every_change() {
+    let tree = Tree::new();
+    let path = tree.path("config.toml");
+    PowerChordConfig::default().save_to_path(&path).unwrap();
+    let mut backend = powerchord_core::MockNitro16Backend::new(Some(path.clone()));
+    backend.shutdown().unwrap();
+    common::refuses_every_change(&mut backend, &path);
+    assert!(backend.set_sim_hdmi(true).is_err());
+    assert!(backend.set_sim_discord_hog(true).is_err());
+    assert!(backend.set_sim_ac_power(false).is_err());
+    assert!(backend.set_sim_workload(powerchord_core::MockWorkload::Gaming).is_err());
 }

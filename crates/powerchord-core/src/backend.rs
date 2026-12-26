@@ -23,6 +23,8 @@ pub enum CoreError {
     InvalidParameter(String),
     #[error("process {0} not found")]
     ProcessNotFound(u32),
+    #[error("PowerChord kapanıyor; istek uygulanmadı")]
+    ShuttingDown,
 }
 
 /// Pluggable Hardware Abstraction Layer implemented by mock and real Linux backends.
@@ -34,8 +36,9 @@ pub trait HardwareBackend: Send {
     /// Advances backend telemetry/physics/automation by one 1-second step.
     fn tick(&mut self);
 
-    /// Returns hardware to a safe state before the process exits. Idempotent. The backend writes
-    /// nothing to the restored controls afterwards.
+    /// Returns hardware to a safe state before the process exits. Can be repeated after an error.
+    /// From the first call on, every request fails with [`CoreError::ShuttingDown`] and ticks do
+    /// nothing, because clients may still be waiting for their turn.
     fn shutdown(&mut self) -> Result<(), CoreError> {
         Ok(())
     }

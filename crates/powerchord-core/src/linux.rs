@@ -179,6 +179,8 @@ pub struct LinuxStandardBackend {
     last_note: Option<String>,
     display_report: DisplayReportSlot,
     tick_count: u64,
+    /// Set by `shutdown`. Nothing is changed any more, in the hardware or in the configuration.
+    stopping: bool,
 }
 
 impl LinuxStandardBackend {
@@ -322,6 +324,7 @@ impl LinuxStandardBackend {
             last_note: None,
             display_report: DisplayReportSlot::default(),
             tick_count: 0,
+            stopping: false,
         };
 
         backend.prev_cpu_stat = read_cpu_stat(&backend.proc_root);
@@ -339,6 +342,13 @@ impl LinuxStandardBackend {
 
     pub fn last_note(&self) -> Option<&str> {
         self.last_note.as_deref()
+    }
+
+    fn ensure_running(&self) -> Result<(), CoreError> {
+        if self.stopping {
+            return Err(CoreError::ShuttingDown);
+        }
+        Ok(())
     }
 
     fn persist_config(&mut self) {
@@ -1108,6 +1118,9 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn tick(&mut self) {
+        if self.stopping {
+            return;
+        }
         self.tick_count += 1;
         let resumed = self.resume.poll(self.clock.as_ref());
         self.refresh_telemetry();
@@ -1125,6 +1138,7 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn shutdown(&mut self) -> Result<(), CoreError> {
+        self.stopping = true;
         let fans = match self.vendor.as_deref_mut() {
             Some(ext) => self.cooling.shutdown(ext, self.read_only),
             None => Ok(()),
@@ -1134,11 +1148,13 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_chord(&mut self, chord: ChordId) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.config.cancel_hold();
         self.switch_chord_internal(chord, true)
     }
 
     fn set_chord_hold(&mut self, chord: Option<ChordId>) -> Result<(), CoreError> {
+        self.ensure_running()?;
         match self.config.apply_hold(chord) {
             Some(target) => self.switch_chord_internal(target, false),
             None => Ok(()),
@@ -1150,16 +1166,19 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_fan_mode(&mut self, mode: FanMode) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.config.active_profile_mut().fan_mode = mode;
         self.persist_config();
         self.apply_fan_mode(RequestOrigin::User)
     }
 
     fn set_dgpu_tgp_limit(&mut self, watts: u16) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.request_gpu_power(watts)
     }
 
     fn update_chord_profile(&mut self, mut profile: ChordProfile) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.validate_profile_update(&mut profile)?;
         profile.cpu_fan_curve.normalize();
         profile.gpu_fan_curve.normalize();
@@ -1185,6 +1204,7 @@ impl HardwareBackend for LinuxStandardBackend {
         cpu_curve: FanCurve,
         gpu_curve: FanCurve,
     ) -> Result<(), CoreError> {
+        self.ensure_running()?;
         let profile = self.config.profile_mut(chord);
         profile.cpu_fan_curve = cpu_curve.normalized();
         profile.gpu_fan_curve = gpu_curve.normalized();
@@ -1197,16 +1217,19 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_battery_charge_limit_80(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.request_charge_limit(enabled)
     }
 
     fn set_automation(&mut self, automation: AutomationConfig) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.config.automation = automation;
         self.persist_config();
         Ok(())
     }
 
     fn set_keyboard(&mut self, keyboard: KeyboardConfig) -> Result<(), CoreError> {
+        self.ensure_running()?;
         let mut kb = keyboard;
         kb.brightness = kb.brightness.min(100);
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
@@ -1219,6 +1242,7 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_usb_off_charging(&mut self, mode: UsbOffCharging) -> Result<(), CoreError> {
+        self.ensure_running()?;
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
         let result = ext.set_usb_off_charging(mode, self.read_only);
         self.record_vendor_control(control_id::USB_OFF_CHARGING, &setting_name(&mode), &result);
@@ -1229,6 +1253,7 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_lcd_overdrive(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.ensure_running()?;
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
         let result = ext.set_lcd_overdrive(enabled, self.read_only);
         self.record_vendor_control(control_id::LCD_OVERDRIVE, on_off(enabled), &result);
@@ -1240,6 +1265,7 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_boot_sound(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.ensure_running()?;
         let ext = self.vendor.as_mut().ok_or_else(unsupported)?;
         let result = ext.set_boot_sound(enabled, self.read_only);
         self.record_vendor_control(control_id::BOOT_SOUND, on_off(enabled), &result);
@@ -1250,24 +1276,29 @@ impl HardwareBackend for LinuxStandardBackend {
     }
 
     fn set_theme(&mut self, theme: ThemeId) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.config.theme = theme;
         self.persist_config();
         Ok(())
     }
 
     fn reset_gpu_clocks(&mut self) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.reset_gpu_clock_lock()
     }
 
     fn release_dgpu_process(&mut self, pid: u32) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.release_listed_process(pid, None)
     }
 
     fn release_dgpu_process_for(&mut self, pid: u32, caller_uid: u32) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.release_listed_process(pid, Some(caller_uid))
     }
 
     fn report_display(&mut self, report: DisplayReport) -> Result<(), CoreError> {
+        self.ensure_running()?;
         self.display_report.store(report, Instant::now())
     }
 
