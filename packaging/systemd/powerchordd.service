@@ -17,7 +17,8 @@ ConfigurationDirectory=powerchord
 # File systems. /sys must stay writable, so ProtectKernelTunables= cannot be used.
 ProtectSystem=strict
 ReadWritePaths=/sys /etc/powerchord /run/powerchord
-ProtectHome=yes
+# Readable, because /etc/powerchord/config.toml may be a link into a dotfiles checkout.
+ProtectHome=read-only
 PrivateTmp=yes
 ProtectControlGroups=yes
 ProtectKernelModules=yes
