@@ -531,7 +531,8 @@ impl LinuxStandardBackend {
         let mut left = Vec::new();
         if self.power.gpu_power.owns_limit() {
             let problem = restore_problem(self.with_power_port(|ctl, port| ctl.release(port)));
-            if let Some(id) = self.power.gpu_power.identity().filter(|_| self.power.gpu_power.owns_limit()) {
+            let controller = &self.power.gpu_power;
+            if let Some(id) = controller.identity().filter(|_| controller.owns_limit()) {
                 left.push((id.to_string(), problem));
             }
         }
@@ -545,7 +546,7 @@ impl LinuxStandardBackend {
         self.power.shutdown_notes = left
             .into_iter()
             .map(|(id, why)| {
-                let why = why.unwrap_or_else(|| "GPU uykuda ve bunun için uyandırılmadı".into());
+                let why = why.unwrap_or_else(|| "GPU uyanık değil, bunun için uyandırılmadı".into());
                 format!("{id}: özgün GPU güç sınırı geri yüklenmedi: {why}")
             })
             .collect();

@@ -1119,7 +1119,7 @@ fn a_gpu_asleep_at_shutdown_is_restored_by_the_next_run_when_it_wakes() {
     b.set_dgpu_tgp_limit(50).unwrap();
     write_file(&pci.join("power/runtime_status"), "suspended");
     b.shutdown().unwrap();
-    assert!(b.shutdown_notes()[0].contains("uykuda"), "{:?}", b.shutdown_notes());
+    assert!(b.shutdown_notes()[0].contains("uyanık değil"), "{:?}", b.shutdown_notes());
     drop(b);
     fs::remove_file(&config).unwrap();
 
