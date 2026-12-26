@@ -123,7 +123,7 @@ pub(crate) fn public_label(label: &str) -> String {
     let lower = label.to_ascii_lowercase();
     let plain = lower
         .split(|c: char| c.is_ascii_whitespace() || matches!(c, '_' | '-' | '/' | '.' | '#'))
-        .all(|word| known(word));
+        .all(known);
     let numbers = lower.bytes().filter(u8::is_ascii_digit).count();
     if plain && numbers <= 4 {
         label.to_string()
