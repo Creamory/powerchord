@@ -17,6 +17,7 @@ struct DriverState {
     open: u32,
     clock_resets: u32,
     polls: u32,
+    limit_reads: u32,
     /// The GPU suspends right after this many limit reads.
     suspend_after_reads: Option<u32>,
     /// Runtime status files that must read `active` whenever the driver is touched.
@@ -91,6 +92,7 @@ impl NvmlApi for FakeNvml {
     fn power_limits(&self, bdf: &str) -> Result<PowerLimits, PowerLimitError> {
         self.touch(bdf);
         let mut s = self.0 .0.lock().unwrap();
+        s.limit_reads += 1;
         s.suspend_after_reads = match s.suspend_after_reads {
             Some(1) => {
                 let status = pci_dir(&s.sysfs, bdf).join("power/runtime_status");
@@ -927,5 +929,34 @@ fn every_vendor_control_reports_whether_it_was_confirmed() {
     for id in [control_id::BOOT_SOUND, control_id::KEYBOARD, control_id::BATTERY_CHARGE_LIMIT] {
         let state = control(&b, id);
         assert_eq!((state.status, state.applied), (ControlStatus::Unverified, None), "{id}");
+    }
+}
+
+#[test]
+fn an_idle_gpu_is_left_alone_when_nothing_can_be_written_anyway() {
+    // Read-only, and a driver that refuses every limit: neither may defeat the pauses.
+    for read_only in [true, false] {
+        let (t, _) = nvidia_tree("e2e-idle-nowrite", "active");
+        let driver = FakeDriver::default().with_gpu(&t, GPU, 35, 80, 80);
+        driver.0.lock().unwrap().set_error = Some(PowerLimitError::NotSupported);
+        let mut b = backend(&t, &driver, None, read_only);
+        let _ = b.set_dgpu_tgp_limit(50);
+        if read_only {
+            // The daemon does not drive the fans, so its curve needs no temperature.
+            b.capabilities.has_custom_fan_curve = true;
+            b.config.active_profile_mut().fan_mode = FanMode::Custom;
+        }
+        b.tick();
+        let count = |driver: &FakeDriver| {
+            let s = driver.0.lock().unwrap();
+            (s.polls, s.limit_reads)
+        };
+        let start = count(&driver);
+        for _ in 0..60 {
+            b.tick();
+        }
+        let now = count(&driver);
+        assert!(now.0 - start.0 <= 5, "read-only {read_only}: {} polls", now.0 - start.0);
+        assert!(now.1 - start.1 <= 5, "read-only {read_only}: {} limit reads", now.1 - start.1);
     }
 }
